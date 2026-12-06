@@ -21,7 +21,9 @@
 package dbfactory
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -37,6 +39,7 @@ import (
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -192,4 +195,46 @@ func TestConcurrentOpensOfOneRemoteBuildOneStore(t *testing.T) {
 
 func noAddrs(chunks.Chunk) chunks.InsertAddrsCb {
 	return func(context.Context, hash.HashSet, chunks.PendingRefExists) error { return nil }
+}
+
+// A collector of a git remote swaps its table set through the hold it opened, as a GC that built the
+// reachable set elsewhere does: the replacement is the whole table set every later open of the remote
+// reads, and it still serves the root.
+func TestAHoldReplacesItsRemotesTableFiles(t *testing.T) {
+	ctx := context.Background()
+	f := newGitRemoteFixture(t, ctx)
+	db, cs := f.open(t, ctx)
+	commitOneChunk(t, ctx, cs)
+	root, err := cs.Root(ctx)
+	require.NoError(t, err)
+
+	rootChunk := chunks.NewChunk([]byte("hello\n"))
+	require.Equal(t, root, rootChunk.Hash())
+	// The replacement holds a chunk the pushed table does not, so it is a different file.
+	name, table, splitOffset, err := nbs.WriteChunks([]chunks.Chunk{rootChunk, chunks.NewChunk([]byte("collected\n"))})
+	require.NoError(t, err)
+	pending, err := cs.(chunks.TableFileStore).WriteTableFile(ctx, name, splitOffset, 2, nil, func() (io.ReadCloser, uint64, error) {
+		return io.NopCloser(bytes.NewReader(table)), uint64(len(table)), nil
+	})
+	require.NoError(t, err)
+	replacer, ok := cs.(interface {
+		ReplaceTableFiles(context.Context, map[hash.Hash]uint32) error
+	})
+	require.True(t, ok, "a git remote's hold replaces its table files: got %T", cs)
+	require.NoError(t, replacer.ReplaceTableFiles(ctx, map[hash.Hash]uint32{hash.Parse(name): 2}))
+	require.NoError(t, pending.Close())
+	require.NoError(t, db.Close())
+
+	reopened, reopenedCS := f.open(t, ctx)
+	defer func() { require.NoError(t, reopened.Close()) }()
+	sources, err := reopenedCS.(chunks.TableFileStore).Sources(ctx)
+	require.NoError(t, err)
+	var names []string
+	for _, file := range sources.TableFiles {
+		names = append(names, file.FileID())
+	}
+	require.Equal(t, []string{name}, names)
+	got, err := reopenedCS.Get(ctx, root)
+	require.NoError(t, err)
+	require.Equal(t, rootChunk.Data(), got.Data())
 }

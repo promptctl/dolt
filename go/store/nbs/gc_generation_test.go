@@ -150,7 +150,7 @@ func collectUnderAView(t *testing.T, staleReads []bool, keepTheLock bool) collec
 		return collectedUnderAView{view: view, collector: collector, bs: bs, reads: reads, keptOnly: "", gcGen: written.gcGen}
 	}
 	keptOnly := firstKey(writeTableOf(t, ctx, collector, kept))
-	require.NoError(t, ReplaceStoreTableFiles(ctx, collector, map[hash.Hash]uint32{hash.Parse(keptOnly): 1}))
+	require.NoError(t, collector.ReplaceTableFiles(ctx, map[hash.Hash]uint32{hash.Parse(keptOnly): 1}))
 	require.NotEqual(t, before, collector.upstream.gcGen)
 	require.Equal(t, kept.Hash(), collector.upstream.root)
 	require.Len(t, collector.upstream.specs, 1)
@@ -250,11 +250,11 @@ func TestACollectionFailsWhenAnotherProcessStartsANewGCGenerationUnderIt(t *test
 	}
 }
 
-// TestReplaceStoreTableFilesRefusesWhatItWouldBreak is ReplaceStoreTableFiles
+// TestReplaceTableFilesRefusesWhatItWouldBreak is ReplaceTableFiles
 // declining to write: a view another process's write has moved the manifest
 // past and chunks the manifest does not name yet, both of which it would drop,
 // and files that do not hold the root, which would leave the store unreadable.
-func TestReplaceStoreTableFilesRefusesWhatItWouldBreak(t *testing.T) {
+func TestReplaceTableFilesRefusesWhatItWouldBreak(t *testing.T) {
 	ctx := context.Background()
 	bs := blobstore.NewLocalBlobstore(t.TempDir())
 	st, err := NewBSStore(ctx, constants.FormatDefaultString, bs, testMemTableSize, NewUnlimitedMemQuotaProvider())
@@ -269,7 +269,7 @@ func TestReplaceStoreTableFilesRefusesWhatItWouldBreak(t *testing.T) {
 	replacement := map[hash.Hash]uint32{hash.Parse(firstKey(writeTableOf(t, ctx, st, root, chunks.NewChunk([]byte("more"))))): 2}
 
 	elsewhere := map[hash.Hash]uint32{hash.Parse(firstKey(writeTableOf(t, ctx, st, chunks.NewChunk([]byte("not the root"))))): 1}
-	require.ErrorIs(t, ReplaceStoreTableFiles(ctx, st, elsewhere), ErrTableFileNotFound)
+	require.ErrorIs(t, st.ReplaceTableFiles(ctx, elsewhere), ErrTableFileNotFound)
 
 	// Another process adds a table file. It writes the blobstore's manifest
 	// directly, as a process with its own manifest cache does, so this
@@ -282,7 +282,7 @@ func TestReplaceStoreTableFilesRefusesWhatItWouldBreak(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, moved.lock, written.lock)
 
-	require.ErrorIs(t, ReplaceStoreTableFiles(ctx, st, replacement), ErrConcurrentManifestWriteDuringOverwrite)
+	require.ErrorIs(t, st.ReplaceTableFiles(ctx, replacement), ErrConcurrentManifestWriteDuringOverwrite)
 	_, contents, err := manifestVersionAndContents(ctx, bs)
 	require.NoError(t, err)
 	require.Equal(t, moved.lock, contents.lock)
@@ -300,11 +300,11 @@ func TestReplaceStoreTableFilesRefusesWhatItWouldBreak(t *testing.T) {
 	rooted.lock = generateLockHash(rooted.root, rooted.specs, rooted.appendix, nil)
 	_, err = blobstoreManifest{bs}.Update(ctx, st.fatalBehavior, st.upstream.lock, rooted, st.stats, nil)
 	require.NoError(t, err)
-	require.ErrorIs(t, ReplaceStoreTableFiles(ctx, st, replacement), ErrConcurrentManifestWriteDuringOverwrite)
+	require.ErrorIs(t, st.ReplaceTableFiles(ctx, replacement), ErrConcurrentManifestWriteDuringOverwrite)
 
 	require.NoError(t, st.Rebase(ctx))
 	require.NoError(t, st.Put(ctx, chunks.NewChunk([]byte("novel")), noopGetAddrs))
-	require.ErrorContains(t, ReplaceStoreTableFiles(ctx, st, replacement), "does not name yet")
+	require.ErrorContains(t, st.ReplaceTableFiles(ctx, replacement), "does not name yet")
 }
 
 func firstKey(m map[string]int) string {
