@@ -112,6 +112,10 @@ type SqlEngineConfig struct {
 	// the database's root (see dbfactory.GitCacheBaseProvider). Nil keeps them under the root.
 	GitCacheBaseFor func(root string) string
 
+	// DisableGitRemoteInfoBranch opens every git remote with no info branch (see
+	// dbfactory.DisableGitRemoteInfoBranchParam), for an embedder whose remotes are its users' repositories.
+	DisableGitRemoteInfoBranch bool
+
 	// ProviderFactory controls how the DatabaseProvider is created. If nil, sqle.DoltProviderFactory is used.
 	ProviderFactory sqle.ProviderFactory
 
@@ -263,6 +267,7 @@ func NewSqlEngine(
 
 	pro.SetRemoteDialer(mrEnv.RemoteDialProvider())
 	pro.SetGitCacheBaseFor(config.GitCacheBaseFor)
+	pro.SetDisableGitRemoteInfoBranch(config.DisableGitRemoteInfoBranch)
 	if len(config.DBLoadParams) > 0 {
 		pro.SetDBLoadParams(config.DBLoadParams)
 	}

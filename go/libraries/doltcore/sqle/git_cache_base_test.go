@@ -24,6 +24,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
+	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 )
 
 func TestGitRemoteDialerCarriesTheCacheBaseNamedForItsRoot(t *testing.T) {
@@ -43,4 +46,18 @@ func TestGitRemoteDialerWithoutACacheBaseKeepsTheCacheUnderTheRoot(t *testing.T)
 	d := (&DoltDatabaseProvider{}).gitRemoteDialer(nil, "db")
 	_, ok := d.GitCacheBase()
 	require.False(t, ok)
+}
+
+// A provider told to open git remotes with no info branch puts that on the params of every git remote
+// it opens for a database; a provider left at the default does not.
+func TestGitRemoteDialerCarriesTheInfoBranchSettingIntoTheRemotesParams(t *testing.T) {
+	remote := env.NewRemote("origin", "git+file:///remote.git", nil)
+	for _, disable := range []bool{true, false} {
+		p := &DoltDatabaseProvider{}
+		p.SetDisableGitRemoteInfoBranch(disable)
+		params, err := remote.DBFactoryParams(p.gitRemoteDialer(nil, t.TempDir()))
+		require.NoError(t, err)
+		_, carried := params[dbfactory.DisableGitRemoteInfoBranchParam]
+		require.Equal(t, disable, carried)
+	}
 }

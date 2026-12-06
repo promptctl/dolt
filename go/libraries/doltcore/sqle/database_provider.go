@@ -65,6 +65,9 @@ type DoltDatabaseProvider struct {
 	// gitCacheBaseFor, when set, names the directory a database's git remote caches live in, given
 	// the database's root; nil keeps them under the root.
 	gitCacheBaseFor func(root string) string
+	// disableGitRemoteInfoBranch opens every git remote with no info branch (see
+	// dbfactory.DisableGitRemoteInfoBranchParam).
+	disableGitRemoteInfoBranch bool
 
 	// dbLoadParams are optional parameters to apply when loading local file-backed databases created
 	// via provider-managed code paths (e.g. CREATE DATABASE / dolt_clone / undrop). These should match
@@ -146,7 +149,12 @@ type remoteDialerWithGitCacheRoot struct {
 	// base is where the root's git remote caches live, when the embedder keeps them outside the
 	// root (see dbfactory.GitCacheBaseProvider); empty keeps them under the root.
 	base string
+	// noInfoBranch opens the remote's store with no info branch (see
+	// dbfactory.GitRemoteInfoBranchDisabler).
+	noInfoBranch bool
 }
+
+func (d remoteDialerWithGitCacheRoot) GitRemoteInfoBranchDisabled() bool { return d.noInfoBranch }
 
 func (d remoteDialerWithGitCacheRoot) GitCacheBase() (string, bool) {
 	if strings.TrimSpace(d.base) == "" {
@@ -158,7 +166,7 @@ func (d remoteDialerWithGitCacheRoot) GitCacheBase() (string, bool) {
 // gitRemoteDialer wraps |dialer| for a git remote opened on behalf of the database rooted at
 // root: it carries root, and the cache base gitCacheBaseFor names for it.
 func (p *DoltDatabaseProvider) gitRemoteDialer(dialer dbfactory.GRPCDialProvider, root string) remoteDialerWithGitCacheRoot {
-	d := remoteDialerWithGitCacheRoot{GRPCDialProvider: dialer, root: root}
+	d := remoteDialerWithGitCacheRoot{GRPCDialProvider: dialer, root: root, noInfoBranch: p.disableGitRemoteInfoBranch}
 	if p.gitCacheBaseFor != nil {
 		d.base = p.gitCacheBaseFor(root)
 	}
@@ -305,6 +313,12 @@ func (p *DoltDatabaseProvider) WithDbFactoryUrl(url string) *DoltDatabaseProvide
 // remote caches live in, given the database's root.
 func (p *DoltDatabaseProvider) SetGitCacheBaseFor(fn func(root string) string) {
 	p.gitCacheBaseFor = fn
+}
+
+// SetDisableGitRemoteInfoBranch sets, in place, whether every git remote this provider opens pushes
+// no info branch.
+func (p *DoltDatabaseProvider) SetDisableGitRemoteInfoBranch(disable bool) {
+	p.disableGitRemoteInfoBranch = disable
 }
 
 // SetRemoteDialer sets the remote dialer on this provider in place and returns it.

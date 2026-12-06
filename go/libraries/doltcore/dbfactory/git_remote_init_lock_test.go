@@ -147,7 +147,7 @@ func TestGitRemoteOpenRebasesOutsideTheInitLock(t *testing.T) {
 	require.NoError(t, err)
 	remoteURL, ref, err := parseGitRemoteFactoryURL(u, f.params)
 	require.NoError(t, err)
-	bsOpts, err := gitRemoteHistoryOptions(f.params)
+	bsOpts, err := gitRemoteOptions(f.params)
 	require.NoError(t, err)
 	cs, err := buildGitRemoteStore(ctx, types.Format_DOLT, f.repo, remoteURL, ref, resolveGitRemoteName(f.params), bsOpts)
 	require.NoError(t, err)
