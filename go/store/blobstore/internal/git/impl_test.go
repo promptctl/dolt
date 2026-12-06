@@ -280,10 +280,46 @@ func TestGitAPIImpl_WriteTree_RefusesAListingNoTreeCanHold(t *testing.T) {
 		"a .git segment":           {file("a/.git/b")},
 		"a .git spelled in caps":   {file(".GIT")},
 		"a .git by its 8.3 name":   {file("git~1/x")},
+		"a NUL in a name":          {file("a\x00" + "100644 blob " + string(file("b").OID) + "\tb")},
 	} {
 		if oid, err := api.WriteTree(ctx, listing); err == nil {
 			t.Errorf("%s: wrote tree %s, want an error", name, oid)
 		}
+	}
+}
+
+// The names git refuses as ".git" are refused even where the repository's own
+// config would let them through.
+func TestGitAPIImpl_WriteTree_RefusesADotGitWhateverTheConfigSays(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	_, r, api := newTestRepo(t, ctx)
+	for _, key := range []string{"core.protectNTFS", "core.protectHFS"} {
+		if _, err := r.Run(ctx, RunOptions{}, "config", key, "false"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"git~1/x", ".git /x"} {
+		if oid, err := api.WriteTree(ctx, []TreeEntry{blobEntry(t, ctx, api, name, []byte("x"))}); err == nil {
+			t.Errorf("%q: wrote tree %s, want an error", name, oid)
+		}
+	}
+}
+
+func TestParseLsTree_RefusesOutputThatIsNotAListing(t *testing.T) {
+	entry := "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tfile.txt"
+	for name, out := range map[string]string{
+		"a last entry with no NUL":  entry + "\x00" + entry,
+		"text after the last entry": entry + "\x00warning: something\n",
+	} {
+		if entries, err := parseLsTree([]byte(out)); err == nil {
+			t.Errorf("%s: parsed %v, want an error", name, entries)
+		}
+	}
+	entries, err := parseLsTree([]byte(entry + "\x00" + entry + "\x00"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("a whole listing: got %v, %v; want two entries", entries, err)
 	}
 }
 

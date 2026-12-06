@@ -369,17 +369,18 @@ type GitBlobstore struct {
 	// Defaults to defaultSyncForReadTTL. Set to 0 to disable dedup (useful in tests).
 	syncForReadTTL time.Duration
 
-	// materializeDir is the temp directory, made with the blobstore, that holds
-	// the local copies of git blobs materialized for ranged reads. Close removes
-	// it, so a copy made after Close has nowhere to go and fails.
-	materializeDir string
-	// materializeMu guards materializedBlobs.
+	// materializeMu guards materializeDir and materializedBlobs.
 	materializeMu sync.Mutex
+	// materializeDir is the temp directory holding the local copies of git
+	// blobs materialized for ranged reads: "" until the first copy makes it.
+	// Close removes it.
+	materializeDir string
 	// materializedBlobs maps an immutable blob OID to its local materialized copy.
 	// Git blobs are content-addressed, so the mapping never goes stale: a partial
 	// (ranged) read streams the whole blob to a seekable file exactly once, and
 	// every subsequent range is served from that file instead of re-streaming —
-	// and re-inflating — the entire blob from byte 0.
+	// and re-inflating — the entire blob from byte 0. Close sets it to nil:
+	// there is then nowhere a copy could go that anything would remove.
 	materializedBlobs map[git.OID]*materializedBlob
 }
 
@@ -460,10 +461,6 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 	instanceID := uuid.NewString()
 	remoteTrackingRef := RemoteTrackingRef(remoteName, remoteRef, instanceID)
 	localRef := OwnedLocalRef(remoteName, remoteRef, instanceID)
-	materializeDir, err := os.MkdirTemp("", "dolt-gitblobstore-materialized-")
-	if err != nil {
-		return nil, err
-	}
 
 	return &GitBlobstore{
 		closeCtx:          context.WithoutCancel(ctx),
@@ -481,7 +478,6 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 		cacheObjects:      make(map[string]git.TreeEntry),
 		cacheChildren:     make(map[string][]git.TreeEntry),
 		syncForReadTTL:    defaultSyncForReadTTL,
-		materializeDir:    materializeDir,
 		materializedBlobs: make(map[git.OID]*materializedBlob),
 	}, nil
 }
@@ -1657,16 +1653,12 @@ func (gbs *GitBlobstore) totalSize(sources []string) (int64, error) {
 // in-flight entry per OID guarantees the blob is streamed only once.
 func (gbs *GitBlobstore) materializeBlob(ctx context.Context, oid git.OID) (*materializedBlob, error) {
 	for {
-		gbs.materializeMu.Lock()
-		mb, inFlight := gbs.materializedBlobs[oid]
-		if !inFlight {
-			mb = &materializedBlob{ready: make(chan struct{})}
-			gbs.materializedBlobs[oid] = mb
+		mb, dir, starter, err := gbs.registerCopy(oid)
+		if err != nil {
+			return nil, err
 		}
-		gbs.materializeMu.Unlock()
-
-		if !inFlight {
-			gbs.copyBlob(ctx, oid, mb)
+		if starter {
+			gbs.copyBlob(ctx, oid, dir, mb)
 			return mb, mb.err
 		}
 		select {
@@ -1674,19 +1666,56 @@ func (gbs *GitBlobstore) materializeBlob(ctx context.Context, oid git.OID) (*mat
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		// [LAW:no-ambient-temporal-coupling] A copy that failed failed on its
-		// starter's context, which may have ended while this reader's has not,
-		// so this reader makes its own copy and answers with its own error.
-		if mb.err == nil {
-			return mb, nil
+		// [LAW:no-ambient-temporal-coupling] A copy its starter's context
+		// ended belongs to whichever reader still waits for it: that reader
+		// makes it again on its own context. Any other outcome is the blob's.
+		if !errors.As(mb.err, new(abandonedCopy)) {
+			return mb, mb.err
 		}
 	}
 }
 
-// copyBlob materializes |oid| into |mb| on |ctx| and releases its waiters.
-func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, mb *materializedBlob) {
-	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, oid)
+// registerCopy returns the copy of |oid| in flight or made, or registers a new
+// one, made in the returned directory, for the caller to start.
+// [LAW:single-enforcer] Every copy is registered here, under the lock Close
+// takes, so this is the one place that refuses a copy after Close, before any
+// git starts.
+func (gbs *GitBlobstore) registerCopy(oid git.OID) (mb *materializedBlob, dir string, starter bool, err error) {
+	gbs.materializeMu.Lock()
+	defer gbs.materializeMu.Unlock()
+	if gbs.materializedBlobs == nil {
+		return nil, "", false, fmt.Errorf("gitblobstore: materializing %s after Close", oid)
+	}
+	if mb, ok := gbs.materializedBlobs[oid]; ok {
+		return mb, "", false, nil
+	}
+	if gbs.materializeDir == "" {
+		dir, err := os.MkdirTemp("", "dolt-gitblobstore-materialized-")
+		if err != nil {
+			return nil, "", false, err
+		}
+		gbs.materializeDir = dir
+	}
+	mb = &materializedBlob{ready: make(chan struct{})}
+	gbs.materializedBlobs[oid] = mb
+	return mb, gbs.materializeDir, true, nil
+}
+
+// abandonedCopy is the error of a copy that failed because the context of the
+// reader that started it ended.
+type abandonedCopy struct{ err error }
+
+func (e abandonedCopy) Error() string { return e.err.Error() }
+func (e abandonedCopy) Unwrap() error { return e.err }
+
+// copyBlob materializes |oid| into |mb|, in |dir|, on |ctx|, and releases its
+// waiters.
+func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, dir string, mb *materializedBlob) {
+	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, dir, oid)
 	if mb.err != nil {
+		if ctx.Err() != nil {
+			mb.err = abandonedCopy{err: mb.err}
+		}
 		// Drop the failed entry so a later read can retry rather than caching the error.
 		gbs.materializeMu.Lock()
 		delete(gbs.materializedBlobs, oid)
@@ -1695,16 +1724,16 @@ func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, mb *material
 	close(mb.ready)
 }
 
-// writeBlobToTempFile streams |oid| to a new file under the materialize dir and
-// returns its path.
-func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, oid git.OID) (string, error) {
+// writeBlobToTempFile streams |oid| to a new file in |dir| and returns its
+// path.
+func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, dir string, oid git.OID) (string, error) {
 	rc, err := gbs.api.BlobReader(ctx, oid)
 	if err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(gbs.materializeDir, oid.String()+"-")
+	f, err := os.CreateTemp(dir, oid.String()+"-")
 	if err != nil {
-		return "", errors.Join(fmt.Errorf("gitblobstore: materializing %s (the blobstore may be closed): %w", oid, err), rc.Close())
+		return "", errors.Join(err, rc.Close())
 	}
 	_, err = io.Copy(f, rc)
 	// [LAW:no-silent-failure] A git that failed reads as an empty blob; its
@@ -1716,13 +1745,15 @@ func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, oid git.OID) (
 	return f.Name(), nil
 }
 
-// removeMaterializeDir deletes the materialized-blob temp directory and forgets
-// the cached copies.
+// removeMaterializeDir deletes the materialized-blob temp directory, forgets
+// the cached copies, and refuses any later copy. A blobstore that never made a
+// copy has no directory: RemoveAll of "" removes nothing.
 func (gbs *GitBlobstore) removeMaterializeDir() error {
 	gbs.materializeMu.Lock()
-	clear(gbs.materializedBlobs)
+	dir := gbs.materializeDir
+	gbs.materializedBlobs = nil
 	gbs.materializeMu.Unlock()
-	return os.RemoveAll(gbs.materializeDir)
+	return os.RemoveAll(dir)
 }
 
 func skipN(r io.Reader, n int64) error {

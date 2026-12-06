@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -242,11 +243,9 @@ func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter
 	require.Equal(t, int32(2), calls.Load())
 }
 
-// A reader waiting on a blob another reader started materializing makes its
-// own copy when the starter's git fails, rather than answering with the error
-// of a git it did not start.
-func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationMakesItsOwn(t *testing.T) {
-	want := []byte("the blob's bytes")
+// A reader waiting on a blob another reader started materializing gets the
+// starter's error when the starter's git fails, without running git again.
+func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationSharesItsError(t *testing.T) {
 	gitFailed := errors.New("git cat-file: exit status 128")
 	started := make(chan struct{})
 	waiter := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
@@ -254,9 +253,7 @@ func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationMakesItsOwn(t *testi
 	var calls atomic.Int32
 	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
-			if calls.Add(1) > 1 {
-				return io.NopCloser(bytes.NewReader(want)), nil
-			}
+			calls.Add(1)
 			close(started)
 			// The starter's git fails once the other reader is waiting on it.
 			return closeErrReadCloser{Reader: readerFunc(func([]byte) (int, error) {
@@ -273,19 +270,30 @@ func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationMakesItsOwn(t *testi
 	}()
 	<-started
 
-	mb, err := gbs.materializeBlob(waiter, "oid")
-	require.NoError(t, err)
-	got, err := os.ReadFile(mb.path)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	_, err := gbs.materializeBlob(waiter, "oid")
+	require.ErrorIs(t, err, gitFailed)
 	require.ErrorIs(t, <-startErr, gitFailed)
-	require.Equal(t, int32(2), calls.Load())
+	require.Equal(t, int32(1), calls.Load())
 }
 
 // materializingBlobstore is a GitBlobstore over |api| holding only what
 // materializing a blob needs.
 func materializingBlobstore(t *testing.T, api git.GitAPI) *GitBlobstore {
-	return &GitBlobstore{api: api, materializeDir: t.TempDir(), materializedBlobs: map[git.OID]*materializedBlob{}}
+	gbs := &GitBlobstore{api: api, materializedBlobs: map[git.OID]*materializedBlob{}}
+	t.Cleanup(func() { require.NoError(t, gbs.removeMaterializeDir()) })
+	return gbs
+}
+
+// Opening a blobstore makes nothing on disk: an open that fails after it, and
+// never reaches Close, leaves nothing behind.
+func TestGitBlobstore_OpeningMakesNoTempDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	_, err := NewGitBlobstoreWithOptions(context.Background(), filepath.Join(tmp, "repo.git"), DoltDataRef, GitBlobstoreOptions{})
+	require.NoError(t, err)
+	entries, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // gatedListGitAPI holds the first listing until |release| closes, having
@@ -431,16 +439,18 @@ func TestGitBlobstore_ABlobWhoseGitFailedIsNotMaterialized(t *testing.T) {
 // A ranged read after Close fails, rather than leaving behind a materialized
 // copy nothing will remove.
 func TestGitBlobstore_MaterializingAfterCloseFails(t *testing.T) {
+	var calls atomic.Int32
 	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
+			calls.Add(1)
 			return io.NopCloser(bytes.NewReader([]byte("bytes"))), nil
 		},
 	})
 	require.NoError(t, gbs.removeMaterializeDir())
 
 	_, err := gbs.materializeBlob(context.Background(), "oid")
-	require.Error(t, err)
-	require.NoDirExists(t, gbs.materializeDir)
+	require.ErrorContains(t, err, "after Close")
+	require.Zero(t, calls.Load(), "no git starts for a copy refused after Close")
 }
 
 // A CheckAndPut that loses its race to another instance's write leaves the

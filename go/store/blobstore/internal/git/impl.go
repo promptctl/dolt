@@ -82,9 +82,18 @@ func (a *GitAPIImpl) ListTreeRecursive(ctx context.Context, commit OID) ([]TreeE
 	if err != nil {
 		return nil, err
 	}
+	return parseLsTree(out)
+}
+
+// parseLsTree parses the output of `git ls-tree -z`.
+func parseLsTree(out []byte) ([]TreeEntry, error) {
 	// [LAW:dataflow-not-control-flow] Every entry ends in NUL, so an empty
-	// tree's listing is no records, not one empty one.
+	// tree's listing is no records, not one empty one, and anything after the
+	// last NUL is output that is not a listing.
 	records := strings.SplitAfter(string(out), "\x00")
+	if rest := records[len(records)-1]; rest != "" {
+		return nil, fmt.Errorf("git ls-tree: output that is not an entry: %q", rest)
+	}
 	records = records[:len(records)-1]
 	entries := make([]TreeEntry, 0, len(records))
 	for _, rec := range records {
@@ -133,7 +142,7 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 
 	// -z takes every path byte for byte; without it git splits on newline and
 	// C-unquotes a path that starts with a quote.
-	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, "update-index", "-z", "--index-info")
+	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info, Env: protectDotGit}, "update-index", "-z", "--index-info")
 	if err != nil {
 		return "", err
 	}
@@ -154,6 +163,15 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 	return oid, nil
 }
 
+// protectDotGit turns on git's refusal of every name a filesystem would read as
+// ".git", whatever the host's git config says, so the trees WriteTree writes
+// are the same on every machine.
+var protectDotGit = []string{
+	"GIT_CONFIG_COUNT=2",
+	"GIT_CONFIG_KEY_0=core.protectNTFS", "GIT_CONFIG_VALUE_0=true",
+	"GIT_CONFIG_KEY_1=core.protectHFS", "GIT_CONFIG_VALUE_1=true",
+}
+
 // ignoredIndexPaths returns the paths `git update-index --index-info` reports
 // it left out of the index, from its output.
 func ignoredIndexPaths(out []byte) []string {
@@ -170,10 +188,14 @@ func ignoredIndexPaths(out []byte) []string {
 // indexInfo encodes |entries| as `git update-index -z --index-info` reads
 // them. update-index settles a path conflict by silently dropping one side,
 // so this refuses a listing no tree can hold; which names a path may have is
-// git's to say (WriteTree).
+// git's to say (WriteTree), except NUL, which ends a record here, so git would
+// read the rest of the name as another entry.
 func indexInfo(entries []TreeEntry) (*bytes.Buffer, error) {
 	paths := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		if strings.ContainsRune(e.Name, '\x00') {
+			return nil, fmt.Errorf("git write-tree: %q holds a NUL byte, which ends an index-info record", e.Name)
+		}
 		if e.Type == ObjectTypeTree {
 			return nil, fmt.Errorf("git write-tree: %q is a tree; a listing names only what trees hold", e.Name)
 		}
