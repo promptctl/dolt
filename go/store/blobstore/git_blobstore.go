@@ -29,6 +29,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,15 +56,20 @@ type chunkPartSlice struct {
 	length int64
 }
 
-type treeWrite struct {
-	path string
-	oid  git.OID
+// putPlan is what a put places, each entry's Name a full path and each blob's
+// Size the bytes hashed into it.
+type putPlan struct {
+	// key is the key's own entry: the blob it holds, or the tree of its parts,
+	// whose id is computed from them, so the key's version is known before any
+	// commit holds it.
+	key git.TreeEntry
+	// parts are a chunked key's numbered part blobs, key/0001 onward, and
+	// nothing for a key held inline.
+	parts []git.TreeEntry
 }
 
-type putPlan struct {
-	writes []treeWrite
-	// If true, the key should be represented as a tree (chunked parts under key/NNNN).
-	chunked bool
+func (p putPlan) entries() []git.TreeEntry {
+	return append([]git.TreeEntry{p.key}, p.parts...)
 }
 
 // pendingWrite holds a deferred non-manifest write that will be flushed
@@ -73,17 +79,9 @@ type pendingWrite struct {
 	plan putPlan
 }
 
-type limitReadCloser struct {
-	r io.Reader
-	c io.Closer
-}
-
-func (l *limitReadCloser) Read(p []byte) (int, error) { return l.r.Read(p) }
-func (l *limitReadCloser) Close() error               { return l.c.Close() }
-
 type multiPartReadCloser struct {
-	ctx context.Context
-	api git.GitAPI
+	ctx  context.Context
+	open openSlice
 
 	slices []chunkPartSlice
 	curIdx int
@@ -107,11 +105,10 @@ func (m *multiPartReadCloser) Read(p []byte) (int, error) {
 			}
 			continue
 		}
-
-		n, err := m.readCurrent(p)
-		if n > 0 || err != nil {
-			return n, err
-		}
+		// [LAW:dataflow-not-control-flow] The loop only steps past exhausted
+		// parts; whatever the current part's read returns, (0, nil) for an
+		// empty |p| included, is this read's answer.
+		return m.readCurrent(p)
 	}
 }
 
@@ -123,7 +120,7 @@ func (m *multiPartReadCloser) ensureCurrent() error {
 		return nil
 	}
 	s := m.slices[m.curIdx]
-	rc, err := m.openSliceReader(s)
+	rc, err := m.open(m.ctx, s)
 	if err != nil {
 		return err
 	}
@@ -132,16 +129,42 @@ func (m *multiPartReadCloser) ensureCurrent() error {
 	return nil
 }
 
-func (m *multiPartReadCloser) openSliceReader(s chunkPartSlice) (io.ReadCloser, error) {
-	rc, err := m.api.BlobReader(m.ctx, git.OID(s.oidHex))
+// openSlice returns a reader positioned at a part slice's offset.
+type openSlice func(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error)
+
+// streamSlice opens a slice by streaming its part through git and discarding
+// the bytes before the slice's offset: right for one sequential pass.
+func streamSlice(api git.GitAPI) openSlice {
+	return func(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error) {
+		rc, err := api.BlobReader(ctx, git.OID(s.oidHex))
+		if err != nil {
+			return nil, err
+		}
+		if err := skipN(rc, s.offset); err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+		return rc, nil
+	}
+}
+
+// openMaterializedSlice opens a slice from its part's materialized copy, so
+// the many ranged reads of one part stream it through git once and each
+// reaches its offset with a seek.
+func (gbs *GitBlobstore) openMaterializedSlice(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error) {
+	mb, err := gbs.materializeBlob(ctx, git.OID(s.oidHex))
 	if err != nil {
 		return nil, err
 	}
-	if err := skipN(rc, s.offset); err != nil {
-		_ = rc.Close()
+	f, err := os.Open(mb.path)
+	if err != nil {
 		return nil, err
 	}
-	return rc, nil
+	if _, err := f.Seek(s.offset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (m *multiPartReadCloser) closeCurrentAndAdvance() error {
@@ -171,12 +194,9 @@ func (m *multiPartReadCloser) readCurrent(p []byte) (int, error) {
 		return 0, nil
 	}
 	if errors.Is(err, io.EOF) {
-		// End of underlying part blob; if we still expected bytes, that's corruption.
-		if m.rem > 0 {
-			return 0, io.ErrUnexpectedEOF
-		}
-		_ = m.closeCurrentAndAdvance()
-		return 0, nil
+		// Read only asks while the slice has bytes left, so a part that ends
+		// first is corrupt, or its git failed, which Close reports.
+		return 0, io.ErrUnexpectedEOF
 	}
 	return 0, err
 }
@@ -237,10 +257,8 @@ func (c *concatReadCloser) Read(p []byte) (int, error) {
 
 		n, err := c.curRC.Read(p)
 		if n > 0 {
-			// Preserve data; defer advancement until next Read call.
 			if err == io.EOF {
-				_ = c.closeCurrentAndAdvance()
-				return n, nil
+				return n, c.closeCurrentAndAdvance()
 			}
 			return n, err
 		}
@@ -272,10 +290,14 @@ func (c *concatReadCloser) Close() error {
 // of the commit referenced by a git ref (e.g. refs/dolt/data).
 //
 // Cache semantics:
-//   - GitBlobstore maintains an in-memory path->(oid,type) cache built from fetched heads.
-//   - The cache is monotonic/merge-only: once a non-manifest key is cached, it is treated
-//     as immutable and its mapping is not overwritten by later fetches.
-//   - The manifest is the exception: it is mutable and may be updated on fetch/merge.
+//   - GitBlobstore maintains an in-memory path->entry cache of the heads it has
+//     taken, in the order its syncs looked at the remote (see cacheEpoch), and
+//     of its own deferred writes.
+//   - A fetched head's listing only adds: a cached non-manifest key is treated
+//     as immutable and keeps its entry. The manifest is the exception, and
+//     takes every fetched head's.
+//   - A commit this instance pushed also forgets what it removed from its
+//     parent and replaces what it wrote.
 type GitBlobstore struct {
 	// closeCtx is the opener's context without its cancellation. Close has
 	// none of its own, and runs its git on this one: the opener's values,
@@ -295,7 +317,8 @@ type GitBlobstore struct {
 	// the remote state it last knew, shared by every instance on this remote.
 	lastKnownRef string
 	// writeMu serializes operations that mutate shared git refs and/or perform
-	// remote-managed write workflows (commit + push + cache update).
+	// remote-managed write workflows (commit + push + cache update). Reads
+	// never take it: a read does not wait for a push.
 	writeMu sync.Mutex
 	// pendingMu guards pendingWrites, which may be appended to by non-manifest Put/Concatenate
 	// while being flushed by CheckAndPut("manifest").
@@ -317,34 +340,41 @@ type GitBlobstore struct {
 	// Guarded by gbs.pendingMu.
 	pendingWrites []pendingWrite
 
-	// pendingCacheEvictions holds tree paths that were pruned during the last
-	// buildCommitForKeyWrite call. After a successful push, these are evicted
-	// from the in-memory cache. Protected by writeMu.
-	pendingCacheEvictions []string
-
 	// cacheMu guards all cache fields below.
 	cacheMu sync.RWMutex
-	// cacheHead is the last commit OID whose tree we merged into the cache.
-	// An empty value means "no cache merged yet".
+	// cacheHead is the remote head whose tree the cache last took, fetched or
+	// pushed by this instance: the remote state it last knew, which Close
+	// publishes. Empty until the first sync, and after a pushed commit the
+	// cache could not take in order.
 	cacheHead git.OID
-	// cacheObjects maps full tree paths to their object OID and type.
-	cacheObjects map[string]cachedGitObject
+	// cacheEpoch counts the changes to cacheHead. A sync notes it before it
+	// looks at the remote, and its take applies only if no other take applied
+	// since. So two takes apply in the order their syncs looked, each seeing
+	// the remote no older than the one before, and the cache never takes a
+	// head older than one it took — without a read ever waiting for a push.
+	// [LAW:no-ambient-temporal-coupling]
+	cacheEpoch uint64
+	// cacheObjects maps full tree paths to their entries, a blob's carrying its size.
+	cacheObjects map[string]git.TreeEntry
 	// cacheChildren maps a directory path to its immediate children entries. The
 	// entries' Name field is the base name (not a full path).
 	cacheChildren map[string][]git.TreeEntry
-	// lastSyncedAt is set after a successful syncForRead or fetchAlignAndMergeForWrite
-	// (via mergeCacheFromHead). Used to skip redundant back-to-back fetches.
+	// lastSyncedAt is when the cache last took a remote head. Used to skip
+	// redundant back-to-back fetches.
 	lastSyncedAt time.Time
 	// syncForReadTTL controls how long a recent sync remains valid. When non-zero,
 	// syncForRead will skip the fetch if the last sync completed within this duration.
 	// Defaults to defaultSyncForReadTTL. Set to 0 to disable dedup (useful in tests).
 	syncForReadTTL time.Duration
 
-	// materializeMu guards materializedBlobs and materializeDir.
+	// materializeMu guards materializedBlobs, materializeDir and materializeClosed.
 	materializeMu sync.Mutex
 	// materializeDir is a lazily-created temp directory holding the local copies
 	// of git blobs materialized for ranged reads. Removed wholesale on Close.
 	materializeDir string
+	// materializeClosed says Close removed materializeDir: a copy made after it
+	// would outlive the blobstore.
+	materializeClosed bool
 	// materializedBlobs maps an immutable blob OID to its local materialized copy.
 	// Git blobs are content-addressed, so the mapping never goes stale: a partial
 	// (ranged) read streams the whole blob to a seekable file exactly once, and
@@ -356,23 +386,19 @@ type GitBlobstore struct {
 // materializedBlob is a git blob copied once to a local seekable file so that
 // repeated ranged reads (e.g. NBS table-file footer/index/chunk reads) serve
 // from the file rather than re-streaming the blob through `git cat-file`. ready
-// is closed once path/size/err are populated; concurrent readers of the same OID
-// block on it so the blob is streamed only once.
+// is closed once path/err are populated; concurrent readers of the same OID
+// wait on it so the blob is streamed only once. abandoned says the copy failed
+// because the context of the reader that started it ended.
 type materializedBlob struct {
-	ready chan struct{}
-	path  string
-	size  int64
-	err   error
+	ready     chan struct{}
+	path      string
+	err       error
+	abandoned bool
 }
 
 var _ Blobstore = (*GitBlobstore)(nil)
 
-type cachedGitObject struct {
-	oid git.OID
-	typ git.ObjectType
-}
-
-func (gbs *GitBlobstore) cacheGetObject(path string) (cachedGitObject, bool) {
+func (gbs *GitBlobstore) cacheGetObject(path string) (git.TreeEntry, bool) {
 	gbs.cacheMu.RLock()
 	obj, ok := gbs.cacheObjects[path]
 	gbs.cacheMu.RUnlock()
@@ -450,9 +476,10 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 		lastKnownRef:      LastKnownRemoteRef(remoteName, remoteRef),
 		identity:          opts.Identity,
 		maxPartSize:       opts.MaxPartSize,
-		cacheObjects:      make(map[string]cachedGitObject),
+		cacheObjects:      make(map[string]git.TreeEntry),
 		cacheChildren:     make(map[string][]git.TreeEntry),
 		syncForReadTTL:    defaultSyncForReadTTL,
+		materializedBlobs: make(map[git.OID]*materializedBlob),
 	}, nil
 }
 
@@ -538,9 +565,39 @@ func isPathReferencedByManifest(path string, allowedNames map[string]bool) bool 
 	return allowedNames[base]
 }
 
-func (gbs *GitBlobstore) mergeCacheObjectLocked(path string, oid git.OID, typ git.ObjectType, overwrite bool) {
-	if _, ok := gbs.cacheObjects[path]; !ok || overwrite {
-		gbs.cacheObjects[path] = cachedGitObject{oid: oid, typ: typ}
+// mergeCacheEntriesLocked caches each of |entries|, whose Names are full
+// paths, as an object and as a child of its parent directory. An entry already
+// cached at a path is kept unless |overwrite| says the path was rewritten.
+func (gbs *GitBlobstore) mergeCacheEntriesLocked(entries []git.TreeEntry, overwrite func(path string) bool) {
+	touchedDirs := make(map[string]struct{})
+	for _, e := range entries {
+		rewritten := overwrite(e.Name)
+		if _, ok := gbs.cacheObjects[e.Name]; !ok || rewritten {
+			gbs.cacheObjects[e.Name] = e
+		}
+		parent, base := splitGitPathParentBase(e.Name)
+		child := e
+		child.Name = base
+		if gbs.mergeCacheChildLocked(parent, child, rewritten) {
+			touchedDirs[parent] = struct{}{}
+		}
+	}
+	// Deterministic ordering for callers that require sorted names (e.g. chunk parts 0001..).
+	for dir := range touchedDirs {
+		sort.Slice(gbs.cacheChildren[dir], func(i, j int) bool { return gbs.cacheChildren[dir][i].Name < gbs.cacheChildren[dir][j].Name })
+	}
+}
+
+// evictCacheLocked forgets |paths|: each as an object, as its parent's child,
+// and, for a directory, its own children.
+func (gbs *GitBlobstore) evictCacheLocked(paths []string) {
+	for _, p := range paths {
+		delete(gbs.cacheObjects, p)
+		delete(gbs.cacheChildren, p)
+		parent, base := splitGitPathParentBase(p)
+		// A fresh slice: cacheListChildren's callers may hold the old one.
+		kept := slices.DeleteFunc(slices.Clone(gbs.cacheChildren[parent]), func(e git.TreeEntry) bool { return e.Name == base })
+		gbs.cacheChildren[parent] = kept
 	}
 }
 
@@ -561,80 +618,82 @@ func (gbs *GitBlobstore) mergeCacheChildLocked(parent string, child git.TreeEntr
 	return true
 }
 
-func (gbs *GitBlobstore) sortCacheChildrenLocked(dirs map[string]struct{}) {
-	// Deterministic ordering for callers that require sorted names (e.g. chunk parts 0001..).
-	for dir := range dirs {
-		sort.Slice(gbs.cacheChildren[dir], func(i, j int) bool { return gbs.cacheChildren[dir][i].Name < gbs.cacheChildren[dir][j].Name })
-	}
+// observeCache returns the epoch a sync notes before it looks at the remote.
+func (gbs *GitBlobstore) observeCache() uint64 {
+	gbs.cacheMu.RLock()
+	defer gbs.cacheMu.RUnlock()
+	return gbs.cacheEpoch
 }
 
-// mergeCacheFromHead additively merges the tree entries from the given head
-// commit into the cache. Existing entries are never overwritten — the cache is
-// append-only — except for the manifest, which must always reflect the latest
-// remote state.
-func (gbs *GitBlobstore) mergeCacheFromHead(ctx context.Context, head git.OID) error {
-	if head == "" {
-		return fmt.Errorf("gitblobstore: cannot merge cache for empty head")
-	}
-
+// mergeCacheFromHead takes the tree of |head|, fetched by a sync that noted
+// |epoch|, listing it only when the cache has not already taken it, and
+// reports whether the cache now holds |head|.
+func (gbs *GitBlobstore) mergeCacheFromHead(ctx context.Context, epoch uint64, head git.OID) (bool, error) {
 	gbs.cacheMu.RLock()
-	if gbs.cacheHead == head {
-		gbs.cacheMu.RUnlock()
-		return nil
-	}
+	taken := gbs.cacheHead == head
 	gbs.cacheMu.RUnlock()
-
+	if taken {
+		return true, nil
+	}
 	entries, err := gbs.api.ListTreeRecursive(ctx, head)
 	if err != nil {
-		return err
+		return false, err
 	}
+	return gbs.takeListing(epoch, head, entries), nil
+}
 
+// takeListing additively merges |entries|, the recursive listing of remote
+// |head|'s tree, into the cache, if no take applied since |epoch|. Existing
+// entries are never overwritten except the manifest, which takes |head|'s. It
+// reports whether the cache now holds |head|: taken here, or by another sync
+// that took it first.
+func (gbs *GitBlobstore) takeListing(epoch uint64, head git.OID, entries []git.TreeEntry) bool {
 	gbs.cacheMu.Lock()
-
-	// Double-check under write lock for concurrent callers.
-	if gbs.cacheHead == head {
-		gbs.cacheMu.Unlock()
-		return nil
+	defer gbs.cacheMu.Unlock()
+	if gbs.cacheEpoch != epoch {
+		return gbs.cacheHead == head
 	}
+	gbs.mergeCacheEntriesLocked(entries, func(path string) bool { return path == gitblobstoreManifestKey })
+	gbs.setCacheHeadLocked(head, time.Now())
+	return true
+}
 
-	// Defensive: allow zero-value GitBlobstore in tests; initialize once if nil.
-	if gbs.cacheObjects == nil {
-		gbs.cacheObjects = make(map[string]cachedGitObject)
-	}
-	if gbs.cacheChildren == nil {
-		gbs.cacheChildren = make(map[string][]git.TreeEntry)
-	}
-
-	touchedDirs := make(map[string]struct{})
-
-	for _, e := range entries {
-		if e.Name == "" {
-			continue
+// takeCommit brings the cache to |built|, a commit this instance pushed over
+// |parent|, noting |epoch| before the push: it takes the parent's listing,
+// forgets what the commit removed from it, and takes the commit's own entries
+// for everything it wrote. This needs no git, and it happens under one lock,
+// so no reader sees the cache between forgetting a key and learning it again.
+//
+// The parent's listing is taken again here, so the commit lands whole even
+// over a take that came between the parent's and |epoch|. A take that
+// applied since |epoch| may have looked at the remote before the push or
+// after it, so the commit cannot be placed in order. Then the cache forgets
+// every path the commit touched and its head, and the next read looks again:
+// what it learns there is the remote's, in order.
+func (gbs *GitBlobstore) takeCommit(epoch uint64, parent []git.TreeEntry, built builtCommit) {
+	gbs.cacheMu.Lock()
+	defer gbs.cacheMu.Unlock()
+	if gbs.cacheEpoch != epoch {
+		touched := slices.Clone(built.removed)
+		for _, e := range built.written {
+			touched = append(touched, e.Name)
 		}
-
-		// The manifest is the only entry that changes content at the same
-		// path, so it must always be overwritten to reflect the latest state.
-		overwrite := e.Name == gitblobstoreManifestKey
-		gbs.mergeCacheObjectLocked(e.Name, e.OID, e.Type, overwrite)
-
-		// Merge parent -> child membership (ensure presence; overwrite manifest only).
-		parent, base := splitGitPathParentBase(e.Name)
-		if base == "" {
-			continue
-		}
-
-		child := git.TreeEntry{Mode: e.Mode, Type: e.Type, OID: e.OID, Name: base}
-		if gbs.mergeCacheChildLocked(parent, child, overwrite) {
-			touchedDirs[parent] = struct{}{}
-		}
+		gbs.evictCacheLocked(touched)
+		gbs.setCacheHeadLocked("", time.Time{})
+		return
 	}
+	gbs.mergeCacheEntriesLocked(parent, func(path string) bool { return path == gitblobstoreManifestKey })
+	gbs.evictCacheLocked(built.removed)
+	gbs.mergeCacheEntriesLocked(built.written, func(string) bool { return true })
+	gbs.setCacheHeadLocked(built.commit, time.Now())
+}
 
-	gbs.sortCacheChildrenLocked(touchedDirs)
-
+// setCacheHeadLocked records that the cache holds |head|'s tree, as of
+// |syncedAt|, as one more change to cacheHead.
+func (gbs *GitBlobstore) setCacheHeadLocked(head git.OID, syncedAt time.Time) {
 	gbs.cacheHead = head
-	gbs.lastSyncedAt = time.Now()
-	gbs.cacheMu.Unlock()
-	return nil
+	gbs.lastSyncedAt = syncedAt
+	gbs.cacheEpoch++
 }
 
 func (gbs *GitBlobstore) Path() string {
@@ -705,8 +764,9 @@ func (gbs *GitBlobstore) Close() error {
 		return err
 	}
 
-	// Published before the deletes and not after them: the tracking ref is the
-	// value being published, so deleting first would leave nothing to publish.
+	// Published before the deletes: cacheHead may be a commit only this
+	// instance's own refs hold, and the published ref must hold it before
+	// they let go of it.
 	publishErr := gbs.publishLastKnownLocked(ctx)
 	return errors.Join(
 		publishErr,
@@ -715,14 +775,17 @@ func (gbs *GitBlobstore) Close() error {
 	)
 }
 
-// publishLastKnownLocked points the shared last-known ref at this instance's
-// tracking ref. An instance that never synced has no tracking ref and nothing
-// to publish, so the last-known ref keeps whatever an earlier instance left.
-// The caller holds writeMu.
+// publishLastKnownLocked points the shared last-known ref at cacheHead, the
+// remote state this instance last knew: what it last fetched, or what it last
+// pushed. An instance that never synced has nothing to publish, so the
+// last-known ref keeps whatever an earlier instance left. The caller holds
+// writeMu.
 func (gbs *GitBlobstore) publishLastKnownLocked(ctx context.Context) error {
-	head, ok, err := gbs.api.TryResolveRefCommit(ctx, gbs.remoteTrackingRef)
-	if err != nil || !ok {
-		return err
+	gbs.cacheMu.RLock()
+	head := gbs.cacheHead
+	gbs.cacheMu.RUnlock()
+	if head == "" {
+		return nil
 	}
 	return gbs.api.UpdateRef(ctx, gbs.lastKnownRef, head, "gitblobstore: publish last-known remote state")
 }
@@ -836,7 +899,7 @@ func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
 	}
 
 	// Dedup guard: skip the fetch if we synced recently. The write path
-	// (fetchAlignAndMergeForWrite) always does its own unconditional fetch,
+	// (fetchParentForWrite) always does its own unconditional fetch,
 	// so this only affects read-path callers (Get/Exists).
 	if ttl := gbs.syncForReadTTL; ttl > 0 {
 		gbs.cacheMu.RLock()
@@ -847,28 +910,53 @@ func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
 		}
 	}
 
-	// Fetch remote ref into our remote-tracking ref.
-	err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, gbs.remoteTrackingRef)
+	// A sync whose take another, possibly older, take beat looks again; the
+	// next look starts after that take, so it applies unless yet another
+	// lands while it looks.
+	for {
+		taken, err := gbs.syncOnce(ctx)
+		if err != nil || taken {
+			return err
+		}
+	}
+}
+
+// syncOnce fetches the remote head and takes its tree, and reports whether
+// the cache now holds it.
+func (gbs *GitBlobstore) syncOnce(ctx context.Context) (bool, error) {
+	epoch := gbs.observeCache()
+	head, err := gbs.fetchHead(ctx)
 	if err != nil {
-		// An absent remote ref is treated as an empty store. This is required for NBS open
-		// (manifest ParseIfExists) against a freshly-initialized remote.
+		return false, err
+	}
+	if head == "" {
+		// An empty store, which the cache holds already: this is required
+		// for NBS open (manifest ParseIfExists) against a freshly-initialized
+		// remote.
+		return true, nil
+	}
+	return gbs.mergeCacheFromHead(ctx, epoch, head)
+}
+
+// fetchHead fetches the remote head into the tracking ref and returns it, or
+// "" when the remote ref does not exist: an empty store. A failed fetch is a
+// gitblobstoreFetchRefError, which a write retries.
+func (gbs *GitBlobstore) fetchHead(ctx context.Context) (git.OID, error) {
+	if err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, gbs.remoteTrackingRef); err != nil {
 		var rnf *git.RefNotFoundError
 		if errors.As(err, &rnf) && rnf.Ref == gbs.remoteRef {
-			return nil
+			return "", nil
 		}
-		return err
+		return "", &gitblobstoreFetchRefError{err: err}
 	}
-
-	remoteHead, okRemote, err := gbs.api.TryResolveRefCommit(ctx, gbs.remoteTrackingRef)
+	head, ok, err := gbs.api.TryResolveRefCommit(ctx, gbs.remoteTrackingRef)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !okRemote {
-		return &git.RefNotFoundError{Ref: gbs.remoteTrackingRef}
+	if !ok {
+		return "", &git.RefNotFoundError{Ref: gbs.remoteTrackingRef}
 	}
-
-	// Merge cache to reflect fetched contents.
-	return gbs.mergeCacheFromHead(ctx, remoteHead)
+	return head, nil
 }
 
 type gitblobstoreFetchRefError struct {
@@ -878,38 +966,57 @@ type gitblobstoreFetchRefError struct {
 func (e *gitblobstoreFetchRefError) Error() string { return e.err.Error() }
 func (e *gitblobstoreFetchRefError) Unwrap() error { return e.err }
 
-func (gbs *GitBlobstore) fetchAlignAndMergeForWrite(ctx context.Context) (remoteHead git.OID, ok bool, err error) {
-	if err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, gbs.remoteTrackingRef); err != nil {
-		// If the remote ref is missing, treat this as an empty store and bootstrap on write.
-		var rnf *git.RefNotFoundError
-		if errors.As(err, &rnf) && rnf.Ref == gbs.remoteRef {
-			return "", false, nil
-		}
-		return "", false, &gitblobstoreFetchRefError{err: err}
-	}
+// parentCommit is the remote head a write commits on top of, and the
+// recursive listing of its tree. An empty remote has no head (""), which is
+// also the lease that says the remote ref must still be missing, and lists
+// nothing.
+type parentCommit struct {
+	head git.OID
+	tree []git.TreeEntry
+}
 
-	remoteHead, ok, err = gbs.api.TryResolveRefCommit(ctx, gbs.remoteTrackingRef)
-	if err != nil {
-		return "", false, err
+// fetchParentForWrite fetches the remote head a write builds on, points the
+// owned local ref at it, and lists its tree, once: the listing builds the
+// commit, answers CheckAndPut's version check, and is taken into the cache.
+// [LAW:one-source-of-truth] A write's fetch is a sync like a read's, taken in
+// the same order and looked at again when another head's take beats it, so a
+// write that loses its race leaves the cache where its CheckAndPutError says
+// the remote is.
+func (gbs *GitBlobstore) fetchParentForWrite(ctx context.Context) (parentCommit, error) {
+	for {
+		parent, taken, err := gbs.fetchParentOnce(ctx)
+		if err != nil || taken {
+			return parent, err
+		}
 	}
-	if !ok {
-		return "", false, &git.RefNotFoundError{Ref: gbs.remoteTrackingRef}
+}
+
+// fetchParentOnce fetches and lists a write's parent and takes it into the
+// cache, reporting whether the cache now holds it.
+func (gbs *GitBlobstore) fetchParentOnce(ctx context.Context) (parentCommit, bool, error) {
+	epoch := gbs.observeCache()
+	head, err := gbs.fetchHead(ctx)
+	if err != nil {
+		return parentCommit{}, false, err
+	}
+	if head == "" {
+		// An empty remote: bootstrap on write.
+		return parentCommit{}, true, nil
 	}
 
 	// Force-set owned local ref to remote head (remote is source-of-truth).
-	if err := gbs.api.UpdateRef(ctx, gbs.localRef, remoteHead, "gitblobstore: sync write"); err != nil {
-		return "", false, err
+	if err := gbs.api.UpdateRef(ctx, gbs.localRef, head, "gitblobstore: sync write"); err != nil {
+		return parentCommit{}, false, err
 	}
 
-	// Merge cache to reflect fetched contents.
-	if err := gbs.mergeCacheFromHead(ctx, remoteHead); err != nil {
-		return "", false, err
+	tree, err := gbs.api.ListTreeRecursive(ctx, head)
+	if err != nil {
+		return parentCommit{}, false, fmt.Errorf("gitblobstore: listing parent tree: %w", err)
 	}
-
-	return remoteHead, true, nil
+	return parentCommit{head: head, tree: tree}, gbs.takeListing(epoch, head, tree), nil
 }
 
-func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, key, msg string, build func(parent git.OID, ok bool) (git.OID, error)) (string, error) {
+func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, msg string, build func(parent parentCommit) (builtCommit, error)) (string, error) {
 	if err := gbs.validateRemoteManaged(); err != nil {
 		return "", err
 	}
@@ -921,7 +1028,7 @@ func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, key, msg string
 
 	var ver string
 	op := func() error {
-		remoteHead, okRemote, err := gbs.fetchAlignAndMergeForWrite(ctx)
+		parent, err := gbs.fetchParentForWrite(ctx)
 		if err != nil {
 			var fe *gitblobstoreFetchRefError
 			if errors.As(err, &fe) {
@@ -931,65 +1038,28 @@ func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, key, msg string
 		}
 
 		// Apply this operation's changes on top of the remote head (or empty store).
-		newCommit, err := build(remoteHead, okRemote)
+		built, err := build(parent)
 		if err != nil {
 			return backoff.Permanent(err)
 		}
 
-		if err := gbs.api.UpdateRef(ctx, gbs.localRef, newCommit, msg); err != nil {
+		if err := gbs.api.UpdateRef(ctx, gbs.localRef, built.commit, msg); err != nil {
 			return backoff.Permanent(err)
 		}
 
-		// Push local ref to remote with lease.
-		if err := gbs.api.PushRefWithLease(ctx, gbs.remoteName, gbs.localRef, gbs.remoteRef, remoteHead); err != nil {
+		// Push local ref to remote with lease, noting the cache's epoch first:
+		// a take after this may have seen the remote after the push.
+		epoch := gbs.observeCache()
+		if err := gbs.api.PushRefWithLease(ctx, gbs.remoteName, gbs.localRef, gbs.remoteRef, parent.head); err != nil {
 			return err
 		}
 
-		// The lease push succeeded, so the remote ref now IS newCommit, and the
-		// tracking ref says so — the same thing git push does to a
-		// remote-tracking ref. Left at the pre-push head, it would hand Close a
-		// stale state to publish, and the cache would forget what it just pushed.
-		if err := gbs.api.UpdateRef(ctx, gbs.remoteTrackingRef, newCommit, msg); err != nil {
-			return backoff.Permanent(err)
-		}
-
-		// Merge cache additively to reflect the new head after a successful push.
-		if err := gbs.mergeCacheFromHead(ctx, newCommit); err != nil {
-			return backoff.Permanent(err)
-		}
-
-		// Evict any entries that were pruned during buildCommitForKeyWrite.
-		if len(gbs.pendingCacheEvictions) > 0 {
-			gbs.cacheMu.Lock()
-			for _, p := range gbs.pendingCacheEvictions {
-				delete(gbs.cacheObjects, p)
-				parent, _ := splitGitPathParentBase(p)
-				delete(gbs.cacheChildren, parent)
-			}
-			gbs.cacheMu.Unlock()
-			gbs.pendingCacheEvictions = nil
-		}
-
-		// Force-update the cache entry for the key we just wrote, since the
-		// additive merge won't overwrite a stale entry from a previous commit.
-		keyOID, keyType, err := gbs.api.ResolvePathObject(ctx, newCommit, key)
-		if err != nil {
-			return backoff.Permanent(err)
-		}
-		gbs.cacheMu.Lock()
-		gbs.mergeCacheObjectLocked(key, keyOID, keyType, true)
-		parent, base := splitGitPathParentBase(key)
-		if base != "" {
-			mode := "100644"
-			if keyType == git.ObjectTypeTree {
-				mode = "040000"
-			}
-			child := git.TreeEntry{Mode: mode, Type: keyType, OID: keyOID, Name: base}
-			gbs.mergeCacheChildLocked(parent, child, true)
-		}
-		gbs.cacheMu.Unlock()
-
-		ver = keyOID.String()
+		// [LAW:no-silent-failure] The push landed, so nothing after it can
+		// fail: an error now would tell the caller a landed write failed, and
+		// CheckAndPut would queue its flushed writes again. The version was
+		// known before the push and the cache update needs no git.
+		gbs.takeCommit(epoch, parent.tree, built)
+		ver = built.version
 		return nil
 	}
 
@@ -1003,30 +1073,40 @@ func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, key, msg string
 }
 
 func (gbs *GitBlobstore) putWithRemoteSync(ctx context.Context, key string, plan putPlan, msg string) (string, error) {
-	return gbs.remoteManagedWrite(ctx, key, msg, func(remoteHead git.OID, ok bool) (git.OID, error) {
-		return gbs.buildCommitForKeyWrite(ctx, remoteHead, ok, key, plan, msg, nil, nil)
+	return gbs.remoteManagedWrite(ctx, msg, func(parent parentCommit) (builtCommit, error) {
+		return gbs.buildCommit(ctx, parent, pendingWrite{key: key, plan: plan}, nil, keepEveryPath, msg)
 	})
 }
 
-func (gbs *GitBlobstore) checkAndPutWithRemoteSync(ctx context.Context, expectedVersion, key string, totalSize int64, reader io.Reader, msg string, extraWrites []pendingWrite, allowedTableNames map[string]bool) (string, error) {
+func (gbs *GitBlobstore) checkAndPutWithRemoteSync(ctx context.Context, expectedVersion, key string, totalSize int64, reader io.Reader, msg string, flushed []pendingWrite, keep keepPath) (string, error) {
 	var cachedPlan *putPlan
-	return gbs.remoteManagedWrite(ctx, key, msg, func(remoteHead git.OID, ok bool) (git.OID, error) {
-		actualKeyVersion, err := gbs.currentKeyVersion(ctx, remoteHead, ok, key)
-		if err != nil {
-			return git.OID(""), err
-		}
-		if expectedVersion != actualKeyVersion {
-			return git.OID(""), CheckAndPutError{Key: key, ExpectedVersion: expectedVersion, ActualVersion: actualKeyVersion}
+	return gbs.remoteManagedWrite(ctx, msg, func(parent parentCommit) (builtCommit, error) {
+		// [LAW:one-source-of-truth] The version checked is the key's in the
+		// very tree the push's lease protects, not the cache's, which a
+		// concurrent read may have moved.
+		if actual := versionAt(parent.tree, key); actual != expectedVersion {
+			return builtCommit{}, CheckAndPutError{Key: key, ExpectedVersion: expectedVersion, ActualVersion: actual}
 		}
 		if cachedPlan == nil {
 			plan, err := gbs.planPutWrites(ctx, key, totalSize, reader)
 			if err != nil {
-				return git.OID(""), err
+				return builtCommit{}, err
 			}
 			cachedPlan = &plan
 		}
-		return gbs.buildCommitForKeyWrite(ctx, remoteHead, ok, key, *cachedPlan, msg, extraWrites, allowedTableNames)
+		return gbs.buildCommit(ctx, parent, pendingWrite{key: key, plan: *cachedPlan}, flushed, keep, msg)
 	})
+}
+
+// versionAt is the version |key| has in |tree|, a recursive listing: the id
+// of the object at |key|, or "" where the tree holds nothing there.
+func versionAt(tree []git.TreeEntry, key string) string {
+	for _, e := range tree {
+		if e.Name == key {
+			return e.OID.String()
+		}
+	}
+	return ""
 }
 
 func (gbs *GitBlobstore) Exists(ctx context.Context, key string) (bool, error) {
@@ -1072,73 +1152,56 @@ func (gbs *GitBlobstore) Get(ctx context.Context, key string, br BlobRange) (io.
 }
 
 func (gbs *GitBlobstore) getFromCache(ctx context.Context, key string, br BlobRange) (io.ReadCloser, uint64, string, error) {
-	obj, ok := gbs.cacheGetObject(key)
-	if !ok {
-		return nil, 0, "", NotFound{Key: key}
-	}
-
-	switch obj.typ {
-	case git.ObjectTypeBlob:
-		// A full read is a single sequential pass, so stream the blob directly.
-		// A partial (ranged) read is the NBS footer/index/chunk access pattern
-		// that hits the same blob many times; serving each range by streaming the
-		// whole blob and discarding the prefix is O(reads * blobsize). Materialize
-		// the blob to a seekable local file once and serve every range from it.
-		if br.isAllRange() {
-			sz, err := gbs.api.BlobSize(ctx, obj.oid)
-			if err != nil {
-				return nil, 0, "", err
-			}
-			rc, err := gbs.api.BlobReader(ctx, obj.oid)
-			if err != nil {
-				return nil, 0, "", err
-			}
-			// Per-key version: blob object id.
-			return sliceInlineBlob(rc, sz, br, obj.oid.String())
-		}
-		// Per-key version: blob object id.
-		return gbs.getMaterializedBlobRange(ctx, obj.oid, br)
-
-	case git.ObjectTypeTree:
-		// Per-key version: tree object id at this key.
-		rc, sz, err := gbs.openChunkedTreeRange(ctx, key, br)
-		return rc, sz, obj.oid.String(), err
-
-	default:
-		return nil, 0, "", fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.typ, key)
-	}
-}
-
-func (gbs *GitBlobstore) openChunkedTreeRange(ctx context.Context, key string, br BlobRange) (io.ReadCloser, uint64, error) {
-	entries, ok := gbs.cacheListChildren(key)
-	if !ok {
-		return nil, 0, NotFound{Key: key}
-	}
-	parts, totalSize, err := gbs.validateAndSizeChunkedParts(ctx, entries)
+	obj, parts, totalSize, err := gbs.cachedParts(key)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
-
-	total := int64(totalSize)
-	start, end, err := normalizeRange(total, br.offset, br.length)
+	start, end, err := normalizeRange(int64(totalSize), br.offset, br.length)
 	if err != nil {
-		return nil, totalSize, err
+		return nil, totalSize, "", err
 	}
 	slices, err := sliceChunkParts(parts, start, end)
 	if err != nil {
-		return nil, totalSize, err
+		return nil, totalSize, "", err
 	}
-
-	// Stream across part blobs.
-	streamRC := &multiPartReadCloser{
-		ctx:    ctx,
-		api:    gbs.api,
-		slices: slices,
+	// [LAW:single-enforcer] The one choice of how a read reaches its bytes,
+	// for an inline blob and a chunked object alike. A full read is a single
+	// sequential pass, so it streams each part once. A ranged read is the NBS
+	// footer/index/chunk access pattern that hits the same blob many times;
+	// streaming the part and discarding the prefix for each is
+	// O(reads * blobsize), so ranges are served from a materialized copy.
+	open := streamSlice(gbs.api)
+	if !br.isAllRange() {
+		open = gbs.openMaterializedSlice
 	}
-	return streamRC, totalSize, nil
+	// Per-key version: the object id at this key, a blob's or a tree's.
+	return &multiPartReadCloser{ctx: ctx, open: open, slices: slices}, totalSize, obj.OID.String(), nil
 }
 
-func (gbs *GitBlobstore) validateAndSizeChunkedParts(ctx context.Context, entries []git.TreeEntry) ([]chunkPartRef, uint64, error) {
+// cachedParts returns the cached object at |key|, the blobs that hold its
+// bytes in order, and their total size: an inline blob is its own one part, a
+// chunked object a tree of numbered parts.
+func (gbs *GitBlobstore) cachedParts(key string) (git.TreeEntry, []chunkPartRef, uint64, error) {
+	obj, ok := gbs.cacheGetObject(key)
+	if !ok {
+		return obj, nil, 0, NotFound{Key: key}
+	}
+	switch obj.Type {
+	case git.ObjectTypeBlob:
+		return obj, []chunkPartRef{{oidHex: obj.OID.String(), size: uint64(obj.Size)}}, uint64(obj.Size), nil
+	case git.ObjectTypeTree:
+		entries, ok := gbs.cacheListChildren(key)
+		if !ok {
+			return obj, nil, 0, NotFound{Key: key}
+		}
+		parts, total, err := validateAndSizeChunkedParts(entries)
+		return obj, parts, total, err
+	default:
+		return obj, nil, 0, fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.Type, key)
+	}
+}
+
+func validateAndSizeChunkedParts(entries []git.TreeEntry) ([]chunkPartRef, uint64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("gitblobstore: chunked tree has no parts")
 	}
@@ -1169,20 +1232,25 @@ func (gbs *GitBlobstore) validateAndSizeChunkedParts(ctx context.Context, entrie
 			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
 		}
 
-		sz, err := gbs.api.BlobSize(ctx, e.OID)
-		if err != nil {
-			return nil, 0, err
-		}
-		if sz < 0 {
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part size %d for %q", sz, e.Name)
-		}
-		if uint64(sz) > math.MaxUint64-total {
+		sz := uint64(e.Size)
+		if sz > math.MaxUint64-total {
 			return nil, 0, fmt.Errorf("gitblobstore: total size overflow")
 		}
-		total += uint64(sz)
-		parts = append(parts, chunkPartRef{oidHex: e.OID.String(), size: uint64(sz)})
+		total += sz
+		parts = append(parts, chunkPartRef{oidHex: e.OID.String(), size: sz})
 	}
 	return parts, total, nil
+}
+
+// deferrable reports whether a write to |key| may wait in the queue for the
+// next manifest commit: a key of one path segment, which every tree can take,
+// since a write replaces whatever its key held. A nested key commits at once,
+// so a tree that cannot hold it, with a file at one of its parents, is
+// refused to the write that asked, rather than to every later manifest
+// commit the queued write would fail. The manifest always commits at once.
+// [LAW:single-enforcer] WriteTree stays the one judge of what a tree can hold.
+func deferrable(key string) bool {
+	return key != gitblobstoreManifestKey && !strings.Contains(key, "/")
 }
 
 func (gbs *GitBlobstore) Put(ctx context.Context, key string, totalSize int64, reader io.Reader) (string, error) {
@@ -1191,11 +1259,11 @@ func (gbs *GitBlobstore) Put(ctx context.Context, key string, totalSize int64, r
 		return "", err
 	}
 
-	// For non-manifest keys, skip remote sync entirely: check cache, hash locally,
+	// A deferrable key skips remote sync entirely: check cache, hash locally,
 	// and defer the write to be flushed in the next CheckAndPut("manifest").
-	if key != gitblobstoreManifestKey {
+	if deferrable(key) {
 		if obj, ok := gbs.cacheGetObject(key); ok {
-			return obj.oid.String(), nil
+			return obj.OID.String(), nil
 		}
 		plan, err := gbs.planPutWrites(ctx, key, totalSize, reader)
 		if err != nil {
@@ -1204,7 +1272,7 @@ func (gbs *GitBlobstore) Put(ctx context.Context, key string, totalSize int64, r
 		return gbs.enqueuePendingWrite(key, plan), nil
 	}
 
-	// Manifest key: fall through to existing remote-synced path.
+	// Any other key commits now.
 	msg := fmt.Sprintf("gitblobstore: put %s", key)
 	plan, err := gbs.planPutWrites(ctx, key, totalSize, reader)
 	if err != nil {
@@ -1215,67 +1283,49 @@ func (gbs *GitBlobstore) Put(ctx context.Context, key string, totalSize int64, r
 
 // cacheUpdateForPlan updates the in-memory cache for a locally-hashed putPlan
 // so that subsequent reads (e.g. Concatenate source resolution) can find the data.
-func (gbs *GitBlobstore) cacheUpdateForPlan(key string, plan putPlan) {
+func (gbs *GitBlobstore) cacheUpdateForPlan(plan putPlan) {
 	gbs.cacheMu.Lock()
 	defer gbs.cacheMu.Unlock()
-
-	if plan.chunked {
-		// For chunked writes, cache each part blob and the parent directory's children.
-		// Use the first part's OID as a placeholder tree OID for version consistency
-		// between Put and idempotent re-Put. The actual tree OID is computed at commit time.
-		placeholderOID := git.OID("")
-		if len(plan.writes) > 0 {
-			placeholderOID = plan.writes[0].oid
-		}
-		gbs.mergeCacheObjectLocked(key, placeholderOID, git.ObjectTypeTree, false)
-		touchedDirs := make(map[string]struct{})
-		for _, w := range plan.writes {
-			gbs.mergeCacheObjectLocked(w.path, w.oid, git.ObjectTypeBlob, false)
-			parent, base := splitGitPathParentBase(w.path)
-			if base != "" {
-				child := git.TreeEntry{Mode: "100644", Type: git.ObjectTypeBlob, OID: w.oid, Name: base}
-				if gbs.mergeCacheChildLocked(parent, child, false) {
-					touchedDirs[parent] = struct{}{}
-				}
-			}
-		}
-		gbs.sortCacheChildrenLocked(touchedDirs)
-	} else if len(plan.writes) == 1 {
-		w := plan.writes[0]
-		gbs.mergeCacheObjectLocked(w.path, w.oid, git.ObjectTypeBlob, false)
-	}
+	gbs.mergeCacheEntriesLocked(plan.entries(), func(string) bool { return false })
 }
 
 func (gbs *GitBlobstore) planPutWrites(ctx context.Context, key string, totalSize int64, reader io.Reader) (putPlan, error) {
 	// Minimal policy: chunk only when explicitly enabled and |totalSize| exceeds MaxPartSize.
 	if gbs.maxPartSize == 0 || totalSize <= 0 || uint64(totalSize) <= gbs.maxPartSize {
-		blobOID, err := gbs.api.HashObject(ctx, reader)
+		counted := &countingReader{r: reader}
+		blobOID, err := gbs.api.HashObject(ctx, counted)
 		if err != nil {
 			return putPlan{}, err
 		}
-		return putPlan{writes: []treeWrite{{path: key, oid: blobOID}}}, nil
+		return putPlan{key: blobWrite(key, blobOID, counted.n)}, nil
 	}
 
-	_, partOIDs, _, err := gbs.hashParts(ctx, reader)
+	parts, err := gbs.hashParts(ctx, reader)
 	if err != nil {
 		return putPlan{}, err
 	}
-	if len(partOIDs) == 0 {
+	if len(parts) == 0 {
 		return putPlan{}, fmt.Errorf("gitblobstore: chunked write for key %q produced no parts", key)
 	}
 
-	writes := make([]treeWrite, 0, len(partOIDs))
-	for i, p := range partOIDs {
-		partName := fmt.Sprintf("%0*d", gitblobstorePartNameWidth, i+1)
-		writes = append(writes, treeWrite{path: key + "/" + partName, oid: p})
+	entries := make([]git.TreeEntry, len(parts))
+	for i, p := range parts {
+		entries[i] = blobWrite(fmt.Sprintf("%0*d", gitblobstorePartNameWidth, i+1), git.OID(p.oidHex), int64(p.size))
 	}
-	return putPlan{writes: writes, chunked: true}, nil
+	treeOID, err := git.TreeOID(entries)
+	if err != nil {
+		return putPlan{}, err
+	}
+	for i := range entries {
+		entries[i].Name = key + "/" + entries[i].Name
+	}
+	return putPlan{key: git.TreeEntry{Mode: "040000", Type: git.ObjectTypeTree, OID: treeOID, Name: key}, parts: entries}, nil
 }
 
-func (gbs *GitBlobstore) hashParts(ctx context.Context, reader io.Reader) (parts []chunkPartRef, partOIDs []git.OID, total uint64, err error) {
+func (gbs *GitBlobstore) hashParts(ctx context.Context, reader io.Reader) (parts []chunkPartRef, err error) {
 	max := int64(gbs.maxPartSize)
 	if max <= 0 {
-		return nil, nil, 0, fmt.Errorf("gitblobstore: invalid maxPartSize %d", gbs.maxPartSize)
+		return nil, fmt.Errorf("gitblobstore: invalid maxPartSize %d", gbs.maxPartSize)
 	}
 
 	buf := make([]byte, max)
@@ -1286,7 +1336,7 @@ func (gbs *GitBlobstore) hashParts(ctx context.Context, reader io.Reader) (parts
 				break
 			}
 			if !errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return nil, nil, 0, rerr
+				return nil, rerr
 			}
 			// ErrUnexpectedEOF: process final short chunk and stop.
 		}
@@ -1296,16 +1346,31 @@ func (gbs *GitBlobstore) hashParts(ctx context.Context, reader io.Reader) (parts
 		partBytes := append([]byte(nil), buf[:n]...)
 		oid, err := gbs.api.HashObject(ctx, bytes.NewReader(partBytes))
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, err
 		}
-		partOIDs = append(partOIDs, oid)
 		parts = append(parts, chunkPartRef{oidHex: oid.String(), size: uint64(n)})
-		total += uint64(n)
 		if errors.Is(rerr, io.ErrUnexpectedEOF) {
 			break
 		}
 	}
-	return parts, partOIDs, total, nil
+	return parts, nil
+}
+
+// blobWrite is the tree entry for writing blob |oid| of |size| bytes at |path|.
+func blobWrite(path string, oid git.OID, size int64) git.TreeEntry {
+	return git.TreeEntry{Mode: "100644", Type: git.ObjectTypeBlob, OID: oid, Name: path, Size: size}
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func (gbs *GitBlobstore) casRetryPolicy(ctx context.Context) backoff.BackOff {
@@ -1319,80 +1384,24 @@ func (gbs *GitBlobstore) casRetryPolicy(ctx context.Context) backoff.BackOff {
 	return backoff.WithContext(backoff.WithMaxRetries(bo, maxRetries), ctx)
 }
 
-func (gbs *GitBlobstore) buildCommitForKeyWrite(ctx context.Context, parent git.OID, hasParent bool, key string, plan putPlan, msg string, extraWrites []pendingWrite, allowedTableNames map[string]bool) (git.OID, error) {
-	_, indexFile, cleanup, err := git.NewTempIndex()
+// builtCommit is a commit a write built: the version it gives the key, every
+// entry its writes placed, and the paths of its parent's tree it removed. Once
+// the commit is pushed, the cache forgets |removed| and takes |written|.
+type builtCommit struct {
+	commit  git.OID
+	version string
+	written []git.TreeEntry
+	removed []string
+}
+
+// buildCommit commits |write|, preceded by the |flushed| writes it carries,
+// over |parent|, keeping the paths of the parent's tree |keep| keeps.
+func (gbs *GitBlobstore) buildCommit(ctx context.Context, parent parentCommit, write pendingWrite, flushed []pendingWrite, keep keepPath, msg string) (builtCommit, error) {
+	writes := append(slices.Clone(flushed), write)
+	tree, pruned, replaced := commitTree(parent.tree, keep, writes)
+	treeOID, err := gbs.api.WriteTree(ctx, tree)
 	if err != nil {
-		return "", err
-	}
-	defer cleanup()
-
-	if hasParent {
-		if err := gbs.api.ReadTree(ctx, parent, indexFile); err != nil {
-			return "", err
-		}
-	} else {
-		if err := gbs.api.ReadTreeEmpty(ctx, indexFile); err != nil {
-			return "", err
-		}
-	}
-
-	// Clear any stale evictions from a previous retry attempt.
-	gbs.pendingCacheEvictions = nil
-
-	// Prune unreferenced tree entries when we know the manifest's table set.
-	// When there is no parent, this is a fresh store with no existing tree to prune.
-	var prunedEntries int
-	if allowedTableNames != nil && hasParent {
-		entries, err := gbs.api.ListTreeRecursive(ctx, parent)
-		if err != nil {
-			return "", fmt.Errorf("gitblobstore: listing tree for pruning: %w", err)
-		}
-		var removePaths []string
-		for _, e := range entries {
-			if !isPathReferencedByManifest(e.Name, allowedTableNames) {
-				removePaths = append(removePaths, e.Name)
-			}
-		}
-		prunedEntries = len(removePaths)
-		if prunedEntries > 0 {
-			if err := gbs.api.RemoveIndexPaths(ctx, indexFile, removePaths); err != nil {
-				return "", fmt.Errorf("gitblobstore: removing pruned entries: %w", err)
-			}
-			// Stage for cache eviction after successful push (writeMu is held by caller).
-			gbs.pendingCacheEvictions = removePaths
-		}
-	}
-
-	// Apply extra pending writes first (used when flushing deferred writes with manifest).
-	for _, pw := range extraWrites {
-		if hasParent {
-			if err := gbs.removeKeyConflictsFromIndex(ctx, parent, indexFile, pw.key, pw.plan.chunked); err != nil {
-				return "", err
-			}
-		}
-		for _, w := range pw.plan.writes {
-			if err := gbs.api.UpdateIndexCacheInfo(ctx, indexFile, "100644", w.oid, w.path); err != nil {
-				return "", err
-			}
-		}
-	}
-
-	if hasParent {
-		if err := gbs.removeKeyConflictsFromIndex(ctx, parent, indexFile, key, plan.chunked); err != nil {
-			return "", err
-		}
-	}
-
-	sort.Slice(plan.writes, func(i, j int) bool { return plan.writes[i].path < plan.writes[j].path })
-	for _, w := range plan.writes {
-		if err := gbs.api.UpdateIndexCacheInfo(ctx, indexFile, "100644", w.oid, w.path); err != nil {
-			return "", err
-		}
-	}
-
-	treeOID, err := gbs.api.WriteTree(ctx, indexFile)
-	if err != nil {
-		return "", err
+		return builtCommit{}, err
 	}
 
 	// Use parent commit when available so git push can compute incremental deltas
@@ -1401,11 +1410,13 @@ func (gbs *GitBlobstore) buildCommitForKeyWrite(ctx context.Context, parent git.
 	// prune old objects. Also force an orphan commit when entries were pruned so
 	// the old bloated tree becomes immediately unreachable from the new tip.
 	var parentPtr *git.OID
-	if hasParent && parent != "" && prunedEntries == 0 {
-		depth, err := gbs.api.RevListCount(ctx, parent, maxParentedCommits+1)
-		if err == nil && depth < maxParentedCommits {
-			p := parent
-			parentPtr = &p
+	if parent.head != "" && len(pruned) == 0 {
+		depth, err := gbs.api.RevListCount(ctx, parent.head, maxParentedCommits+1)
+		if err != nil {
+			return builtCommit{}, err
+		}
+		if depth < maxParentedCommits {
+			parentPtr = &parent.head
 		}
 	}
 	commitOID, err := gbs.api.CommitTree(ctx, treeOID, parentPtr, msg, gbs.identity)
@@ -1413,46 +1424,76 @@ func (gbs *GitBlobstore) buildCommitForKeyWrite(ctx context.Context, parent git.
 		commitOID, err = gbs.api.CommitTree(ctx, treeOID, parentPtr, msg, defaultGitBlobstoreIdentity())
 	}
 	if err != nil {
-		return "", err
+		return builtCommit{}, err
 	}
-	return commitOID, nil
+	var written []git.TreeEntry
+	for _, w := range writes {
+		written = append(written, w.plan.entries()...)
+	}
+	return builtCommit{commit: commitOID, version: write.plan.key.OID.String(), written: written, removed: append(pruned, replaced...)}, nil
 }
 
-func (gbs *GitBlobstore) removeKeyConflictsFromIndex(ctx context.Context, parent git.OID, indexFile string, key string, newIsChunked bool) error {
-	_, typ, err := gbs.api.ResolvePathObject(ctx, parent, key)
-	if err != nil {
-		if git.IsPathNotFound(err) {
-			return nil
+// commitTree returns the listing of the tree a commit of |writes| over
+// |parentTree| holds, sorted by path, with the paths |keep| prunes from the
+// parent and the paths the writes replace. A write replaces everything at and
+// under its key, so a chunked key's old parts never outlive it.
+// [LAW:dataflow-not-control-flow] Every write takes the same steps, whatever
+// shape its key had before; WriteTree refuses a write beneath a file.
+func commitTree(parentTree []git.TreeEntry, keep keepPath, writes []pendingWrite) (tree []git.TreeEntry, pruned, replaced []string) {
+	byPath := make(map[string]git.TreeEntry, len(parentTree))
+	for _, e := range parentTree {
+		if keep(e.Name) {
+			byPath[e.Name] = e
+		} else {
+			pruned = append(pruned, e.Name)
 		}
-		return err
 	}
-
-	switch typ {
-	case git.ObjectTypeBlob:
-		if newIsChunked {
-			// blob -> tree: must remove the file entry at <key>
-			return gbs.api.RemoveIndexPaths(ctx, indexFile, []string{key})
+	for _, w := range writes {
+		for path := range byPath {
+			if keyHoldsPath(w.key, path) {
+				delete(byPath, path)
+				replaced = append(replaced, path)
+			}
 		}
-		return nil
-
-	case git.ObjectTypeTree:
-		// tree -> blob OR tree overwrite: remove old child entries under <key>/...
-		entries, err := gbs.api.ListTree(ctx, parent, key)
-		if err != nil {
-			return err
+		for _, e := range w.plan.entries() {
+			byPath[e.Name] = e
 		}
-		if len(entries) == 0 {
-			return nil
-		}
-		paths := make([]string, 0, len(entries))
-		for _, e := range entries {
-			paths = append(paths, key+"/"+e.Name)
-		}
-		return gbs.api.RemoveIndexPaths(ctx, indexFile, paths)
-
-	default:
-		return fmt.Errorf("gitblobstore: unsupported existing object type %q at key %q", typ, key)
 	}
+	for _, e := range byPath {
+		if e.Type != git.ObjectTypeTree {
+			tree = append(tree, e)
+		}
+	}
+	slices.SortFunc(tree, func(a, b git.TreeEntry) int { return strings.Compare(a.Name, b.Name) })
+	slices.Sort(replaced)
+	return tree, pruned, replaced
+}
+
+// keyHoldsPath reports whether |path| is |key| or lies under it.
+func keyHoldsPath(key, path string) bool {
+	return path == key || strings.HasPrefix(path, key+"/")
+}
+
+// keepPath says whether a commit keeps a path its parent's tree holds.
+type keepPath func(path string) bool
+
+func keepEveryPath(string) bool { return true }
+
+// keepManifestTables keeps the manifest and the table files |manifest| names,
+// pruning every other path.
+func keepManifestTables(manifest []byte) keepPath {
+	names := parseManifestTableNames(manifest)
+	if names == nil {
+		// [LAW:no-silent-failure] exception: a manifest this parser cannot
+		// read prunes nothing, as upstream does. Failing the write instead
+		// would block every push of a manifest version newer than the parser.
+		return keepEveryPath
+	}
+	allowed := make(map[string]bool, len(names))
+	for _, n := range names {
+		allowed[n] = true
+	}
+	return func(path string) bool { return isPathReferencedByManifest(path, allowed) }
 }
 
 func (gbs *GitBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key string, totalSize int64, reader io.Reader) (string, error) {
@@ -1471,21 +1512,14 @@ func (gbs *GitBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key s
 		if err != nil {
 			return "", fmt.Errorf("gitblobstore: reading manifest content: %w", err)
 		}
-		names := parseManifestTableNames(manifestData)
-		var allowedNames map[string]bool
-		if names != nil {
-			allowedNames = make(map[string]bool, len(names))
-			for _, n := range names {
-				allowedNames[n] = true
-			}
-		}
+		keep := keepManifestTables(manifestData)
 		bufferedReader := bytes.NewReader(manifestData)
 
 		gbs.pendingMu.Lock()
 		pending := gbs.pendingWrites
 		gbs.pendingWrites = nil
 		gbs.pendingMu.Unlock()
-		ver, err := gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, int64(len(manifestData)), bufferedReader, msg, pending, allowedNames)
+		ver, err := gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, int64(len(manifestData)), bufferedReader, msg, pending, keep)
 		if err != nil && len(pending) > 0 {
 			gbs.pendingMu.Lock()
 			gbs.pendingWrites = append(pending, gbs.pendingWrites...)
@@ -1494,19 +1528,7 @@ func (gbs *GitBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key s
 		return ver, err
 	}
 
-	return gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, totalSize, reader, msg, nil, nil)
-}
-
-func (gbs *GitBlobstore) currentKeyVersion(ctx context.Context, commit git.OID, haveCommit bool, key string) (string, error) {
-	if !haveCommit {
-		// Ref missing => empty store => key missing.
-		return "", nil
-	}
-	obj, ok := gbs.cacheGetObject(key)
-	if !ok {
-		return "", nil
-	}
-	return obj.oid.String(), nil
+	return gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, totalSize, reader, msg, nil, keepEveryPath)
 }
 
 func (gbs *GitBlobstore) Concatenate(ctx context.Context, key string, sources []string) (string, error) {
@@ -1528,21 +1550,20 @@ func (gbs *GitBlobstore) Concatenate(ctx context.Context, key string, sources []
 	}
 	sources = normSources
 
-	// For non-manifest keys, skip remote sync and defer the write.
-	if key != gitblobstoreManifestKey {
+	if deferrable(key) {
 		return gbs.concatenateDeferred(ctx, key, sources)
 	}
 
 	msg := fmt.Sprintf("gitblobstore: concatenate %s", key)
-	return gbs.remoteManagedWrite(ctx, key, msg, func(remoteHead git.OID, okRemote bool) (git.OID, error) {
-		if !okRemote {
-			return "", NotFound{Key: key}
+	return gbs.remoteManagedWrite(ctx, msg, func(parent parentCommit) (builtCommit, error) {
+		if parent.head == "" {
+			return builtCommit{}, NotFound{Key: key}
 		}
-		plan, err := gbs.planConcatenation(ctx, key, sources, remoteHead)
+		plan, err := gbs.planConcatenation(ctx, key, sources)
 		if err != nil {
-			return "", err
+			return builtCommit{}, err
 		}
-		return gbs.buildCommitForKeyWrite(ctx, remoteHead, okRemote, key, plan, msg, nil, nil)
+		return gbs.buildCommit(ctx, parent, pendingWrite{key: key, plan: plan}, nil, keepEveryPath, msg)
 	})
 }
 
@@ -1551,10 +1572,10 @@ func (gbs *GitBlobstore) Concatenate(ctx context.Context, key string, sources []
 func (gbs *GitBlobstore) concatenateDeferred(ctx context.Context, key string, sources []string) (string, error) {
 	// Fast-succeed if key already in cache.
 	if obj, ok := gbs.cacheGetObject(key); ok {
-		return obj.oid.String(), nil
+		return obj.OID.String(), nil
 	}
 
-	plan, err := gbs.planConcatenation(ctx, key, sources, "")
+	plan, err := gbs.planConcatenation(ctx, key, sources)
 	if err != nil {
 		return "", err
 	}
@@ -1564,8 +1585,8 @@ func (gbs *GitBlobstore) concatenateDeferred(ctx context.Context, key string, so
 
 // planConcatenation computes the total size of sources, opens a concatenated
 // reader, and returns a putPlan for the result key.
-func (gbs *GitBlobstore) planConcatenation(ctx context.Context, key string, sources []string, commit git.OID) (putPlan, error) {
-	totalSz, err := gbs.totalSizeAtCommit(ctx, commit, sources)
+func (gbs *GitBlobstore) planConcatenation(ctx context.Context, key string, sources []string) (putPlan, error) {
+	totalSz, err := gbs.totalSize(sources)
 	if err != nil {
 		return putPlan{}, err
 	}
@@ -1573,7 +1594,8 @@ func (gbs *GitBlobstore) planConcatenation(ctx context.Context, key string, sour
 		ctx:  ctx,
 		keys: sources,
 		open: func(ctx context.Context, k string) (io.ReadCloser, error) {
-			return gbs.openReaderAtCommit(ctx, commit, k)
+			rc, _, _, err := gbs.getFromCache(ctx, k, AllRange)
+			return rc, err
 		},
 	}
 	defer rc.Close()
@@ -1581,73 +1603,22 @@ func (gbs *GitBlobstore) planConcatenation(ctx context.Context, key string, sour
 }
 
 // enqueuePendingWrite appends a deferred write to pendingWrites, updates the
-// cache optimistically, and returns a synthetic version string.
+// cache optimistically, and returns the version the key will have once the
+// write is pushed.
 func (gbs *GitBlobstore) enqueuePendingWrite(key string, plan putPlan) string {
 	gbs.pendingMu.Lock()
 	gbs.pendingWrites = append(gbs.pendingWrites, pendingWrite{key: key, plan: plan})
 	gbs.pendingMu.Unlock()
-	gbs.cacheUpdateForPlan(key, plan)
-	return plan.writes[0].oid.String()
+	gbs.cacheUpdateForPlan(plan)
+	return plan.key.OID.String()
 }
 
-func (gbs *GitBlobstore) openReaderAtCommit(ctx context.Context, commit git.OID, key string) (io.ReadCloser, error) {
-	obj, ok := gbs.cacheGetObject(key)
-	if !ok {
-		return nil, NotFound{Key: key}
-	}
-	switch obj.typ {
-	case git.ObjectTypeBlob:
-		return gbs.api.BlobReader(ctx, obj.oid)
-	case git.ObjectTypeTree:
-		rc, _, err := gbs.openChunkedTreeRange(ctx, key, AllRange)
-		if err != nil {
-			return nil, err
-		}
-		return rc, nil
-	default:
-		return nil, fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.typ, key)
-	}
-}
-
-// sizeAtCommit returns the byte size of |key| as of |commit|.
-// It supports both inline blobs and the chunked-tree representation used by GitBlobstore.
-// If |key| is missing at |commit|, it returns NotFound{Key: key}.
-func (gbs *GitBlobstore) sizeAtCommit(ctx context.Context, commit git.OID, key string) (uint64, error) {
-	obj, ok := gbs.cacheGetObject(key)
-	if !ok {
-		return 0, NotFound{Key: key}
-	}
-
-	switch obj.typ {
-	case git.ObjectTypeBlob:
-		sz, err := gbs.api.BlobSize(ctx, obj.oid)
-		if err != nil {
-			return 0, err
-		}
-		if sz < 0 {
-			return 0, fmt.Errorf("gitblobstore: invalid blob size %d for key %q", sz, key)
-		}
-		return uint64(sz), nil
-
-	case git.ObjectTypeTree:
-		entries, ok := gbs.cacheListChildren(key)
-		if !ok {
-			return 0, NotFound{Key: key}
-		}
-		_, total, err := gbs.validateAndSizeChunkedParts(ctx, entries)
-		return total, err
-
-	default:
-		return 0, fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.typ, key)
-	}
-}
-
-// totalSizeAtCommit sums the sizes of |sources| at |commit| and returns the total as int64.
-// Returns an error on overflow or if any source is missing.
-func (gbs *GitBlobstore) totalSizeAtCommit(ctx context.Context, commit git.OID, sources []string) (int64, error) {
+// totalSize sums the sizes of the cached objects at |sources| and returns the
+// total as int64. Returns an error on overflow or if any source is missing.
+func (gbs *GitBlobstore) totalSize(sources []string) (int64, error) {
 	var total uint64
 	for _, src := range sources {
-		sz, err := gbs.sizeAtCommit(ctx, commit, src)
+		_, _, sz, err := gbs.cachedParts(src)
 		if err != nil {
 			return 0, err
 		}
@@ -1662,128 +1633,89 @@ func (gbs *GitBlobstore) totalSizeAtCommit(ctx context.Context, commit git.OID, 
 	return int64(total), nil
 }
 
-func sliceInlineBlob(rc io.ReadCloser, sz int64, br BlobRange, ver string) (io.ReadCloser, uint64, string, error) {
-	// Implement BlobRange by slicing the streamed blob contents.
-	// TODO(gitblobstore): This streaming implementation is correct but may be slow for workloads
-	// that do many small ranged reads (e.g. table index/footer reads). Consider caching/materializing
-	// blobs to a local file (or using a batched git cat-file mode) to serve ranges efficiently.
-	if br.isAllRange() {
-		return rc, uint64(sz), ver, nil
-	}
-
-	pos := br.positiveRange(sz)
-	if pos.offset < 0 || pos.offset > sz {
-		_ = rc.Close()
-		return nil, uint64(sz), ver, fmt.Errorf("invalid BlobRange offset %d for blob of size %d", pos.offset, sz)
-	}
-	if pos.length < 0 {
-		_ = rc.Close()
-		return nil, uint64(sz), ver, fmt.Errorf("invalid BlobRange length %d", pos.length)
-	}
-	if pos.length == 0 {
-		// Read from offset to end.
-		pos.length = sz - pos.offset
-	}
-	// Clamp to end (defensive; positiveRange should already do this).
-	if pos.offset+pos.length > sz {
-		pos.length = sz - pos.offset
-	}
-
-	// Skip to offset.
-	if pos.offset > 0 {
-		if _, err := io.CopyN(io.Discard, rc, pos.offset); err != nil {
-			_ = rc.Close()
-			return nil, uint64(sz), ver, err
-		}
-	}
-
-	return &limitReadCloser{r: io.LimitReader(rc, pos.length), c: rc}, uint64(sz), ver, nil
-}
-
-// getMaterializedBlobRange serves a ranged read of |oid| from a local seekable
-// copy of the blob, materializing it once and reusing it for every later range.
-// Because the copy is a regular file, the requested range is reached with a
-// single seek rather than by inflating and discarding the blob prefix.
-func (gbs *GitBlobstore) getMaterializedBlobRange(ctx context.Context, oid git.OID, br BlobRange) (io.ReadCloser, uint64, string, error) {
-	mb, err := gbs.materializeBlob(ctx, oid)
-	if err != nil {
-		return nil, 0, "", err
-	}
-	f, err := os.Open(mb.path)
-	if err != nil {
-		return nil, 0, "", err
-	}
-	rc, sz, ver, err := sliceFileBlob(f, mb.size, br, oid.String())
-	if err != nil {
-		_ = f.Close()
-		return nil, sz, ver, err
-	}
-	return rc, sz, ver, nil
-}
-
 // materializeBlob returns the local materialized copy of |oid|, streaming the
 // blob to a temp file on first request and caching the result by OID. Blobs are
 // content-addressed, so a cached copy is always valid. The streaming I/O runs
 // outside materializeMu so reads of distinct blobs are not serialized; a single
 // in-flight entry per OID guarantees the blob is streamed only once.
 func (gbs *GitBlobstore) materializeBlob(ctx context.Context, oid git.OID) (*materializedBlob, error) {
-	gbs.materializeMu.Lock()
-	if gbs.materializedBlobs == nil {
-		gbs.materializedBlobs = make(map[git.OID]*materializedBlob)
-	}
-	if mb, ok := gbs.materializedBlobs[oid]; ok {
+	for {
+		gbs.materializeMu.Lock()
+		mb, inFlight := gbs.materializedBlobs[oid]
+		if !inFlight {
+			mb = &materializedBlob{ready: make(chan struct{})}
+			gbs.materializedBlobs[oid] = mb
+		}
 		gbs.materializeMu.Unlock()
-		<-mb.ready
-		return mb, mb.err
-	}
-	mb := &materializedBlob{ready: make(chan struct{})}
-	gbs.materializedBlobs[oid] = mb
-	gbs.materializeMu.Unlock()
 
-	mb.path, mb.size, mb.err = gbs.writeBlobToTempFile(ctx, oid)
+		if !inFlight {
+			gbs.copyBlob(ctx, oid, mb)
+			return mb, mb.err
+		}
+		select {
+		case <-mb.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// [LAW:no-ambient-temporal-coupling] The copy belongs to whichever
+		// reader is still waiting for it: one its starter's ended context
+		// abandoned is started again by this reader, on its own context.
+		if !mb.abandoned {
+			return mb, mb.err
+		}
+	}
+}
+
+// copyBlob materializes |oid| into |mb| on |ctx| and releases its waiters.
+func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, mb *materializedBlob) {
+	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, oid)
 	if mb.err != nil {
+		mb.abandoned = ctx.Err() != nil
 		// Drop the failed entry so a later read can retry rather than caching the error.
 		gbs.materializeMu.Lock()
 		delete(gbs.materializedBlobs, oid)
 		gbs.materializeMu.Unlock()
 	}
 	close(mb.ready)
-	return mb, mb.err
 }
 
 // writeBlobToTempFile streams |oid| to a new file under the materialize dir and
-// returns its path and size.
-func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, oid git.OID) (string, int64, error) {
+// returns its path.
+func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, oid git.OID) (string, error) {
 	dir, err := gbs.ensureMaterializeDir()
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	rc, err := gbs.api.BlobReader(ctx, oid)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
-	defer rc.Close()
-
 	f, err := os.CreateTemp(dir, oid.String()+"-")
 	if err != nil {
-		return "", 0, err
+		return "", errors.Join(err, rc.Close())
 	}
-	n, err := io.Copy(f, rc)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	_, err = io.Copy(f, rc)
+	// [LAW:no-silent-failure] A git that failed reads as an empty blob; its
+	// exit status arrives with Close.
+	err = errors.Join(err, rc.Close(), f.Close())
 	if err != nil {
 		_ = os.Remove(f.Name())
-		return "", 0, err
+		return "", err
 	}
-	return f.Name(), n, nil
+	return f.Name(), nil
 }
 
 // ensureMaterializeDir lazily creates the per-blobstore temp directory that
-// holds materialized blob copies. It is removed wholesale by Close.
+// holds materialized blob copies. It is removed wholesale by Close, after which
+// there is none to give.
+// [LAW:single-enforcer] Every copy is made in the directory this returns, so
+// this is the one place that refuses a copy after Close.
 func (gbs *GitBlobstore) ensureMaterializeDir() (string, error) {
 	gbs.materializeMu.Lock()
 	defer gbs.materializeMu.Unlock()
+	if gbs.materializeClosed {
+		return "", fmt.Errorf("gitblobstore: materializing a blob after Close")
+	}
 	if gbs.materializeDir != "" {
 		return gbs.materializeDir, nil
 	}
@@ -1802,42 +1734,12 @@ func (gbs *GitBlobstore) removeMaterializeDir() {
 	gbs.materializeMu.Lock()
 	dir := gbs.materializeDir
 	gbs.materializeDir = ""
-	gbs.materializedBlobs = nil
+	gbs.materializeClosed = true
+	clear(gbs.materializedBlobs)
 	gbs.materializeMu.Unlock()
 	if dir != "" {
 		_ = os.RemoveAll(dir)
 	}
-}
-
-// sliceFileBlob serves |br| over a materialized blob file. Unlike sliceInlineBlob,
-// it reaches the range offset with a single seek instead of discarding bytes, so
-// a ranged read costs O(range) rather than O(offset). The file is closed via the
-// returned ReadCloser.
-func sliceFileBlob(f *os.File, sz int64, br BlobRange, ver string) (io.ReadCloser, uint64, string, error) {
-	if br.isAllRange() {
-		return f, uint64(sz), ver, nil
-	}
-
-	pos := br.positiveRange(sz)
-	if pos.offset < 0 || pos.offset > sz {
-		return nil, uint64(sz), ver, fmt.Errorf("invalid BlobRange offset %d for blob of size %d", pos.offset, sz)
-	}
-	if pos.length < 0 {
-		return nil, uint64(sz), ver, fmt.Errorf("invalid BlobRange length %d", pos.length)
-	}
-	if pos.length == 0 {
-		pos.length = sz - pos.offset
-	}
-	if pos.offset+pos.length > sz {
-		pos.length = sz - pos.offset
-	}
-
-	if pos.offset > 0 {
-		if _, err := f.Seek(pos.offset, io.SeekStart); err != nil {
-			return nil, uint64(sz), ver, err
-		}
-	}
-	return &limitReadCloser{r: io.LimitReader(f, pos.length), c: f}, uint64(sz), ver, nil
 }
 
 func skipN(r io.Reader, n int64) error {

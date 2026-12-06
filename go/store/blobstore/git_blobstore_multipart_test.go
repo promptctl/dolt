@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package blobstore
 
 import (
@@ -56,8 +62,8 @@ func TestMultiPartReadCloser_ReadConcatenatesAcrossPartsWithOffsets(t *testing.T
 	}
 
 	rc := &multiPartReadCloser{
-		ctx: ctx,
-		api: api,
+		ctx:  ctx,
+		open: streamSlice(api),
 		slices: []chunkPartSlice{
 			{oidHex: oid1, offset: 1, length: 3}, // "ell"
 			{oidHex: oid2, offset: 2, length: 3}, // "rld"
@@ -81,8 +87,8 @@ func TestMultiPartReadCloser_ReadUnexpectedEOFWhenPartShorterThanDeclared(t *tes
 	}
 
 	rc := &multiPartReadCloser{
-		ctx: ctx,
-		api: api,
+		ctx:  ctx,
+		open: streamSlice(api),
 		slices: []chunkPartSlice{
 			{oidHex: oid, offset: 0, length: 3}, // expect 3 bytes, only 2 available
 		},
@@ -107,8 +113,8 @@ func TestMultiPartReadCloser_CloseClosesUnderlyingPartReader(t *testing.T) {
 	}
 
 	rc := &multiPartReadCloser{
-		ctx: ctx,
-		api: api,
+		ctx:  ctx,
+		open: streamSlice(api),
 		slices: []chunkPartSlice{
 			{oidHex: oid, offset: 0, length: 1},
 		},
@@ -121,4 +127,44 @@ func TestMultiPartReadCloser_CloseClosesUnderlyingPartReader(t *testing.T) {
 
 	require.NoError(t, rc.Close())
 	require.True(t, underlying.closed)
+}
+
+// onceEmptyReader answers one read with (0, nil), as a reader may for an
+// empty buffer, and fails any read after it that asks for nothing.
+type onceEmptyReader struct {
+	data  []byte
+	asked bool
+}
+
+func (r *onceEmptyReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		if r.asked {
+			return 0, errors.New("asked again for nothing after answering (0, nil)")
+		}
+		r.asked = true
+		return 0, nil
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// A read into an empty buffer answers (0, nil) once, as the part's reader
+// did, rather than asking the part again until it gives bytes it cannot.
+func TestMultiPartReadCloser_AnEmptyReadReturns(t *testing.T) {
+	part := &onceEmptyReader{data: []byte("bytes")}
+	rc := &multiPartReadCloser{
+		ctx:    context.Background(),
+		open:   func(context.Context, chunkPartSlice) (io.ReadCloser, error) { return io.NopCloser(part), nil },
+		slices: []chunkPartSlice{{oidHex: "part", length: 5}},
+	}
+	n, err := rc.Read(nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.Equal(t, "bytes", string(got))
 }

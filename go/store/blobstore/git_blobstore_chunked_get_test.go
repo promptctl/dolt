@@ -51,8 +51,7 @@ func TestGitBlobstore_Get_ChunkedTree_AllAndRanges(t *testing.T) {
 	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
 	require.NoError(t, err)
 	api := git.NewGitAPIImpl(remoteRunner)
-	treeOID, _, err := api.ResolvePathObject(ctx, git.OID(commitOID), "chunked")
-	require.NoError(t, err)
+	treeOID := entryAt(t, ctx, api, git.OID(commitOID), "chunked").OID
 
 	localRepo, err := gitrepo.InitBare(ctx, t.TempDir()+"/local.git")
 	require.NoError(t, err)

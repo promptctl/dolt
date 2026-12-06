@@ -75,15 +75,10 @@ func TestGitBlobstore_Put_ChunkedWritesTreeParts(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	_, typ, err := api.ResolvePathObject(ctx, head, "big")
-	require.NoError(t, err)
+	typ := entryAt(t, ctx, api, head, "big").Type
 	require.Equal(t, git.ObjectTypeTree, typ)
 
-	entries, err := api.ListTree(ctx, head, "big")
-	require.NoError(t, err)
-	require.Len(t, entries, 4)
-	require.Equal(t, "0001", entries[0].Name)
-	require.Equal(t, "0004", entries[3].Name)
+	require.Equal(t, []string{"0001", "0002", "0003", "0004"}, treeChildNames(t, ctx, api, head, "big"))
 }
 
 func TestGitBlobstore_Put_IdempotentDoesNotChangeExistingRepresentation(t *testing.T) {
@@ -143,11 +138,9 @@ func TestGitBlobstore_Put_IdempotentDoesNotChangeExistingRepresentation(t *testi
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	_, typ, err := api.ResolvePathObject(ctx, head, "k")
-	require.NoError(t, err)
+	typ := entryAt(t, ctx, api, head, "k").Type
 	require.Equal(t, git.ObjectTypeBlob, typ)
 
-	_, typ, err = api.ResolvePathObject(ctx, head, "ktree")
-	require.NoError(t, err)
+	typ = entryAt(t, ctx, api, head, "ktree").Type
 	require.Equal(t, git.ObjectTypeTree, typ)
 }

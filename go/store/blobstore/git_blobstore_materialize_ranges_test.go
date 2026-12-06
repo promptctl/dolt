@@ -12,20 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
-// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
-// upstream github.com/dolthub/dolt version. What changed, why, and what would
-// let the change be dropped are recorded in the patch ledger that
-// README.lit-fork.md at the root of this fork points to.
-
 // NOTICE: this file does not exist upstream. It was added to this fork in 2026
 // by Brandon Fryslie for the links-issue-tracker (`lit`) project as the
-// regression test for patch 1; see README.lit-fork.md at the root of this fork.
+// regression test for patches 1 and 21; see README.lit-fork.md at the root of
+// this fork.
 
 package blobstore
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -107,6 +103,61 @@ func TestGitBlobstore_RangedReads_MaterializeBlobOnce(t *testing.T) {
 
 	// A full read still streams directly (no materialization needed) and returns
 	// the whole blob.
+	full, _, err := GetBytes(ctx, bs, "table", AllRange)
+	require.NoError(t, err)
+	require.Equal(t, want, full)
+}
+
+// TestGitBlobstore_RangedReadsOfAChunkedObject_MaterializeEachPartOnce is the
+// same guard for an object stored as a tree of parts: many ranged reads across
+// its parts stream each part through `git cat-file` once, not once per read.
+func TestGitBlobstore_RangedReadsOfAChunkedObject_MaterializeEachPartOnce(t *testing.T) {
+	requireGitOnPath(t)
+
+	ctx := context.Background()
+	remoteRepo, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
+
+	const partSize, parts = 16 * 1024, 3
+	want := make([]byte, partSize*parts)
+	for i := range want {
+		want[i] = byte(i*7 ^ i>>10) // no period dividing partSize, so the parts are distinct blobs
+	}
+	seed := map[string][]byte{"manifest": []byte("seed\n")}
+	for p := 0; p < parts; p++ {
+		seed[fmt.Sprintf("table/%04d", p+1)] = want[p*partSize : (p+1)*partSize]
+	}
+	_, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, seed, "seed remote")
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(context.Background(), localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{
+		RemoteName: "origin",
+	})
+	require.NoError(t, err)
+	defer bs.Close()
+
+	ok, err := bs.Exists(ctx, "table")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	counter := &countingBlobReaderGitAPI{GitAPI: bs.api}
+	bs.api = counter
+
+	// Reads inside each part, reads spanning part boundaries, and a tail read.
+	const reads = 64
+	total := int64(len(want))
+	for i := 0; i < reads; i++ {
+		off := int64(i) * (total / reads)
+		got, _, err := GetBytes(ctx, bs, "table", NewBlobRange(off, 512))
+		require.NoError(t, err)
+		require.Equal(t, want[off:off+512], got)
+	}
+	tail, _, err := GetBytes(ctx, bs, "table", NewBlobRange(-256, 0))
+	require.NoError(t, err)
+	require.Equal(t, want[total-256:], tail)
+
+	require.Equal(t, int64(parts), counter.blobReaderCalls.Load(),
+		"expected each part to be streamed exactly once and all ranges served from its materialized file")
+
 	full, _, err := GetBytes(ctx, bs, "table", AllRange)
 	require.NoError(t, err)
 	require.Equal(t, want, full)

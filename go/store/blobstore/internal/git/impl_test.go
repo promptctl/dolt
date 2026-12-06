@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package git
 
 import (
@@ -20,6 +26,9 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
@@ -29,10 +38,25 @@ func testAuthor() *Identity {
 	return &Identity{Name: "gitapi test", Email: "gitapi@test.invalid"}
 }
 
-func tempIndexFile(t *testing.T) string {
+// blobEntry hashes |data| into a blob and returns its listing entry at |path|.
+func blobEntry(t *testing.T, ctx context.Context, api GitAPI, path string, data []byte) TreeEntry {
 	t.Helper()
-	dir := t.TempDir()
-	return filepath.Join(dir, "index")
+	oid, err := api.HashObject(ctx, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return TreeEntry{Mode: "100644", Type: ObjectTypeBlob, OID: oid, Name: path, Size: int64(len(data))}
+}
+
+// files keeps the entries of a recursive listing that are not trees.
+func files(entries []TreeEntry) []TreeEntry {
+	var out []TreeEntry
+	for _, e := range entries {
+		if e.Type != ObjectTypeTree {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func newTestRepo(t *testing.T, ctx context.Context) (*gitrepo.Repo, *Runner, GitAPI) {
@@ -65,14 +89,6 @@ func TestGitAPIImpl_HashObject_RoundTrip(t *testing.T) {
 		t.Fatalf("expected non-empty oid")
 	}
 
-	typ, err := api.CatFileType(ctx, oid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if typ != "blob" {
-		t.Fatalf("expected type blob, got %q", typ)
-	}
-
 	rc, err := api.BlobReader(ctx, oid)
 	if err != nil {
 		t.Fatal(err)
@@ -101,13 +117,42 @@ func TestGitAPIImpl_HashObject_Empty(t *testing.T) {
 	if oid == "" {
 		t.Fatalf("expected non-empty oid")
 	}
+}
 
-	sz, err := api.BlobSize(ctx, oid)
+// A listing says each blob's size in bytes, an empty blob's included, and no
+// size for a tree.
+// A recursive listing names every file and directory by its full path, and
+// says each blob's size in bytes, an empty blob's included, and none for a tree.
+func TestGitAPIImpl_ListingsCarryBlobSizes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	_, _, api := newTestRepo(t, ctx)
+
+	treeOID, err := api.WriteTree(ctx, []TreeEntry{
+		blobEntry(t, ctx, api, "dir/five", []byte("12345")),
+		blobEntry(t, ctx, api, "dir/sub/big", bytes.Repeat([]byte("x"), 1<<20)),
+		blobEntry(t, ctx, api, "empty", nil),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sz != 0 {
-		t.Fatalf("expected size 0, got %d", sz)
+	commitOID, err := api.CommitTree(ctx, treeOID, nil, "sizes", testAuthor())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := api.ListTreeRecursive(ctx, commitOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, e := range entries {
+		got[e.Name] = e.Size
+	}
+	want := map[string]int64{"empty": 0, "dir": 0, "dir/five": 5, "dir/sub": 0, "dir/sub/big": 1 << 20}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sizes from the recursive listing: got %v, want %v", got, want)
 	}
 }
 
@@ -133,11 +178,7 @@ func TestGitAPIImpl_ResolveRefCommit_Exists(t *testing.T) {
 	ctx := context.Background()
 	_, _, api := newTestRepo(t, ctx)
 
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := api.WriteTree(ctx, indexFile)
+	treeOID, err := api.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,525 +200,64 @@ func TestGitAPIImpl_ResolveRefCommit_Exists(t *testing.T) {
 	}
 }
 
-func TestGitAPIImpl_WriteTree_FromEmptyIndex(t *testing.T) {
+// WriteTree writes the tree a listing describes: listing that tree gives back
+// the same files, byte for byte in their names, whatever characters a name
+// holds.
+func TestGitAPIImpl_WriteTree_ListingRoundTrips(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 	_, _, api := newTestRepo(t, ctx)
 
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
+	want := []TreeEntry{
+		blobEntry(t, ctx, api, "a\n0 0000000000000000000000000000000000000000 0\tmanifest", []byte("newline")),
+		blobEntry(t, ctx, api, "dir/sub/x.txt", []byte("x")),
+		blobEntry(t, ctx, api, "manifest", []byte("m")),
+		blobEntry(t, ctx, api, "q\\101\"", []byte("quote")),
+		blobEntry(t, ctx, api, "\"q\\101\"", []byte("leading quote")),
+		blobEntry(t, ctx, api, "tab\there", []byte("tab")),
 	}
-
-	want := []byte("file contents\n")
-	blobOID, err := api.HashObject(ctx, bytes.NewReader(want))
+	slices.SortFunc(want, func(a, b TreeEntry) int { return strings.Compare(a.Name, b.Name) })
+	treeOID, err := api.WriteTree(ctx, want)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", blobOID, "a/b.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
+	commitOID, err := api.CommitTree(ctx, treeOID, nil, "round trip", testAuthor())
 	if err != nil {
 		t.Fatal(err)
 	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "test commit", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	gotBlobOID, err := api.ResolvePathBlob(ctx, commitOID, "a/b.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, err := api.BlobReader(ctx, gotBlobOID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rc.Close()
-
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("blob mismatch: got %q, want %q", string(got), string(want))
-	}
-}
-
-func TestGitAPIImpl_UpdateIndexCacheInfo_ReplacesExistingEntry(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, _, api := newTestRepo(t, ctx)
-
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	path := "same.txt"
-
-	oid1, err := api.HashObject(ctx, bytes.NewReader([]byte("one\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oid1, path); err != nil {
-		t.Fatal(err)
-	}
-
-	// Update the same path again; this should succeed and replace the index entry.
-	oid2, err := api.HashObject(ctx, bytes.NewReader([]byte("two\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oid2, path); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "replace entry", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	gotBlobOID, err := api.ResolvePathBlob(ctx, commitOID, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, err := api.BlobReader(ctx, gotBlobOID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rc.Close()
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, []byte("two\n")) {
-		t.Fatalf("expected replacement contents %q, got %q", "two\n", string(got))
-	}
-}
-
-func TestGitAPIImpl_UpdateIndexCacheInfo_FileDirectoryConflictErrors(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, _, api := newTestRepo(t, ctx)
-
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	oidDirChild, err := api.HashObject(ctx, bytes.NewReader([]byte("child\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidDirChild, "a/b.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Now try to stage "a" as a file; git should reject this (file vs directory conflict).
-	oidA, err := api.HashObject(ctx, bytes.NewReader([]byte("a\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidA, "a")
-	if err == nil {
-		t.Fatalf("expected conflict error staging %q when %q exists", "a", "a/b.txt")
-	}
-
-	// Inverse conflict: stage "x" as a file, then try to stage "x/y".
-	indexFile2 := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile2); err != nil {
-		t.Fatal(err)
-	}
-
-	oidX, err := api.HashObject(ctx, bytes.NewReader([]byte("x\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile2, "100644", oidX, "x"); err != nil {
-		t.Fatal(err)
-	}
-
-	oidXY, err := api.HashObject(ctx, bytes.NewReader([]byte("xy\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = api.UpdateIndexCacheInfo(ctx, indexFile2, "100644", oidXY, "x/y.txt")
-	if err == nil {
-		t.Fatalf("expected conflict error staging %q when %q exists", "x/y.txt", "x")
-	}
-}
-
-func TestGitAPIImpl_ResolvePathObject_BlobAndTree(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, _, api := newTestRepo(t, ctx)
-
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	blobOID, err := api.HashObject(ctx, bytes.NewReader([]byte("hi\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", blobOID, "dir/file.txt"); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "seed", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	gotOID, gotTyp, err := api.ResolvePathObject(ctx, commitOID, "dir/file.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotTyp != ObjectTypeBlob {
-		t.Fatalf("expected type blob, got %q", gotTyp)
-	}
-	if gotOID != blobOID {
-		t.Fatalf("expected oid %q, got %q", blobOID, gotOID)
-	}
-
-	_, gotTyp, err = api.ResolvePathObject(ctx, commitOID, "dir")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotTyp != ObjectTypeTree {
-		t.Fatalf("expected type tree, got %q", gotTyp)
-	}
-}
-
-func TestGitAPIImpl_ListTree_NonRecursive(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, _, api := newTestRepo(t, ctx)
-
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	oidA, err := api.HashObject(ctx, bytes.NewReader([]byte("a\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oidB, err := api.HashObject(ctx, bytes.NewReader([]byte("b\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oidX, err := api.HashObject(ctx, bytes.NewReader([]byte("x\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidA, "dir/a.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidB, "dir/b.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidX, "dir/sub/x.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "seed", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	entries, err := api.ListTree(ctx, commitOID, "dir")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Expect: a.txt (blob), b.txt (blob), sub (tree)
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 entries, got %d: %+v", len(entries), entries)
-	}
-
-	var gotA, gotB, gotSub bool
-	for _, e := range entries {
-		switch e.Name {
-		case "a.txt":
-			gotA = true
-			if e.Type != ObjectTypeBlob || e.OID != oidA {
-				t.Fatalf("unexpected a.txt entry: %+v", e)
-			}
-		case "b.txt":
-			gotB = true
-			if e.Type != ObjectTypeBlob || e.OID != oidB {
-				t.Fatalf("unexpected b.txt entry: %+v", e)
-			}
-		case "sub":
-			gotSub = true
-			if e.Type != ObjectTypeTree || e.OID == "" {
-				t.Fatalf("unexpected sub entry: %+v", e)
-			}
-		default:
-			t.Fatalf("unexpected entry: %+v", e)
-		}
-	}
-	if !gotA || !gotB || !gotSub {
-		t.Fatalf("missing expected entries: gotA=%v gotB=%v gotSub=%v", gotA, gotB, gotSub)
-	}
-}
-
-func TestGitAPIImpl_ListTreeRecursive_IncludesTreesAndFullPaths(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, _, api := newTestRepo(t, ctx)
-
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	oidA, err := api.HashObject(ctx, bytes.NewReader([]byte("a\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oidX, err := api.HashObject(ctx, bytes.NewReader([]byte("x\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidA, "dir/a.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidX, "dir/sub/x.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "seed", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	entries, err := api.ListTreeRecursive(ctx, commitOID)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Expect full paths for blobs and explicit tree entries for directories.
-	// With `git ls-tree -r -t`, we should see at least:
-	// - dir (tree)
-	// - dir/sub (tree)
-	// - dir/a.txt (blob)
-	// - dir/sub/x.txt (blob)
-	if len(entries) < 4 {
-		t.Fatalf("expected >= 4 entries, got %d: %+v", len(entries), entries)
-	}
-
-	got := map[string]TreeEntry{}
-	for _, e := range entries {
-		got[e.Name] = e
-	}
-
-	if e, ok := got["dir/a.txt"]; !ok {
-		t.Fatalf("missing entry dir/a.txt")
-	} else if e.Type != ObjectTypeBlob || e.OID != oidA {
-		t.Fatalf("unexpected dir/a.txt entry: %+v", e)
-	}
-	if e, ok := got["dir/sub/x.txt"]; !ok {
-		t.Fatalf("missing entry dir/sub/x.txt")
-	} else if e.Type != ObjectTypeBlob || e.OID != oidX {
-		t.Fatalf("unexpected dir/sub/x.txt entry: %+v", e)
-	}
-	if e, ok := got["dir"]; !ok {
-		t.Fatalf("missing entry dir (tree)")
-	} else if e.Type != ObjectTypeTree || e.OID == "" {
-		t.Fatalf("unexpected dir entry: %+v", e)
-	}
-	if e, ok := got["dir/sub"]; !ok {
-		t.Fatalf("missing entry dir/sub (tree)")
-	} else if e.Type != ObjectTypeTree || e.OID == "" {
-		t.Fatalf("unexpected dir/sub entry: %+v", e)
+	if got := files(entries); !reflect.DeepEqual(got, want) {
+		t.Fatalf("listing of the written tree:\n got %q\nwant %q", got, want)
 	}
 }
 
-func TestGitAPIImpl_RemoveIndexPaths_RemovesFromIndex(t *testing.T) {
+// git settles a path conflict in an index by silently dropping one side, so
+// WriteTree refuses any listing no tree can hold.
+func TestGitAPIImpl_WriteTree_RefusesAListingNoTreeCanHold(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 	_, _, api := newTestRepo(t, ctx)
 
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	oidA, err := api.HashObject(ctx, bytes.NewReader([]byte("a\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oidB, err := api.HashObject(ctx, bytes.NewReader([]byte("b\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidA, "a.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", oidB, "b.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := api.RemoveIndexPaths(ctx, indexFile, []string{"a.txt"}); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitOID, err := api.CommitTree(ctx, treeOID, nil, "seed", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// a.txt removed, b.txt still present
-	_, err = api.ResolvePathBlob(ctx, commitOID, "a.txt")
-	if err == nil {
-		t.Fatalf("expected a.txt missing")
-	}
-	var pnf *PathNotFoundError
-	if !errors.As(err, &pnf) {
-		t.Fatalf("expected PathNotFoundError, got %T: %v", err, err)
-	}
-
-	gotB, err := api.ResolvePathBlob(ctx, commitOID, "b.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotB != oidB {
-		t.Fatalf("expected b.txt oid %q, got %q", oidB, gotB)
-	}
-}
-
-func TestGitAPIImpl_ReadTree_PreservesExistingPaths(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	_, r, api := newTestRepo(t, ctx)
-
-	// Base commit with one file.
-	baseIndex := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, baseIndex); err != nil {
-		t.Fatal(err)
-	}
-	baseContent := []byte("base\n")
-	baseBlob, err := api.HashObject(ctx, bytes.NewReader(baseContent))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, baseIndex, "100644", baseBlob, "base.txt"); err != nil {
-		t.Fatal(err)
-	}
-	baseTree, err := api.WriteTree(ctx, baseIndex)
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseCommit, err := api.CommitTree(ctx, baseTree, nil, "base", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// New index starts from base commit's tree, then adds a new path.
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTree(ctx, baseCommit, indexFile); err != nil {
-		t.Fatal(err)
-	}
-
-	newContent := []byte("new\n")
-	newBlob, err := api.HashObject(ctx, bytes.NewReader(newContent))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", newBlob, "new.txt"); err != nil {
-		t.Fatal(err)
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent := baseCommit
-	childCommit, err := api.CommitTree(ctx, treeOID, &parent, "child", testAuthor())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify base path still exists in child commit.
-	gotBase, err := api.ResolvePathBlob(ctx, childCommit, "base.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, err := api.BlobReader(ctx, gotBase)
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseGotBytes, err := io.ReadAll(rc)
-	_ = rc.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(baseGotBytes, baseContent) {
-		t.Fatalf("base blob mismatch: got %q, want %q", string(baseGotBytes), string(baseContent))
-	}
-
-	// Verify new path exists in child commit.
-	gotNew, err := api.ResolvePathBlob(ctx, childCommit, "new.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, err = api.BlobReader(ctx, gotNew)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newGotBytes, err := io.ReadAll(rc)
-	_ = rc.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(newGotBytes, newContent) {
-		t.Fatalf("new blob mismatch: got %q, want %q", string(newGotBytes), string(newContent))
-	}
-
-	// Verify parent relationship using git rev-parse.
-	out, err := r.Run(ctx, RunOptions{}, "rev-parse", childCommit.String()+"^")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out = bytes.TrimSpace(out)
-	if len(out) == 0 {
-		t.Fatalf("rev-parse returned empty output")
-	}
-	if gotParent := string(out); gotParent != baseCommit.String() {
-		t.Fatalf("parent mismatch: got %q, want %q", gotParent, baseCommit.String())
+	file := func(path string) TreeEntry { return blobEntry(t, ctx, api, path, []byte(path)) }
+	for name, listing := range map[string][]TreeEntry{
+		"a file beneath a file":    {file("a"), file("a/b.txt")},
+		"a file above a file":      {file("x/y/z"), file("x")},
+		"a path listed twice":      {file("k"), file("k")},
+		"a directory in a listing": {{Mode: "040000", Type: ObjectTypeTree, OID: file("d").OID, Name: "d"}},
+		"an absolute path":         {file("/a")},
+		"an empty segment":         {file("a//b")},
+		"a dot segment":            {file("a/./b")},
+		"a dot-dot segment":        {file("../a")},
+		"an empty path":            {file("")},
+	} {
+		if oid, err := api.WriteTree(ctx, listing); err == nil {
+			t.Errorf("%s: wrote tree %s, want an error", name, oid)
+		}
 	}
 }
 
@@ -688,11 +268,7 @@ func TestGitAPIImpl_UpdateRef_And_CAS(t *testing.T) {
 	_, _, api := newTestRepo(t, ctx)
 
 	// Create two commits on the same tree.
-	indexFile := tempIndexFile(t)
-	if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := api.WriteTree(ctx, indexFile)
+	treeOID, err := api.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,11 +341,7 @@ func TestGitAPIImpl_FetchRef_ForcedUpdatesTrackingRef(t *testing.T) {
 	remoteRepo, _, remoteAPI := newTestRepo(t, ctx)
 
 	// Create two commits on the same tree in the remote.
-	indexFile := tempIndexFile(t)
-	if err := remoteAPI.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := remoteAPI.WriteTree(ctx, indexFile)
+	treeOID, err := remoteAPI.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,11 +436,7 @@ func TestGitAPIImpl_PushRefWithLease_SucceedsThenRejectsStaleLease(t *testing.T)
 	remoteRepo, _, remoteAPI := newTestRepo(t, ctx)
 
 	// Seed remote ref with r1, then later advance to r2.
-	indexFile := tempIndexFile(t)
-	if err := remoteAPI.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := remoteAPI.WriteTree(ctx, indexFile)
+	treeOID, err := remoteAPI.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -902,11 +470,7 @@ func TestGitAPIImpl_PushRefWithLease_SucceedsThenRejectsStaleLease(t *testing.T)
 	}
 
 	// Create a local commit l1 and set local refs/dolt/data to it (src ref for push).
-	localIndex := tempIndexFile(t)
-	if err := localAPI.ReadTreeEmpty(ctx, localIndex); err != nil {
-		t.Fatal(err)
-	}
-	localTree, err := localAPI.WriteTree(ctx, localIndex)
+	localTree, err := localAPI.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -960,11 +524,7 @@ func TestGitAPIImpl_PushRefWithLease_CreatesWhenMissing(t *testing.T) {
 	}
 
 	// Create a local commit l1 and set local refs/dolt/data to it (src ref for push).
-	indexFile := tempIndexFile(t)
-	if err := localAPI.ReadTreeEmpty(ctx, indexFile); err != nil {
-		t.Fatal(err)
-	}
-	treeOID, err := localAPI.WriteTree(ctx, indexFile)
+	treeOID, err := localAPI.WriteTree(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

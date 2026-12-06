@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package git
 
 import (
@@ -30,33 +36,4 @@ type RefNotFoundError struct {
 
 func (e *RefNotFoundError) Error() string {
 	return fmt.Sprintf("git ref not found: %s", e.Ref)
-}
-
-// PathNotFoundError indicates that a tree path could not be resolved within a commit.
-type PathNotFoundError struct {
-	Commit string
-	Path   string
-}
-
-func (e *PathNotFoundError) Error() string {
-	return fmt.Sprintf("git path not found: %s:%s", e.Commit, e.Path)
-}
-
-// NotBlobError indicates that a resolved path did not refer to a blob object.
-type NotBlobError struct {
-	Commit string
-	Path   string
-	Type   string
-}
-
-func (e *NotBlobError) Error() string {
-	if e.Type == "" {
-		return fmt.Sprintf("git path is not a blob: %s:%s", e.Commit, e.Path)
-	}
-	return fmt.Sprintf("git path is not a blob (%s): %s:%s", e.Type, e.Commit, e.Path)
-}
-
-func IsPathNotFound(err error) bool {
-	var e *PathNotFoundError
-	return errors.As(err, &e)
 }
