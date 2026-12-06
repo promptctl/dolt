@@ -166,22 +166,59 @@ func TestGitBlobstore_Close_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
 	require.ErrorContains(t, observed[0].Err, "set gc marker")
 }
 
-// The gc a Close runs leaves the objects a write in flight has hashed but not
-// yet committed, which no ref reaches yet: the write may belong to another
-// instance or process on the same cache repository.
-func TestGitBlobstore_Close_GCKeepsObjectsAWriteInFlightHashed(t *testing.T) {
+// An object a writer hashed stays unreachable until its write commits, which
+// a pending write waits for as long as its instance stays open: however old it
+// is, no Close's gc prunes it while that writer is open, and the gc stays owed.
+func TestGitBlobstore_Close_GCLeavesWhatAnOpenWriterHashed(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	_, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
-	inFlight, err := git.NewGitAPIImpl(localRunner).HashObject(ctx, strings.NewReader("hashed, not yet committed"))
+	open := func() *GitBlobstore {
+		bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+		require.NoError(t, err)
+		return bs
+	}
+	writer := open()
+	pending, err := writer.Put(ctx, "table", 7, strings.NewReader("pending"))
 	require.NoError(t, err)
+	// A write that has waited for its commit longer than any grace period.
+	ageObject(t, localRepo.GitDir, pending, time.Now().Add(-30*24*time.Hour))
+
+	require.NoError(t, open().Close())
+	require.True(t, gcDue(localRepo.GitDir), "a gc a writer defers stays owed")
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", pending)
+	require.NoError(t, err, "a gc pruned an object an open writer hashed")
+
+	_, err = writer.CheckAndPut(ctx, "", "manifest", 3, strings.NewReader("m1\n"))
+	require.NoError(t, err, "the pending write commits")
+	require.NoError(t, writer.Close())
+	require.False(t, gcDue(localRepo.GitDir), "the last writer's Close runs the gc")
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", pending)
+	require.NoError(t, err, "a committed object outlives the gc")
+}
+
+// With no writer open, Close's gc prunes the unreachable objects older than
+// it, and is not owed again for a day.
+func TestGitBlobstore_Close_GCPrunesWhatNoWriterNeeds(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	_, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
+	garbage, err := git.NewGitAPIImpl(localRunner).HashObject(ctx, strings.NewReader("abandoned"))
+	require.NoError(t, err)
+	ageObject(t, localRepo.GitDir, garbage.String(), time.Now().Add(-time.Minute))
 
 	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
 	require.NoError(t, err)
-	require.True(t, gcDue(localRepo.GitDir))
 	require.NoError(t, bs.Close())
-	require.False(t, gcDue(localRepo.GitDir), "Close ran its gc")
+	require.False(t, gcDue(localRepo.GitDir))
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", garbage.String())
+	require.Error(t, err, "the gc kept an unreachable object no writer holds")
+}
 
-	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", inFlight.String())
-	require.NoError(t, err, "the gc pruned an object a write in flight hashed")
+// ageObject sets the mtime of loose object |oid| in |gitDir|, which is what
+// git gc's prune date compares.
+func ageObject(t *testing.T, gitDir, oid string, mtime time.Time) {
+	t.Helper()
+	path := filepath.Join(gitDir, "objects", oid[:2], oid[2:])
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
 }

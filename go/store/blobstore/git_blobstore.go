@@ -334,9 +334,14 @@ type GitBlobstore struct {
 	// Guarded by gbs.pendingMu.
 	pendingWrites []pendingWrite
 
-	// fetching holds one sync's fetch into remoteTrackingRef, from the fetch
-	// until the read of the head it wrote.
+	// fetching holds one read's fetch into remoteTrackingRef, from the fetch
+	// until the read of the head it wrote. A write fetches into localRef,
+	// under writeMu.
 	fetching chan struct{}
+
+	// writerHold is this instance's shared hold on the cache repository's
+	// writers lock (writersLockPath).
+	writerHold writerHold
 
 	// cacheMu guards all cache fields below.
 	cacheMu sync.RWMutex
@@ -756,6 +761,9 @@ func (gbs *GitBlobstore) CleanupOwnedLocalRef(ctx context.Context) error {
 func (gbs *GitBlobstore) Close() error {
 	ctx := gbs.closeCtx
 
+	// Released before the gc, which it would otherwise defer.
+	holdErr := gbs.releaseWriterHold()
+
 	// Best-effort periodic GC to repack the cache repo. Runs outside the
 	// write lock so a slow gc cannot serialize other writers. maybeRunGC
 	// has its own file-based lock for cross-process coordination.
@@ -786,6 +794,7 @@ func (gbs *GitBlobstore) Close() error {
 	// they let go of it.
 	publishErr := gbs.publishLastKnownLocked(ctx)
 	return errors.Join(
+		holdErr,
 		materializeErr,
 		publishErr,
 		deleteIfExists(gbs.localRef),
@@ -864,21 +873,15 @@ func gcDue(gitDir string) bool {
 	return err != nil || time.Since(info.ModTime()) >= gcInterval
 }
 
-// gcPruneExpire is the age past which git gc prunes an unreachable object.
-// Objects a write has hashed (blobs, a chunked object's part tree) stay
-// unreachable until its commit is made, and another instance or process on
-// the same cache repository may gc meanwhile; an hour outlasts any write's
-// wait for its commit, where pruning at once would delete what it hashed.
-const gcPruneExpire = "1.hour.ago"
-
-// maybeRunGC runs git gc, pruning past gcPruneExpire, when gcDue says it is owed, under a file
-// lock so only one process GCs at a time, and sets .dolt-gc-last for when the
-// next is owed: a day after a gc that completed or that its timeout ended
-// (closeCtx carries no cancellation, so only gcTimeout ends it early), and
-// gcRetryInterval after one that failed otherwise. A failed gc, and a lock or
-// marker it could not take or set, go to the opener's GCFailure observer
-// rather than to Close's error: gc is an optimization, not a correctness
-// requirement, and the close it runs in has still done its work.
+// maybeRunGC runs git gc when gcDue says it is owed and no writer anywhere
+// holds objects it hashed that no ref reaches yet, under a file lock so only
+// one process GCs at a time, and sets .dolt-gc-last for when the next is owed:
+// a day after a gc that completed or that its timeout ended (closeCtx carries
+// no cancellation, so only gcTimeout ends it early), and gcRetryInterval after
+// one that failed otherwise. A gc a writer's hold defers stays owed. A failed
+// gc, and a lock or marker it could not take or set, go to the opener's
+// GCFailure observer rather than to Close's error: gc is an optimization, not
+// a correctness requirement, and the close it runs in has still done its work.
 func (gbs *GitBlobstore) maybeRunGC() {
 	if !gcDue(gbs.gitDir) {
 		return
@@ -899,23 +902,106 @@ func (gbs *GitBlobstore) maybeRunGC() {
 		return
 	}
 
+	// [LAW:no-ambient-temporal-coupling] Which unreachable objects a write
+	// still needs is the writers lock's to say, not an object's age: a writer
+	// holds it shared from before its first hash until it closes, so taking it
+	// exclusively proves no writer holds an object hashed before the probe, and
+	// a writer that comes after hashes only objects newer than it.
+	probe := time.Now()
+	releaseProbe, noWriters, err := fslock.Acquire(gbs.closeCtx, gbs.writersLockPath(), true, 1, 0)
+	if err != nil {
+		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("probe writers lock: %w", err))
+		return
+	}
+	if !noWriters {
+		return // a writer holds objects no ref reaches yet: gc stays owed
+	}
+	if err := releaseProbe(); err != nil {
+		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("release writers lock: %w", err))
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(gbs.closeCtx, gbs.gcTimeout)
 	defer cancel()
 	next := time.Now()
-	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", "--prune="+gcPruneExpire); err != nil {
+	// git prunes an object whose mtime is at or before the date, in whole
+	// seconds: one second before the probe keeps everything from its second on.
+	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", fmt.Sprintf("--prune=@%d", probe.Unix()-1)); err != nil {
 		reportGCFailure(gbs.closeCtx, gbs.gitDir, err)
 		if ctx.Err() == nil {
 			next = next.Add(gcRetryInterval - gcInterval)
 		}
 	}
 	marker := filepath.Join(gbs.gitDir, ".dolt-gc-last")
-	err := os.WriteFile(marker, nil, 0644)
+	err = os.WriteFile(marker, nil, 0644)
 	if err == nil {
 		err = os.Chtimes(marker, next, next)
 	}
 	if err != nil {
 		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("set gc marker: %w", err))
 	}
+}
+
+// writersLockPath is the cache repository's writers lock: shared by every
+// instance that may hold objects it hashed that no ref reaches yet, and taken
+// exclusively, for a moment, by a gc deciding whether it may prune.
+func (gbs *GitBlobstore) writersLockPath() string {
+	return filepath.Join(gbs.gitDir, ".dolt-writers.lock")
+}
+
+// writerHoldAttempts and writerHoldDelay bound a writer's wait for its shared
+// hold, which only a gc's momentary exclusive probe can make it wait for.
+const (
+	writerHoldAttempts = 100
+	writerHoldDelay    = 10 * time.Millisecond
+)
+
+// writerHold is an instance's shared hold on the writers lock: none until
+// its first write, released at Close, and refused after it.
+type writerHold struct {
+	mu      sync.Mutex
+	release func() error
+	closed  bool
+}
+
+// holdForWrite takes this instance's shared hold on the writers lock, if it
+// does not hold it yet, before a write hashes anything: from the first hash
+// to the commit that reaches it, an object is unreachable, and a pending
+// write may wait for its commit as long as its instance stays open.
+func (gbs *GitBlobstore) holdForWrite(ctx context.Context) error {
+	h := &gbs.writerHold
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return fmt.Errorf("gitblobstore: writing after Close")
+	}
+	if h.release != nil {
+		return nil
+	}
+	release, held, err := fslock.Acquire(ctx, gbs.writersLockPath(), false, writerHoldAttempts, writerHoldDelay)
+	if err != nil {
+		return fmt.Errorf("gitblobstore: taking the writers lock: %w", err)
+	}
+	if !held {
+		return fmt.Errorf("gitblobstore: the writers lock %s stayed held exclusively", gbs.writersLockPath())
+	}
+	h.release = release
+	return nil
+}
+
+// releaseWriterHold gives up this instance's hold on the writers lock, if it
+// took one, and refuses any later write: a write still pending at Close is
+// never committed, so nothing needs what it hashed.
+func (gbs *GitBlobstore) releaseWriterHold() error {
+	h := &gbs.writerHold
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	release := h.release
+	h.release, h.closed = nil, true
+	if release == nil {
+		return nil // never wrote: no hold to give up
+	}
+	return release()
 }
 
 func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
@@ -954,7 +1040,7 @@ func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
 // the cache now holds it.
 func (gbs *GitBlobstore) syncOnce(ctx context.Context) (bool, error) {
 	epoch := gbs.observeCache()
-	head, err := gbs.fetchHead(ctx)
+	head, err := gbs.fetchForRead(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -967,11 +1053,9 @@ func (gbs *GitBlobstore) syncOnce(ctx context.Context) (bool, error) {
 	return gbs.mergeCacheFromHead(ctx, epoch, head)
 }
 
-// fetchHead fetches the remote head into the tracking ref and returns it, or
-// "" when the remote ref does not exist: an empty store. A failed fetch is a
-// gitblobstoreFetchRefError, which a write retries.
-func (gbs *GitBlobstore) fetchHead(ctx context.Context) (git.OID, error) {
-	// [LAW:no-ambient-temporal-coupling] Every sync of this instance fetches
+// fetchForRead fetches the remote head into the tracking ref and returns it.
+func (gbs *GitBlobstore) fetchForRead(ctx context.Context) (git.OID, error) {
+	// [LAW:no-ambient-temporal-coupling] Every read of this instance fetches
 	// into the one tracking ref, so a fetch and the read of the head it wrote
 	// are one step. Otherwise a slower fetch could overwrite the ref between
 	// them, and this sync would take a head older than the remote it fetched,
@@ -983,19 +1067,27 @@ func (gbs *GitBlobstore) fetchHead(ctx context.Context) (git.OID, error) {
 		return "", ctx.Err()
 	}
 	defer func() { <-gbs.fetching }()
-	if err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, gbs.remoteTrackingRef); err != nil {
+	return gbs.fetchHead(ctx, gbs.remoteTrackingRef)
+}
+
+// fetchHead fetches the remote head into |dst|, a ref only its caller writes
+// for as long as this call runs, and returns it, or "" when the remote ref
+// does not exist: an empty store. A failed fetch is a
+// gitblobstoreFetchRefError, which a write retries.
+func (gbs *GitBlobstore) fetchHead(ctx context.Context, dst string) (git.OID, error) {
+	if err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, dst); err != nil {
 		var rnf *git.RefNotFoundError
 		if errors.As(err, &rnf) && rnf.Ref == gbs.remoteRef {
 			return "", nil
 		}
 		return "", &gitblobstoreFetchRefError{err: err}
 	}
-	head, ok, err := gbs.api.TryResolveRefCommit(ctx, gbs.remoteTrackingRef)
+	head, ok, err := gbs.api.TryResolveRefCommit(ctx, dst)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		return "", &git.RefNotFoundError{Ref: gbs.remoteTrackingRef}
+		return "", &git.RefNotFoundError{Ref: dst}
 	}
 	return head, nil
 }
@@ -1036,18 +1128,17 @@ func (gbs *GitBlobstore) fetchParentForWrite(ctx context.Context) (parentCommit,
 // cache, reporting whether the cache now holds it.
 func (gbs *GitBlobstore) fetchParentOnce(ctx context.Context) (parentCommit, bool, error) {
 	epoch := gbs.observeCache()
-	head, err := gbs.fetchHead(ctx)
+	// [LAW:no-ambient-temporal-coupling] A write fetches straight into the
+	// owned local ref its push sends, which only writes, serialized by
+	// writeMu, ever write: no read's fetch can overwrite it, so a write never
+	// waits on one.
+	head, err := gbs.fetchHead(ctx, gbs.localRef)
 	if err != nil {
 		return parentCommit{}, false, err
 	}
 	if head == "" {
 		// An empty remote: bootstrap on write.
 		return parentCommit{}, true, nil
-	}
-
-	// Force-set owned local ref to remote head (remote is source-of-truth).
-	if err := gbs.api.UpdateRef(ctx, gbs.localRef, head, "gitblobstore: sync write"); err != nil {
-		return parentCommit{}, false, err
 	}
 
 	tree, err := gbs.api.ListTreeRecursive(ctx, head)
@@ -1339,7 +1430,14 @@ func (gbs *GitBlobstore) cacheUpdateForPlan(plan putPlan) {
 	gbs.mergeCacheEntriesLocked(plan.entries(), func(string) bool { return false })
 }
 
+// planPutWrites hashes the blobs, and for a chunked key the parts tree, that
+// a write of |key| commits.
+// [LAW:single-enforcer] Every write plans here before anything it commits is
+// hashed, so this is the one place a write takes the writer hold.
 func (gbs *GitBlobstore) planPutWrites(ctx context.Context, key string, totalSize int64, reader io.Reader) (putPlan, error) {
+	if err := gbs.holdForWrite(ctx); err != nil {
+		return putPlan{}, err
+	}
 	// Minimal policy: chunk only when explicitly enabled and |totalSize| exceeds MaxPartSize.
 	if gbs.maxPartSize == 0 || totalSize <= 0 || uint64(totalSize) <= gbs.maxPartSize {
 		counted := &countingReader{r: reader}
@@ -1756,10 +1854,16 @@ func (gbs *GitBlobstore) openCopy(ctx context.Context, oid git.OID, dir string, 
 	if starter {
 		gbs.copyBlob(ctx, oid, dir, mb)
 	}
+	// A copy already made is the answer, whatever the context: only a wait
+	// for one still in flight gives way to the context ending.
 	select {
 	case <-mb.ready:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	default:
+		select {
+		case <-mb.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	if mb.err != nil {
 		return nil, mb.err

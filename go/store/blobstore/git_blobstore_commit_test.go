@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -609,4 +610,57 @@ func readAll(rc io.ReadCloser, _ uint64, ver string, err error) ([]byte, string,
 	defer rc.Close()
 	b, err := io.ReadAll(rc)
 	return b, ver, err
+}
+
+// A write does not wait on a read's fetch: with a read's fetch hung on the
+// network, a write on the same instance still fetches, commits and pushes.
+func TestGitBlobstore_AWriteDoesNotWaitOnAReadsFetch(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	remoteRepo, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
+	_, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("m1\n")}, "seed")
+	require.NoError(t, err)
+	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+	require.NoError(t, err)
+	defer bs.Close()
+	bs.syncForReadTTL = 0
+
+	hung, release := make(chan struct{}), make(chan struct{})
+	realAPI := bs.api
+	bs.api = &hookFetchGitAPI{GitAPI: realAPI, fetch: func(n int32, ctx context.Context, remote, srcRef, dstRef string) error {
+		if n == 1 {
+			close(hung)
+			<-release
+		}
+		return realAPI.FetchRef(ctx, remote, srcRef, dstRef)
+	}}
+	readErr := make(chan error, 1)
+	go func() { readErr <- bs.syncForRead(context.Background()) }()
+	<-hung
+
+	_, err = bs.Put(ctx, "dir/key", 5, strings.NewReader("value"))
+	require.NoError(t, err, "a write while a read's fetch hangs")
+	close(release)
+	require.NoError(t, <-readErr)
+}
+
+// A reader whose copy is made gets it, even when its context ends the moment
+// the copy is done.
+func TestGitBlobstore_AMadeCopyWinsOverAnEndedContext(t *testing.T) {
+	want := []byte("the blob's bytes")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gbs := materializingBlobstore(t, fakeGitAPI{
+		blobReader: func(context.Context, git.OID) (io.ReadCloser, error) {
+			r := bytes.NewReader(want)
+			return io.NopCloser(readerFunc(func(p []byte) (int, error) {
+				n, err := r.Read(p)
+				if err == io.EOF {
+					cancel()
+				}
+				return n, err
+			})), nil
+		},
+	})
+	require.Equal(t, want, readMaterialized(t, gbs, ctx, "oid"))
 }
