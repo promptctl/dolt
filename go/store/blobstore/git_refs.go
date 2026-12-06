@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package blobstore
 
 import (
@@ -52,10 +58,7 @@ func RemoteTrackingRef(remoteName, remoteRef, uuid string) string {
 }
 
 // OwnedLocalRef returns a UUID-owned local ref for a GitBlobstore instance.
-//
-// Note: these UUID refs can accumulate in the local repo over time. This is
-// intentional for now; callers that want best-effort cleanup can use
-// (*GitBlobstore).CleanupOwnedLocalRef.
+// The instance's Teardown deletes it.
 func OwnedLocalRef(remoteName, remoteRef, uuid string) string {
 	return fmt.Sprintf("refs/dolt/blobstore/%s/%s/%s", remoteName, trimRefsPrefix(remoteRef), uuid)
 }

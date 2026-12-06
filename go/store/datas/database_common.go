@@ -223,11 +223,6 @@ func (db *database) SetHead(ctx context.Context, ds Dataset, newHeadAddr hash.Ha
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doSetHead(ctx, ds, newHeadAddr, workingSetPath, preconditions) })
 }
 
-// SetHeadIfAt is SetHead under the lease HeadIsAt(expected, newHeadAddr).
-func (db *database) SetHeadIfAt(ctx context.Context, ds Dataset, expected, newHeadAddr hash.Hash, workingSetPath string) (Dataset, error) {
-	return db.SetHead(ctx, ds, newHeadAddr, workingSetPath, HeadIsAt(expected, newHeadAddr))
-}
-
 // HeadIsAt is the lease of a compare-and-swap on one dataset: the update
 // goes ahead only while the head it replaces is |expected|, and refuses with
 // ErrStaleInfo otherwise. As a Precondition it is checked against the root

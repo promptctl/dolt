@@ -96,7 +96,9 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 
 	var oldHash hash.Hash
 	isNewBranch := false
-	canFF := true
+	// forced is whether the update rewrites the branch's history: git's
+	// "+ old...new (forced update)".
+	forced := false
 	prevCommit, err := destDB.ResolveCommitRef(ctx, destRef)
 	if errors.Is(err, doltdb.ErrBranchNotFound) {
 		isNewBranch = true
@@ -109,13 +111,24 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 		if oldHash == h {
 			return nil, doltdb.ErrUpToDate
 		}
-		// A forced push does not need an ancestry check. Besides being
-		// unnecessary for the update itself, checking ancestry here can be
-		// very expensive for remotes backed by the remotes API because every
-		// parent lookup may be a network request. Keep the check for normal
-		// pushes, where it is required to reject non-fast-forward updates.
-		if mode == ref.FastForwardOnly {
-			if canFF, err = prevCommit.CanFastForwardTo(ctx, commit); err != nil {
+		// A forced push does not need an ancestry check against the
+		// destination. Besides being unnecessary for the update itself,
+		// checking ancestry there can be very expensive for remotes backed by
+		// the remotes API because every parent lookup may be a network
+		// request. Keep the check for normal pushes, where it is required to
+		// reject non-fast-forward updates.
+		switch {
+		case mode.Lease != nil:
+			ff, err := fastForwardsLocally(ctx, srcDB, oldHash, commit)
+			if err != nil {
+				return nil, err
+			}
+			forced = !ff
+		case mode.Force:
+			forced = true
+		default:
+			canFF, err := prevCommit.CanFastForwardTo(ctx, commit)
+			if err != nil {
 				return nil, err
 			}
 			if !canFF {
@@ -169,7 +182,7 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 	resultType := PushResultTypeUpdated
 	if isNewBranch {
 		resultType = PushResultTypeNewBranch
-	} else if mode.Force || !canFF {
+	} else if forced {
 		resultType = PushResultTypeForced
 	}
 
@@ -178,6 +191,35 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 		OldHash: oldHash,
 		NewHash: h,
 	}, nil
+}
+
+// fastForwardsLocally reports whether moving a branch from |old| to |commit|
+// is a fast-forward, judged as git judges a push's "(forced update)": from
+// what the pushing database |srcDB| holds, with no lookup on the destination.
+// It is a fast-forward only when srcDB holds |old| as a commit and |old| is
+// |commit|'s merge base with it; an |old| that srcDB does not hold, holds only
+// as a ghost, or shares no history with |commit| is not known to be an
+// ancestor, so the move counts as a rewrite.
+func fastForwardsLocally(ctx context.Context, srcDB *doltdb.DoltDB, old hash.Hash, commit *doltdb.Commit) (bool, error) {
+	optOld, err := srcDB.ReadCommit(ctx, old)
+	if errors.Is(err, datas.ErrCommitNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	oldCommit, ok := optOld.ToCommit()
+	if !ok {
+		return false, nil
+	}
+	optAnc, err := doltdb.GetCommitAncestor(ctx, oldCommit, commit)
+	if errors.Is(err, doltdb.ErrNoCommonAncestor) || errors.Is(err, doltdb.ErrGhostCommitEncountered) || errors.Is(err, doltdb.ErrGhostCommitRuntimeFailure) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return optAnc.Addr == old, nil
 }
 
 // DoPush executes a push for each target in |pushMeta| and returns a

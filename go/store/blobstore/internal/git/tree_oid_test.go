@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file is not part of upstream
+// github.com/dolthub/dolt; it was added in 2026 by Brandon Fryslie for the
+// links-issue-tracker (`lit`) project. What it adds, why, and what would let
+// it be dropped are recorded in the patch ledger that README.lit-fork.md at
+// the root of this fork points to.
+
 // NOTICE: this file does not exist upstream. It was added to this fork in 2026
 // by Brandon Fryslie for the links-issue-tracker (`lit`) project; see the
 // patch ledger README.lit-fork.md at the root of this fork points to.

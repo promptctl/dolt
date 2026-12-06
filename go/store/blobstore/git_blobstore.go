@@ -788,8 +788,9 @@ func (gbs *GitBlobstore) CleanupOwnedLocalRef(ctx context.Context) error {
 // Teardown preserves one persistent fetch-negotiation anchor, deletes this
 // instance's UUID-owned refs, and periodically repacks the cache repository.
 //
-// The anchor is what makes deleting the UUID refs affordable. They are the
-// only other refs this repository holds, so without a durable one the next
+// The anchor is what makes deleting the UUID refs affordable. Besides the info
+// branch's refs/dolt/info/<branch>, a one-file commit that pins no table data,
+// they are the only other refs this repository holds, so without a durable one the next
 // instance negotiates its fetch with no haves and downloads the whole remote
 // snapshot again, and git gc is free to prune every object the cache ever
 // fetched.
@@ -855,6 +856,11 @@ func (gbs *GitBlobstore) Teardown(ctx context.Context) error {
 		anchorErr,
 		deleteIfExists(gbs.localRef),
 		deleteIfExists(gbs.remoteTrackingRef),
+		// [LAW:one-source-of-truth] exception: before the anchor above, this fork kept its
+		// anchor at refs/dolt/last-known/<remote>/<ref>; a cache that one wrote still pins
+		// an old snapshot through it. Delete this line once lit's caches have all been
+		// torn down by a build that has it.
+		deleteIfExists(fmt.Sprintf("refs/dolt/last-known/%s/%s", gbs.remoteName, trimRefsPrefix(gbs.remoteRef))),
 	)
 }
 
@@ -939,9 +945,10 @@ func gcDue(gitDir string) bool {
 
 // maybeRunGC runs git gc --prune=now on |ctx| when gcDue says it is owed,
 // under a file lock so only one process GCs at a time, and sets .dolt-gc-last
-// for when the next is owed: a day after a gc that completed or that its
-// timeout or |ctx| ended, and gcRetryInterval after one that failed
-// otherwise. A failed gc, and a lock or marker it could not take or set, go to
+// for when the next is owed: a day after a gc that completed or that its own
+// gcTimeout ended, and gcRetryInterval after one that failed otherwise,
+// including one |ctx| ended: the caller's cancel says nothing about how long
+// the next gc would take. A failed gc, and a lock or marker it could not take or set, go to
 // the GCFailure observer on |ctx| rather than to Teardown's error: gc is an
 // optimization, not a correctness requirement, and the teardown it runs in
 // has still done its work.
@@ -979,7 +986,8 @@ func (gbs *GitBlobstore) maybeRunGC(ctx context.Context) {
 	next := time.Now()
 	if _, err := gbs.runner.Run(gcCtx, git.RunOptions{}, "gc", "--prune=now"); err != nil {
 		reportGCFailure(ctx, gbs.gitDir, err)
-		if gcCtx.Err() == nil {
+		ranOutOfTime := gcCtx.Err() != nil && ctx.Err() == nil
+		if !ranOutOfTime {
 			next = next.Add(gcRetryInterval - gcInterval)
 		}
 	}

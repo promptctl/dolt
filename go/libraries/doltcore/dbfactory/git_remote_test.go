@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package dbfactory
 
 import (
@@ -270,8 +276,15 @@ func TestGitRemoteCacheKey_RefusesANonGitRemote(t *testing.T) {
 		u, err := earl.Parse(urlStr)
 		require.NoError(t, err, urlStr)
 		_, err = GitRemoteCacheKey(u, params)
-		require.Error(t, err, urlStr)
+		require.ErrorIs(t, err, ErrNotGitRemote, urlStr)
 	}
+
+	// A git+ URL that names no underlying transport is malformed, which is not the same answer.
+	u, err := earl.Parse("git+://example.com/repo.git")
+	require.NoError(t, err)
+	_, err = GitRemoteCacheKey(u, params)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNotGitRemote)
 }
 
 func TestGitRemoteFactory_TwoClientsDistinctCacheDirsRoundtrip(t *testing.T) {
@@ -316,6 +329,10 @@ func TestGitRemoteFactory_TwoClientsDistinctCacheDirsRoundtrip(t *testing.T) {
 
 	cacheA := shortTempDir(t)
 	cacheB := shortTempDir(t)
+
+	// An engine's hold on client A's remote keeps A's store cached between the opens below.
+	engineHoldA, _ := open(cacheA)
+	t.Cleanup(func() { require.NoError(t, engineHoldA.Close()) })
 
 	// Client A writes a root pointing at chunk A.
 	dbA, csA := open(cacheA)
@@ -509,32 +526,45 @@ func TestCloseGitRemotesUnderRoot(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	t.Cleanup(func() { TeardownGitRemotes(ctx) })
-
 	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
 	require.NoError(t, err)
 	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
 	require.NoError(t, err)
 
 	urlStr := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
-	open := func(root string) datas.Database {
-		db, _, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: filepath.Join(root, DoltDir, GitRemoteCacheDirName)})
+	paramsFor := func(root string) map[string]interface{} {
+		return map[string]interface{}{GitCacheRootParam: filepath.Join(root, DoltDir, GitRemoteCacheDirName)}
+	}
+	open := func(root string) chunks.ChunkStore {
+		db, vrw, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, paramsFor(root))
 		require.NoError(t, err)
-		return db
+		t.Cleanup(func() { _ = db.Close() })
+		return vrw.(*types.ValueStore).ChunkStore()
+	}
+	repoFor := func(root string) string {
+		u, err := earl.Parse(urlStr)
+		require.NoError(t, err)
+		repo, err := GitRemoteCacheKey(u, paramsFor(root))
+		require.NoError(t, err)
+		return repo
 	}
 
 	rootA, rootB := shortTempDir(t), shortTempDir(t)
-	dbA, dbB := open(rootA), open(rootB)
-	require.True(t, open(rootA) == dbA, "opens under the same root share one cached store")
+	commitOneChunk(t, ctx, open(rootA))
+	open(rootA)
+	commitOneChunk(t, ctx, open(rootB))
+	require.Len(t, instanceRefs(t, repoFor(rootA)), 1, "opens under the same root share one cached store")
+	bRefs := instanceRefs(t, repoFor(rootB))
 
 	require.NoError(t, CloseGitRemotesUnderRoot(rootA))
 
-	require.True(t, open(rootB) == dbB, "closing one root's remotes must leave the others cached")
+	open(rootB)
+	require.Equal(t, bRefs, instanceRefs(t, repoFor(rootB)), "closing one root's remotes must leave the others cached")
 
 	// Deleting the cache repository is what eviction is for: an entry left behind would hand the next open
 	// of this remote a store backed by files that are no longer there.
 	require.NoError(t, os.RemoveAll(rootA))
-	require.True(t, open(rootA) != dbA, "the open after eviction must build a new store")
+	commitOneChunk(t, ctx, open(rootA))
 }
 
 func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
@@ -549,7 +579,6 @@ func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
 	t.Cleanup(func() { gitBlobstoreSyncForReadTTLOverride = prevTTL })
 
 	ctx := context.Background()
-	t.Cleanup(func() { TeardownGitRemotes(ctx) })
 
 	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
 	require.NoError(t, err)
@@ -560,6 +589,7 @@ func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
 	open := func(root string) (datas.Database, chunks.ChunkStore) {
 		db, vrw, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: filepath.Join(root, DoltDir, GitRemoteCacheDirName)})
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
 		vs, ok := vrw.(*types.ValueStore)
 		require.True(t, ok, "expected ValueReadWriter to be *types.ValueStore, got %T", vrw)
 		return db, vs.ChunkStore()
@@ -570,7 +600,7 @@ func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
 
 	rootA, rootB := shortTempDir(t), shortTempDir(t)
 
-	dbA, csA := open(rootA)
+	_, csA := open(rootA)
 	cA := chunks.NewChunk([]byte("cacheRootA\n"))
 	require.NoError(t, csA.Put(ctx, cA, noopGetAddrs))
 	lastA, err := csA.Root(ctx)
@@ -590,8 +620,7 @@ func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, okCommit)
 
-	dbA2, csA2 := open(rootA)
-	require.True(t, dbA2 == dbA, "reopen under the same root returns the cached store")
+	_, csA2 := open(rootA)
 	rootA2, err := csA2.Root(ctx)
 	require.NoError(t, err)
 	require.Equal(t, cB.Hash(), rootA2, "reopen must see the root pushed through cache root B")
@@ -605,7 +634,6 @@ func TestGitRemoteFactory_GitCacheRootParamUsedVerbatim(t *testing.T) {
 		t.Skip("git not found on PATH")
 	}
 	ctx := context.Background()
-	t.Cleanup(func() { TeardownGitRemotes(ctx) })
 
 	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
 	require.NoError(t, err)
@@ -618,7 +646,7 @@ func TestGitRemoteFactory_GitCacheRootParamUsedVerbatim(t *testing.T) {
 	cacheDir := shortTempDir(t)
 	db, _, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: cacheDir})
 	require.NoError(t, err)
-	require.NotNil(t, db)
+	t.Cleanup(func() { _ = db.Close() })
 
 	_, statErr := os.Stat(filepath.Join(cacheDir, DoltDir))
 	require.True(t, os.IsNotExist(statErr), "cache dir must not contain a .dolt directory")

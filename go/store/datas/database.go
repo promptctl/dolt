@@ -142,15 +142,6 @@ type Database interface {
 	// is not provided, no working set update will be performed.
 	SetHead(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, preconditions ...Precondition) (Dataset, error)
 
-	// SetHeadIfAt is SetHead made only while ds's head is |expected|: a
-	// compare-and-swap on the one dataset. The comparison runs inside the
-	// root update, against the head that update replaces, so a concurrent
-	// writer that moves ds between the caller's read and this write is
-	// refused with ErrStaleInfo rather than overwritten. A head already at
-	// |newHeadAddr| satisfies the lease, so a retry of an update that landed
-	// succeeds. A dataset with no head matches no lease.
-	SetHeadIfAt(ctx context.Context, ds Dataset, expected, newHeadAddr hash.Hash, workingSetPath string) (Dataset, error)
-
 	// FastForward sets the head of |ds| to the commit at |newHeadAddr| if it is a descendant of
 	// the current head. If the update cannot be performed, for example because another writer has
 	// moved the head concurrently, err will be non-nil.

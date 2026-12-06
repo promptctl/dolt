@@ -111,8 +111,10 @@ type DoltDatabaseProvider struct {
 	dbFactoryUrl      string
 	DropDatabaseHooks []DropDatabaseHook
 	InitDatabaseHooks []InitDatabaseHook
-	gitRemotes        map[string]*doltdb.DoltDB
-	gitRemotesMu      *sync.Mutex
+	// gitRemotes is the hold this provider keeps on each git remote it has opened, by cache key, so the
+	// remote's store stays open between the calls that use it. Teardown releases them.
+	gitRemotes   map[string]*doltdb.DoltDB
+	gitRemotesMu *sync.Mutex
 }
 
 // ProviderFactory creates a sql.DatabaseProvider for use as the engine's analyzer catalog
@@ -410,11 +412,20 @@ func (p *DoltDatabaseProvider) Close() {
 
 }
 
-func (p *DoltDatabaseProvider) Teardown(ctx context.Context) {
-	dbfactory.TeardownGitRemotes(ctx)
+// Teardown releases the holds this provider keeps on git remotes and returns what releasing them failed
+// on. A remote another provider in the process still holds stays open; a remote this provider held last is
+// torn down (gc, the last-known anchor, deleting the instance's own refs) and closed.
+func (p *DoltDatabaseProvider) Teardown(ctx context.Context) error {
 	p.gitRemotesMu.Lock()
+	held := p.gitRemotes
 	p.gitRemotes = map[string]*doltdb.DoltDB{}
 	p.gitRemotesMu.Unlock()
+
+	var errs []error
+	for _, ddb := range held {
+		errs = append(errs, ddb.Teardown(ctx))
+	}
+	return errors.Join(errs...)
 }
 
 // Installs an InitDatabaseHook which configures new databases--those
@@ -692,35 +703,40 @@ func (p *DoltDatabaseProvider) getRemoteDB(ctx context.Context, format *types.No
 		if err != nil {
 			return nil, err
 		}
-
-		p.gitRemotesMu.Lock()
-		cached, ok := p.gitRemotes[key]
-		p.gitRemotesMu.Unlock()
-		if ok {
-			return cached, nil
+		if err := p.holdGitRemote(ctx, key, r, format, dialer); err != nil {
+			return nil, err
 		}
 	}
 
+	// The caller's own hold on the remote, which the caller closes. For a git remote, the provider's hold
+	// keeps the store open after the caller's is released.
+	return r.GetRemoteDBWithoutCaching(ctx, format, dialer)
+}
+
+// holdGitRemote makes sure this provider holds the git remote |r|, whose cache key is |key|, until Teardown.
+func (p *DoltDatabaseProvider) holdGitRemote(ctx context.Context, key string, r env.Remote, format *types.NomsBinFormat, dialer dbfactory.GRPCDialProvider) error {
+	p.gitRemotesMu.Lock()
+	_, held := p.gitRemotes[key]
+	p.gitRemotesMu.Unlock()
+	if held {
+		return nil
+	}
 	ddb, err := r.GetRemoteDBWithoutCaching(ctx, format, dialer)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	if isGit {
-		ddb = func() *doltdb.DoltDB {
-			p.gitRemotesMu.Lock()
-			defer p.gitRemotesMu.Unlock()
-			if existing, ok := p.gitRemotes[key]; ok {
-				// Lost a race; both wrap the same underlying datas.Database, so
-				// dropping ours is safe.
-				_ = ddb.Close()
-				return existing
-			}
-			p.gitRemotes[key] = ddb
-			return ddb
-		}()
+	p.gitRemotesMu.Lock()
+	_, held = p.gitRemotes[key]
+	if !held {
+		p.gitRemotes[key] = ddb
 	}
-	return ddb, nil
+	p.gitRemotesMu.Unlock()
+	if held {
+		// Another call took the provider's hold first; this one is a second hold on the same store, and
+		// releasing it leaves the store open.
+		return ddb.Close()
+	}
+	return nil
 }
 
 func (p *DoltDatabaseProvider) CreateDatabase(ctx *sql.Context, name string) error {

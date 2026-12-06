@@ -111,9 +111,11 @@ func doDoltFetch(ctx *sql.Context, args []string) (int, error) {
 }
 
 // CloseRemoteDB closes a remote database GetRemoteDB opened, which is the
-// caller's job: GetRemoteDB hands back a database it does not cache. Left open, a
-// git-backed remote's blobstore never deletes its UUID-owned refs, and each one
-// pins a whole snapshot of the remote in the local cache repository forever.
+// caller's job. For a git-backed remote it releases the caller's hold on the
+// process's store for that remote: the engine's own hold keeps the store open,
+// and the release that leaves it with no holds tears it down, deleting the
+// instance's UUID-owned refs. A hold never released keeps the store, and those
+// refs, until the process exits.
 //
 // A failure is logged rather than returned: by the time it runs the procedure's
 // work has landed, and what a failed close leaves behind is an orphaned ref,

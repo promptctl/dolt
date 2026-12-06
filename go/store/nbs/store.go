@@ -772,7 +772,18 @@ func NewGitStore(ctx context.Context, nbfVerStr string, gitDir string, ref strin
 
 	mm := manifest(blobstoreManifest{bs})
 	p := &singleBlobBSPersister{bs: bs, q: q, blockSize: s3BlockSize}
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	store, err := newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	return store, abandonGitBlobstore(ctx, bs, err)
+}
+
+// abandonGitBlobstore returns |err|, the failure of building a store over |bs|, with what tearing |bs| down
+// and closing it failed on: the store that would have owned |bs| never existed, so nothing else will.
+// A nil |err| leaves |bs| to the store.
+func abandonGitBlobstore(ctx context.Context, bs *blobstore.GitBlobstore, err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.Join(err, bs.Teardown(ctx), bs.Close())
 }
 
 // NewNoConjoinGitStore returns an nbs implementation backed by a GitBlobstore, but disables conjoin.
@@ -789,7 +800,8 @@ func NewNoConjoinGitStore(ctx context.Context, nbfVerStr string, gitDir string, 
 
 	mm := manifest(blobstoreManifest{bs})
 	p := &noConjoinBlobstorePersister{bs: bs, q: q, blockSize: s3BlockSize}
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, noopConjoiner{}, memTableSize, storeOpts...)
+	store, err := newNomsBlockStore(ctx, nbfVerStr, mm, p, q, noopConjoiner{}, memTableSize, storeOpts...)
+	return store, abandonGitBlobstore(ctx, bs, err)
 }
 
 // NewBSStore returns an nbs implementation backed by a Blobstore
@@ -840,7 +852,8 @@ func NewLocalJournalingStore(ctx context.Context, nbfVers, dir string, q MemoryQ
 // JournalingStoreOptions controls behavior of local journaling store creation.
 type JournalingStoreOptions struct {
 	// Lock is how the store treats the exclusive journal manifest lock. The
-	// zero value tries it and falls back to read-only mode.
+	// zero value tries it (for a short time, or once if SkipLockFileTimeout)
+	// and falls back to read-only mode.
 	Lock JournalLock
 
 	// If true, instead of waiting a short time to try to acquire the lock, proceed immediately

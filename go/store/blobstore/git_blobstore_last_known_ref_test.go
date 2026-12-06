@@ -63,6 +63,29 @@ func TestGitBlobstore_Teardown_LeavesOnlyTheAnchor(t *testing.T) {
 	require.Equal(t, []string{RemoteTrackingRef("origin", DoltDataRef, "last") + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
 }
 
+// A cache this fork wrote before it took upstream's anchor still holds the old
+// refs/dolt/last-known anchor; tearing an instance down deletes it, leaving
+// only the current anchor.
+func TestGitBlobstore_Teardown_DeletesTheForksOldAnchor(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
+	head, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(context.Background(), localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
+	require.NoError(t, err)
+	ok, err := bs.Exists(ctx, "manifest")
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "update-ref", "refs/dolt/last-known/origin/"+trimRefsPrefix(DoltDataRef), string(head))
+	require.NoError(t, err)
+	require.NoError(t, bs.Teardown(ctx))
+	require.NoError(t, bs.Close())
+
+	require.Equal(t, []string{RemoteTrackingRef("origin", DoltDataRef, "last") + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
+}
+
 // An instance that never synced has no view of the remote, so tearing it down
 // leaves an earlier instance's anchor where it was.
 func TestGitBlobstore_Teardown_WithoutSyncKeepsAnEarlierAnchor(t *testing.T) {

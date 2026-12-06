@@ -75,6 +75,29 @@ exec "`+realGit+`" "$@"
 	require.WithinDuration(t, time.Now(), info.ModTime(), time.Minute, "a gc its timeout ended waits a full day")
 }
 
+// A gc that the caller's context ends, rather than its own timeout, is owed
+// again in an hour: the caller's cancel says nothing about how long gc takes.
+func TestGitBlobstore_Teardown_AGCItsCallerEndedIsOwedInAnHour(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	_, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
+	var failures []GCFailure
+	opener := WithGCFailureObserver(ctx, func(f GCFailure) { failures = append(failures, f) })
+	bs, err := NewGitBlobstoreWithOptions(opener, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
+	require.NoError(t, err)
+
+	caller, cancel := context.WithCancel(opener)
+	cancel()
+	_ = bs.Teardown(caller) // its git all fails on the ended context; only the gc marker is under test
+	require.NoError(t, bs.Close())
+
+	require.Len(t, failures, 1)
+	require.ErrorIs(t, failures[0].Err, context.Canceled)
+	info, err := os.Stat(filepath.Join(localRepo.GitDir, ".dolt-gc-last"))
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now().Add(gcRetryInterval-gcInterval), info.ModTime(), time.Minute, "owed again an hour from now")
+}
+
 // A gc that fails reaches the opener's GCFailure observer with its exit status
 // and output, and stays owed: a Teardown within the hour leaves it, one after
 // the hour runs it again. A gc that succeeds reports nothing and is not owed for a

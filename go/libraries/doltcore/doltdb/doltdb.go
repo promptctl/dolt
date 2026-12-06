@@ -1103,7 +1103,9 @@ func (ddb *DoltDB) SetHeadAndWorkingSetToCommitIfAt(ctx context.Context, rf ref.
 		return err
 	}
 
-	_, err = ddb.db.SetHeadIfAt(ctx, ds, expected, addr, wsRef.String())
+	// [LAW:single-enforcer] the lease is a precondition on SetHead, the one head move, so a
+	// leased push runs the commit hooks a forced push runs.
+	_, err = ddb.db.SetHead(ctx, ds, addr, wsRef.String(), datas.HeadIsAt(expected, addr))
 	return err
 }
 
