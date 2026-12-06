@@ -86,26 +86,18 @@ func (f fakeGitAPI) PushRefWithLease(ctx context.Context, remote string, srcRef 
 	return f.pushRefWithLease(ctx, remote, srcRef, dstRef, expectedDstOID)
 }
 
-func TestGitBlobstoreHelpers_validateAndSizeChunkedParts(t *testing.T) {
-	parts, total, err := validateAndSizeChunkedParts([]git.TreeEntry{
+func TestGitBlobstoreHelpers_validateChunkedParts(t *testing.T) {
+	parts, err := validateChunkedParts([]git.TreeEntry{
 		{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: 3},
 		{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 5},
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(8), total)
 	require.Len(t, parts, 2)
 	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", parts[0].oidHex)
 	require.Equal(t, uint64(3), parts[0].size)
 
-	_, _, err = validateAndSizeChunkedParts([]git.TreeEntry{{Name: "1", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"}})
+	_, err = validateChunkedParts([]git.TreeEntry{{Name: "1", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"}})
 	require.Error(t, err)
-
-	// Each part fits in 63 bits; together they do not, and a range is cut in int64.
-	_, _, err = validateAndSizeChunkedParts([]git.TreeEntry{
-		{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: math.MaxInt64},
-		{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 1},
-	})
-	require.ErrorContains(t, err, "exceeds")
 }
 
 func TestGitBlobstoreHelpers_cachedParts(t *testing.T) {
@@ -135,6 +127,27 @@ func TestGitBlobstoreHelpers_cachedParts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(8), sz)
 		require.Len(t, parts, 2)
+	})
+
+	// A range is cut from an object's size in int64, so an object larger than
+	// MaxInt64 is refused: a blob that size, or parts that add up past it.
+	t.Run("tooBig", func(t *testing.T) {
+		gbs := &GitBlobstore{
+			cacheObjects: map[string]git.TreeEntry{
+				"blob":    {OID: "89abcdef0123456789abcdef0123456789abcdef", Type: git.ObjectTypeBlob, Size: math.MaxInt64 + 1},
+				"chunked": {OID: "treeoid", Type: git.ObjectTypeTree},
+			},
+			cacheChildren: map[string][]git.TreeEntry{
+				"chunked": {
+					{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: math.MaxInt64},
+					{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 1},
+				},
+			},
+		}
+		for _, key := range []string{"blob", "chunked"} {
+			_, _, _, err := gbs.cachedParts(key)
+			require.ErrorContains(t, err, "exceeds", key)
+		}
 	})
 
 	t.Run("notFound", func(t *testing.T) {

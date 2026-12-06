@@ -334,6 +334,10 @@ type GitBlobstore struct {
 	// Guarded by gbs.pendingMu.
 	pendingWrites []pendingWrite
 
+	// fetching holds one sync's fetch into remoteTrackingRef, from the fetch
+	// until the read of the head it wrote.
+	fetching chan struct{}
+
 	// cacheMu guards all cache fields below.
 	cacheMu sync.RWMutex
 	// cacheHead is the remote head whose tree the cache last took, fetched or
@@ -472,6 +476,7 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 		closeCtx:          context.WithoutCancel(ctx),
 		closing:           closing,
 		stopCopies:        stopCopies,
+		fetching:          make(chan struct{}, 1),
 		gcTimeout:         5 * time.Minute,
 		gitDir:            gitDir,
 		remoteRef:         remoteRef,
@@ -959,6 +964,18 @@ func (gbs *GitBlobstore) syncOnce(ctx context.Context) (bool, error) {
 // "" when the remote ref does not exist: an empty store. A failed fetch is a
 // gitblobstoreFetchRefError, which a write retries.
 func (gbs *GitBlobstore) fetchHead(ctx context.Context) (git.OID, error) {
+	// [LAW:no-ambient-temporal-coupling] Every sync of this instance fetches
+	// into the one tracking ref, so a fetch and the read of the head it wrote
+	// are one step. Otherwise a slower fetch could overwrite the ref between
+	// them, and this sync would take a head older than the remote it fetched,
+	// older even than one the cache took: the epoch order holds only while
+	// each sync sees the remote no older than when it noted the epoch.
+	select {
+	case gbs.fetching <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-gbs.fetching }()
 	if err := gbs.api.FetchRef(ctx, gbs.remoteName, gbs.remoteRef, gbs.remoteTrackingRef); err != nil {
 		var rnf *git.RefNotFoundError
 		if errors.As(err, &rnf) && rnf.Ref == gbs.remoteRef {
@@ -1203,58 +1220,69 @@ func (gbs *GitBlobstore) cachedParts(key string) (git.TreeEntry, []chunkPartRef,
 	if !ok {
 		return obj, nil, 0, NotFound{Key: key}
 	}
+	parts, err := gbs.cachedPartsOf(key, obj)
+	if err != nil {
+		return obj, nil, 0, err
+	}
+	var total uint64
+	for _, p := range parts {
+		if total, err = addSize(total, p.size); err != nil {
+			return obj, nil, 0, err
+		}
+	}
+	return obj, parts, total, nil
+}
+
+// cachedPartsOf returns the blobs that hold the bytes of |obj|, cached at
+// |key|, in order.
+func (gbs *GitBlobstore) cachedPartsOf(key string, obj git.TreeEntry) ([]chunkPartRef, error) {
 	switch obj.Type {
 	case git.ObjectTypeBlob:
-		return obj, []chunkPartRef{{oidHex: obj.OID.String(), size: obj.Size}}, obj.Size, nil
+		return []chunkPartRef{{oidHex: obj.OID.String(), size: obj.Size}}, nil
 	case git.ObjectTypeTree:
 		entries, ok := gbs.cacheListChildren(key)
 		if !ok {
-			return obj, nil, 0, NotFound{Key: key}
+			return nil, NotFound{Key: key}
 		}
-		parts, total, err := validateAndSizeChunkedParts(entries)
-		return obj, parts, total, err
+		return validateChunkedParts(entries)
 	default:
-		return obj, nil, 0, fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.Type, key)
+		return nil, fmt.Errorf("gitblobstore: unsupported object type %q for key %q", obj.Type, key)
 	}
 }
 
-func validateAndSizeChunkedParts(entries []git.TreeEntry) ([]chunkPartRef, uint64, error) {
+func validateChunkedParts(entries []git.TreeEntry) ([]chunkPartRef, error) {
 	if len(entries) == 0 {
-		return nil, 0, fmt.Errorf("gitblobstore: chunked tree has no parts")
+		return nil, fmt.Errorf("gitblobstore: chunked tree has no parts")
 	}
 
 	// GitBlobstore chunked trees use fixed-width 4-digit part names: 0001, 0002, ...
 	if len(entries[0].Name) != gitblobstorePartNameWidth {
-		return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected width %d)", entries[0].Name, gitblobstorePartNameWidth)
+		return nil, fmt.Errorf("gitblobstore: invalid part name %q (expected width %d)", entries[0].Name, gitblobstorePartNameWidth)
 	}
 
 	parts := make([]chunkPartRef, 0, len(entries))
-	var total uint64
 	for i, e := range entries {
 		if e.Type != git.ObjectTypeBlob {
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part %q: expected blob, got %q", e.Name, e.Type)
+			return nil, fmt.Errorf("gitblobstore: invalid part %q: expected blob, got %q", e.Name, e.Type)
 		}
 		if len(e.Name) != gitblobstorePartNameWidth {
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected width %d)", e.Name, gitblobstorePartNameWidth)
+			return nil, fmt.Errorf("gitblobstore: invalid part name %q (expected width %d)", e.Name, gitblobstorePartNameWidth)
 		}
 		n, err := strconv.Atoi(e.Name)
 		if err != nil {
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected digits): %w", e.Name, err)
+			return nil, fmt.Errorf("gitblobstore: invalid part name %q (expected digits): %w", e.Name, err)
 		}
 		if n != i+1 {
 			want := fmt.Sprintf("%0*d", gitblobstorePartNameWidth, i+1)
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
+			return nil, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
 		}
 		if want := fmt.Sprintf("%0*d", gitblobstorePartNameWidth, n); want != e.Name {
-			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
+			return nil, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
 		}
 
-		if total, err = addSize(total, e.Size); err != nil {
-			return nil, 0, err
-		}
 		parts = append(parts, chunkPartRef{oidHex: e.OID.String(), size: e.Size})
 	}
-	return parts, total, nil
+	return parts, nil
 }
 
 // deferrable reports whether a write to |key| may wait in the queue for the

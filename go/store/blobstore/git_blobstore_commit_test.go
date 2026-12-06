@@ -526,3 +526,87 @@ func TestGitBlobstore_ALostCheckAndPutLeavesTheCacheAtTheVersionItReported(t *te
 	require.Equal(t, "m2\n", string(got))
 	require.Equal(t, lost.ActualVersion, ver)
 }
+
+// hookFetchGitAPI runs |fetch| in place of each FetchRef, numbered from 1.
+type hookFetchGitAPI struct {
+	git.GitAPI
+	calls atomic.Int32
+	fetch func(n int32, ctx context.Context, remote, srcRef, dstRef string) error
+}
+
+func (h *hookFetchGitAPI) FetchRef(ctx context.Context, remote, srcRef, dstRef string) error {
+	return h.fetch(h.calls.Add(1), ctx, remote, srcRef, dstRef)
+}
+
+// A read that starts after the remote moved takes the head it moved to, even
+// when a slower fetch, begun before the move, finishes writing the tracking ref
+// after this read's fetch did: the read never takes the older head.
+func TestGitBlobstore_AReadNeverTakesAnOlderHeadASlowerFetchWrote(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	remoteRepo, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
+	_, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("old\n")}, "old")
+	require.NoError(t, err)
+	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
+	require.NoError(t, err)
+	remoteAPI := git.NewGitAPIImpl(remoteRunner)
+	oldHead, err := remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+	require.NoError(t, err)
+	defer bs.Close()
+	bs.syncForReadTTL = 0
+
+	slowStarted, slowWrote, laterFetched := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	later := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
+	realAPI := bs.api
+	bs.api = &hookFetchGitAPI{GitAPI: realAPI, fetch: func(n int32, ctx context.Context, remote, srcRef, dstRef string) error {
+		// Nothing here asks for the later read's Done channel: only its wait
+		// for a fetch in flight does.
+		ctx = context.WithoutCancel(ctx)
+		switch n {
+		case 1:
+			// The slow fetch reads the remote at the old head, and writes the
+			// tracking ref only once the later read is fetching, or waits to.
+			if err := realAPI.FetchRef(ctx, remote, srcRef, dstRef); err != nil {
+				return err
+			}
+			close(slowStarted)
+			select {
+			case <-later.waiting:
+			case <-laterFetched:
+			}
+			defer close(slowWrote)
+			return realAPI.UpdateRef(ctx, dstRef, oldHead, "a fetch that read the remote before it moved")
+		case 2:
+			err := realAPI.FetchRef(ctx, remote, srcRef, dstRef)
+			close(laterFetched)
+			<-slowWrote
+			return err
+		default:
+			return realAPI.FetchRef(ctx, remote, srcRef, dstRef)
+		}
+	}}
+
+	slowErr := make(chan error, 1)
+	go func() { slowErr <- bs.syncForRead(context.Background()) }()
+	<-slowStarted
+	_, err = remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("new\n")}, "new")
+	require.NoError(t, err)
+
+	require.NoError(t, bs.syncForRead(later))
+	require.NoError(t, <-slowErr)
+	got, _, err := readAll(bs.getFromCache(ctx, gitblobstoreManifestKey, AllRange))
+	require.NoError(t, err)
+	require.Equal(t, "new\n", string(got), "the manifest the read that began after the move left cached")
+}
+
+func readAll(rc io.ReadCloser, _ uint64, ver string, err error) ([]byte, string, error) {
+	if err != nil {
+		return nil, "", err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	return b, ver, err
+}

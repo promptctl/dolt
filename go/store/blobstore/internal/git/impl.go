@@ -365,7 +365,7 @@ func isRemoteRefNotFoundErr(err error) bool {
 //	100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0	file.txt
 //
 // [LAW:parse-dont-validate] The one place a listing's text becomes entries: a
-// blob's size is checked here, and every reader of TreeEntry.Size trusts it.
+// blob's size is parsed here, and every reader of TreeEntry.Size trusts it.
 func parseLsTreeEntry(rec string) (TreeEntry, error) {
 	meta, name, ok := strings.Cut(rec, "\t")
 	fields := strings.Fields(meta)
@@ -384,8 +384,7 @@ func parseLsTreeEntry(rec string) (TreeEntry, error) {
 		}
 		return e, nil
 	}
-	// 63 bits: a size is read as an int64 wherever a range is cut from it.
-	size, err := strconv.ParseUint(fields[3], 10, 63)
+	size, err := strconv.ParseUint(fields[3], 10, 64)
 	if err != nil {
 		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry's size: %q: %w", rec, err)
 	}
