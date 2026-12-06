@@ -76,12 +76,12 @@ func NewSqlEngineTableWriter(ctx *sql.Context, engine *sqle.Engine, createTableS
 		return nil, analyzererrors.ErrReadOnlyDatabase.New(ctx.GetCurrentDatabase())
 	}
 
-	doltCreateTableSchema, err := sqlutil.FromDoltSchema("", options.TableToWriteTo, createTableSchema)
+	doltCreateTableSchema, err := sqlutil.FromDoltSchema(ctx, "", options.TableToWriteTo, createTableSchema)
 	if err != nil {
 		return nil, err
 	}
 
-	doltRowOperationSchema, err := sqlutil.FromDoltSchema("", options.TableToWriteTo, rowOperationSchema)
+	doltRowOperationSchema, err := sqlutil.FromDoltSchema(ctx, "", options.TableToWriteTo, rowOperationSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +127,24 @@ func (s *SqlEngineTableWriter) WriteRows(ctx context.Context, inputChannel chan 
 		return err
 	}
 
+	// If there were create table statements, they are automatically committed, so we need to start a new transaction.
+	// It must start before the insert takes its table writers, which belong to the transaction's session state.
+	if s.importOption == CreateOp {
+		_, iter, _, err := s.se.Query(s.sqlCtx, "START TRANSACTION")
+		if err != nil {
+			return err
+		}
+		for {
+			_, err = iter.Next(s.sqlCtx)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	updateStats := func(row sql.Row) {
 		if row == nil {
 			return
@@ -166,23 +184,6 @@ func (s *SqlEngineTableWriter) WriteRows(ctx context.Context, inputChannel chan 
 			err = rerr
 		}
 	}()
-
-	// If there were create table statements, they are automatically committed, so we need to start a new transaction
-	if s.importOption == CreateOp {
-		_, iter, _, err := s.se.Query(s.sqlCtx, "START TRANSACTION")
-		if err != nil {
-			return err
-		}
-		for {
-			_, err = iter.Next(s.sqlCtx)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-		}
-	}
 
 	line := 1
 	for {
@@ -314,7 +315,7 @@ func (s *SqlEngineTableWriter) createTable() error {
 	formatter := overrides.SchemaFormatterFromContext(s.sqlCtx)
 	sqlCols := make([]string, len(s.tableSchema.Schema))
 	for i, c := range s.tableSchema.Schema {
-		sqlCols[i] = formatter.GenerateCreateTableColumnDefinition(c, c.Default.String(), c.OnUpdate.String(), sql.Collation_Default)
+		sqlCols[i] = formatter.GenerateCreateTableColumnDefinition(s.sqlCtx, c, c.Default.String(), c.OnUpdate.String(), sql.Collation_Default)
 	}
 	var pks string
 	var sep string
@@ -389,7 +390,7 @@ func (s *SqlEngineTableWriter) getInsertNode(inputChannel chan sql.Row, replace 
 	}
 
 	// Get the first insert (wrapped with the error handler)
-	transform.InspectWithOpaque(analyzed, func(node sql.Node) bool {
+	transform.InspectWithOpaque(s.sqlCtx, analyzed, func(ctx *sql.Context, node sql.Node) bool {
 		switch n := node.(type) {
 		case *plan.InsertInto:
 			analyzed = n

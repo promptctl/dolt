@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
 load $BATS_TEST_DIRNAME/helper/common.bash
+load $BATS_TEST_DIRNAME/helper/criss-cross.bash
 
 setup() {
     setup_common
@@ -489,6 +490,21 @@ SQL
     [ "$status" -eq 0 ]
     [[ "$output" =~ "+ | 1" ]] || false
     [[ ! "$output" =~ "- | 2" ]] || false
+
+    # https://github.com/dolthub/dolt/issues/5414
+    # --reverse must not be parsed as a value attached to the -r option.
+    # This exercises the reported short-option / long-flag collision using
+    # existing diff options; --diff-mode does not currently have a -m alias.
+    run dolt diff --reverse --merge-base main branch1
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "- | 1" ]] || false
+    [[ ! "$output" =~ "+ | 2" ]] || false
+    reverse_merge_base="$output"
+
+    run dolt diff -r tabular --reverse --merge-base main branch1
+    [ "$status" -eq 0 ]
+    [ "$output" = "$reverse_merge_base" ]
+
 }
 
 @test "diff: data and schema changes" {
@@ -1173,17 +1189,30 @@ SQL
     dolt commit -m "hello"
     run dolt diff main another-branch
     echo $output
+    [ $status -eq 0 ]
     ! [[ "$output" =~ "panic" ]] || false
     [[ "$output" =~ "pv1" ]] || false
     [[ "$output" =~ "cv1" ]] || false
-    [ $status -eq 0 ]
+    [[ "$output" =~ "Primary key sets differ between revisions for table 'a', skipping data diff" ]] || false
 
     run dolt diff main..another-branch
     echo $output
+    [ $status -eq 0 ]
     ! [[ "$output" =~ "panic" ]] || false
     [[ "$output" =~ "pv1" ]] || false
     [[ "$output" =~ "cv1" ]] || false
-    [ $status -eq 0 ]
+    [[ "$output" =~ "Primary key sets differ between revisions for table 'a', skipping data diff" ]] || false
+
+    # https://github.com/dolthub/dolt/issues/6124
+    run dolt sql -r csv <<'SQL'
+CREATE TABLE changed_pk(pk INT PRIMARY KEY); CALL dolt_commit('-Am','create'); ALTER TABLE changed_pk MODIFY COLUMN pk VARCHAR(10); CALL dolt_commit('-am','alter'); ALTER TABLE changed_pk ADD COLUMN col1 VARCHAR(20); CALL dolt_commit('-am','column');
+SQL
+    [ "$status" -eq 0 ]
+    run dolt diff HEAD HEAD~2
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'Primary key sets differ' ]] || false
+    [[ "$output" =~ '-  `col1` varchar(20)' ]] || false
+    [[ "$output" =~ '+  `pk` int NOT NULL' ]] || false
 }
 
 @test "diff: sql update queries only show changed columns" {
@@ -1361,9 +1390,8 @@ SQL
     dolt commit -am "cm5"
 
     dolt sql -q "alter table t add primary key (pk)"
-    dolt diff -r sql
     run dolt diff -r sql
-    [ $status -eq 0 ]
+    [ $status -eq 1 ]
     [ "${lines[0]}" = 'ALTER TABLE `t` DROP PRIMARY KEY;' ]
     [ "${lines[1]}" = 'ALTER TABLE `t` ADD PRIMARY KEY (pk);' ]
     [ "${lines[2]}" = "Primary key sets differ between revisions for table 't', skipping data diff" ]
@@ -1374,7 +1402,7 @@ SQL
     dolt sql -q "alter table t drop primary key"
     dolt sql -q "alter table t add primary key (pk, val)"
     run dolt diff -r sql
-    [ $status -eq 0 ]
+    [ $status -eq 1 ]
     [ "${lines[0]}" = 'ALTER TABLE `t` ADD `pk2` int;' ]
     [ "${lines[1]}" = 'ALTER TABLE `t` DROP PRIMARY KEY;' ]
     [ "${lines[2]}" = 'ALTER TABLE `t` ADD PRIMARY KEY (pk,val);' ]
@@ -1392,12 +1420,11 @@ SQL
     dolt sql -q "alter table t add primary key (pk)"
 
     run dolt diff -r sql
-    [ $status -eq 0 ]
+    [ $status -eq 1 ]
     [ "${lines[0]}" = 'ALTER TABLE `t` DROP PRIMARY KEY;' ]
     [ "${lines[1]}" = 'ALTER TABLE `t` ADD PRIMARY KEY (pk);' ]
     [ "${lines[2]}" = "Primary key sets differ between revisions for table 't', skipping data diff" ]
 
-    dolt diff
     run dolt diff
     [ $status -eq 0 ]
     [[ "$output" =~ '+  PRIMARY KEY (`pk`)' ]] || false
@@ -1408,13 +1435,11 @@ SQL
 
     dolt sql -q "alter table t drop primary key"
 
-    dolt diff -r sql
     run dolt diff -r sql
-    [ $status -eq 0 ]
+    [ $status -eq 1 ]
     [ "${lines[0]}" = 'ALTER TABLE `t` DROP PRIMARY KEY;' ]
     [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
 
-    dolt diff
     run dolt diff
     [ $status -eq 0 ]
     [[ "$output" =~ '-  PRIMARY KEY (`pk`)' ]] || false
@@ -1784,10 +1809,10 @@ SQL
     [ "${lines[0]}" = "+------------+-----------+-------------+---------------+" ]
     [ "${lines[1]}" = "| Table name | Diff type | Data change | Schema change |" ]
     [ "${lines[2]}" = "+------------+-----------+-------------+---------------+" ]
-    [ "${lines[3]}" = "| t1         | dropped   | false       | true          |" ]
-    [ "${lines[4]}" = "| t2         | modified  | false       | true          |" ]
-    [ "${lines[5]}" = "| t3         | modified  | true        | false         |" ]
-    [ "${lines[6]}" = "| t4         | added     | false       | true          |" ]
+    [[ "${lines[3]}" =~ ^\|[[:space:]]+t1[[:space:]]+\|[[:space:]]+dropped[[:space:]]+\|[[:space:]]+0[[:space:]]+\|[[:space:]]+1[[:space:]]+\|$ ]] || false
+    [[ "${lines[4]}" =~ ^\|[[:space:]]+t2[[:space:]]+\|[[:space:]]+modified[[:space:]]+\|[[:space:]]+0[[:space:]]+\|[[:space:]]+1[[:space:]]+\|$ ]] || false
+    [[ "${lines[5]}" =~ ^\|[[:space:]]+t3[[:space:]]+\|[[:space:]]+modified[[:space:]]+\|[[:space:]]+1[[:space:]]+\|[[:space:]]+0[[:space:]]+\|$ ]] || false
+    [[ "${lines[6]}" =~ ^\|[[:space:]]+t4[[:space:]]+\|[[:space:]]+added[[:space:]]+\|[[:space:]]+0[[:space:]]+\|[[:space:]]+1[[:space:]]+\|$ ]] || false
     [ "${lines[7]}" = "+------------+-----------+-------------+---------------+" ]
 
     run dolt diff --name-only
@@ -2350,8 +2375,9 @@ EOF
     [[ $output = '' ]] || false
 
     run dolt diff HEAD~1 -r sql  --filter=modified
-    [ $status -eq 0 ]
+    [ $status -eq 1 ]
     [ "${lines[0]}" = 'ALTER TABLE `t` MODIFY COLUMN `val2` varchar(255);' ]
+    [[ "$output" =~ "Incompatible schema change, skipping data diff for table 't'" ]] || false
 
     # Test filter with schema changes - rename column
     dolt sql -q "ALTER TABLE t RENAME COLUMN val2 TO val3"
@@ -2464,4 +2490,107 @@ EOF
     run dolt diff HEAD~1 --filter=renamed
     [ $status -eq 0 ]
     [[ $output = '' ]] || false
+}
+
+@test "diff: -r sql returns error when data statements cannot be generated" {
+    dolt sql -q "create table t(pk int primary key, val1 int, val2 varchar(10))"
+    dolt add .
+    dolt sql -q "INSERT INTO t VALUES (1, 1, '1')"
+
+    dolt commit -am "cm1"
+    dolt branch old
+
+    dolt sql -q "UPDATE t SET val2 = '2'"
+    dolt add .
+    dolt commit -am "cm2"
+
+    dolt branch start
+    dolt sql -q "alter table t modify column val2 varchar(20)"
+    dolt add .
+    dolt commit -am "widen"
+    run dolt diff -r sql old
+    [ $status -eq 0 ]
+    [[ "$output" =~ 'UPDATE `t` SET `val2`='"'2'"' WHERE `pk`=1;' ]] || false
+
+    dolt reset --hard start
+    dolt sql -q "alter table t modify column val2 varchar(5)"
+    dolt add .
+    dolt commit -am "narrow"
+    run dolt diff -r sql old
+    [ $status -eq 1 ]
+    [[ "$output" =~ "Incompatible schema change, skipping data diff for table 't'" ]] || false
+
+    dolt reset --hard start
+    dolt sql -q "alter table t modify column val2 text"
+    dolt add .
+    dolt commit -am "typechange"
+    run dolt diff -r sql old
+    [ $status -eq 1 ]
+    [[ "$output" =~ "Incompatible schema change, skipping data diff for table 't'" ]] || false
+
+    dolt reset --hard start
+    dolt sql -q "alter table t rename column val2 to val3"
+    dolt add .
+    dolt commit -am "rename"
+    run dolt diff -r sql old
+    [ $status -eq 0 ]
+    [[ "$output" =~ 'UPDATE `t` SET `val3`='"'2'"' WHERE `pk`=1;' ]] || false
+
+    # A naive data diff would not know to emit the update statement.
+    dolt reset --hard start
+    dolt sql -q "alter table t add column val3 varchar(10) default '3'"
+    dolt sql -q "update t set val3 = NULL"
+    dolt add .
+    dolt commit -am "add"
+    run dolt diff -r sql old
+    [ $status -eq 1 ]
+    [[ "$output" =~ "Incompatible schema change, skipping data diff for table 't'" ]] || false
+
+    # Dropping a column that isn't the last column leads to tuples that can't be diffed.
+    dolt reset --hard start
+    dolt sql -q "alter table t drop column val1"
+    dolt add .
+    dolt commit -am "drop"
+    run dolt diff -r sql old
+    [ $status -eq 1 ]
+    [[ "$output" =~ "Incompatible schema change, skipping data diff for table 't'" ]] || false
+
+}
+
+@test "diff: A...B with several merge bases uses the newest and warns" {
+    criss_cross
+
+    # Like git diff branchA...branchB, diff branchB against baseB, which has row 20.
+    run dolt diff branchA...branchB
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "warning: branchA...branchB: multiple merge bases, using $BASE_B" ]
+    [[ "$output" =~ "| + | 10 |" ]] || false
+    [[ ! "$output" =~ "| + | 20 |" ]] || false
+}
+
+@test "diff: ...B diffs B against the merge base of HEAD and B" {
+    criss_cross
+
+    # Like git diff ...branchB, the omitted side is HEAD, which is branchA.
+    run dolt diff ...branchB
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "warning: HEAD...branchB: multiple merge bases, using $BASE_B" ]
+    [[ "$output" =~ "| + | 10 |" ]] || false
+}
+
+@test "diff: A...B with one merge base does not warn" {
+    criss_cross
+
+    run dolt diff main...branchA
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "warning" ]] || false
+}
+
+@test "diff: --merge-base with several merge bases fails" {
+    criss_cross
+
+    # Like git diff --merge-base branchA branchB.
+    run dolt diff --merge-base branchA branchB
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "multiple merge bases found" ]] || false
 }

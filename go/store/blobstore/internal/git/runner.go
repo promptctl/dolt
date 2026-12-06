@@ -114,25 +114,27 @@ func (e *CmdError) Unwrap() error { return e.Cause }
 // newlines trimmed and capped at its last maxCapturedOutputBytes.
 func (e *CmdError) OutputText() string { return formatOutput(e.Output) }
 
-// Run executes "git <args...>" with GIT_DIR set and returns captured combined output
-// when Stdout/Stderr are not supplied.
+// Run executes "git <args...>" with GIT_DIR set. When Stdout/Stderr are not supplied
+// it returns git's stdout alone on success, so that a warning git prints to stderr
+// while succeeding cannot corrupt output that callers parse. On failure it returns
+// stdout followed by stderr, which is also what the error carries.
 func (r *Runner) Run(ctx context.Context, opts RunOptions, args ...string) ([]byte, error) {
-	// Capture combined output unless caller provided destinations.
-	var buf bytes.Buffer
+	// Capture output unless caller provided destinations.
+	var capturedOut, capturedErr bytes.Buffer
 	stdout, stderr := opts.Stdout, opts.Stderr
 	switch {
 	case stdout == nil && stderr == nil:
-		stdout, stderr = &buf, &buf
+		stdout, stderr = &capturedOut, &capturedErr
 	case stderr == nil:
 		// Reasonable default: if only Stdout is set, send stderr there too.
 		stderr = stdout
 	}
 
 	err := r.command(ctx, opts, args).Run(stdout, stderr)
-	out := buf.Bytes()
 	if err == nil {
-		return out, nil
+		return capturedOut.Bytes(), nil
 	}
+	out := append(capturedOut.Bytes(), capturedErr.Bytes()...)
 
 	exitCode := 0
 	var ee *exec.ExitError
@@ -146,7 +148,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions, args ...string) ([]by
 		Output:   out,
 		Cause:    err,
 	}
-	return out, gitauth.NormalizeError(cerr, out)
+	return out, gitauth.NormalizeError(ctx, cerr, out)
 }
 
 // Start starts "git <args...>" and returns a ReadCloser for stdout. Close
@@ -159,6 +161,7 @@ func (r *Runner) Start(ctx context.Context, opts RunOptions, args ...string) (io
 		return nil, err
 	}
 	return &cmdReadCloser{
+		ctx:    ctx,
 		r:      stdout,
 		stderr: &stderr,
 		args:   append([]string(nil), args...),
@@ -167,17 +170,33 @@ func (r *Runner) Start(ctx context.Context, opts RunOptions, args ...string) (io
 }
 
 type cmdReadCloser struct {
+	// ctx is the context the command was started with, so Close can tell a
+	// cancellation from a git failure.
+	ctx    context.Context
 	r      io.ReadCloser
 	stderr *bytes.Buffer
 	args   []string
 	dir    string
+	// ended is set once a Read returns an error: io.EOF, or the error git's
+	// run ended with. Only then is all of git's output read.
+	ended bool
 }
 
-func (c *cmdReadCloser) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *cmdReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if err != nil {
+		c.ended = true
+	}
+	return n, err
+}
 
 func (c *cmdReadCloser) Close() error {
 	err := c.r.Close()
-	if err == nil {
+	// A close before git's output ended cuts a git that is still writing,
+	// which then dies of the closed pipe: the caller chose that ending, so it
+	// is not git's failure. Reading our own flag is portable, while the exit
+	// names the broken pipe only on Unix.
+	if err == nil || !c.ended {
 		return nil
 	}
 	exitCode := 0
@@ -192,7 +211,7 @@ func (c *cmdReadCloser) Close() error {
 		Output:   c.stderr.Bytes(),
 		Cause:    err,
 	}
-	return gitauth.NormalizeError(cerr, cerr.Output)
+	return gitauth.NormalizeError(c.ctx, cerr, cerr.Output)
 }
 
 // command builds "git <args...>" for Run and Start, through gitcmd, the one

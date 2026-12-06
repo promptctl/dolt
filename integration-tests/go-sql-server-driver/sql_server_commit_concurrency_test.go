@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	driver "github.com/dolthub/dolt/go/libraries/doltcore/dtestutils/sql_server_driver"
@@ -37,6 +38,7 @@ func TestCommitConcurrency(t *testing.T) {
 // testSQLTransactionWithAmendCommit verifies that two transactions started at the same state will not both be able
 // to commit using --amend. The first transaction will be able to commit, but the second should get an error.
 func testSQLTransactionWithAmendCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	u, err := driver.NewDoltUser()
 	require.NoError(t, err)
@@ -125,6 +127,7 @@ CREATE TABLE test_table (
 }
 
 func testSQLRacingAmend(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	u, err := driver.NewDoltUser()
 	require.NoError(t, err)
@@ -215,7 +218,7 @@ func testSQLRacingAmend(t *testing.T) {
 
 			if err == nil {
 				// If there are multiple updates, something went wrong.
-				require.True(t, atomicInt.CompareAndSwap(-1, int32(txn.txNum)))
+				assert.True(t, atomicInt.CompareAndSwap(-1, int32(txn.txNum)))
 			}
 			// Errors are expected.
 		}()

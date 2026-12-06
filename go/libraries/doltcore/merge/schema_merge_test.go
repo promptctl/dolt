@@ -17,13 +17,14 @@ package merge_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/expression/function/json"
 	sqltypes "github.com/dolthub/go-mysql-server/sql/types"
-	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -111,6 +112,12 @@ func TestSchemaMerge(t *testing.T) {
 	})
 	t.Run("large json merge tests", func(t *testing.T) {
 		testSchemaMerge(t, jsonMergeLargeDocumentTests(t))
+	})
+	t.Run("adaptive encoding tests", func(t *testing.T) {
+		testSchemaMerge(t, adaptiveEncodingTests)
+	})
+	t.Run("generated column tests", func(t *testing.T) {
+		testSchemaMerge(t, generatedColumnTests)
 	})
 }
 
@@ -379,18 +386,18 @@ var columnAddDropTests = []schemaMergeTest{
 				merged:   singleRow(1, 2, nil),
 			},
 			{
-				name:         "convergent adds with differing nullness",
-				ancestor:     singleRow(1, 2),
-				left:         singleRow(1, 2, nil),
-				right:        singleRow(1, 2, 3),
-				dataConflict: true,
+				name:     "convergent adds with differing nullness",
+				ancestor: singleRow(1, 2),
+				left:     singleRow(1, 2, nil),
+				right:    singleRow(1, 2, 3),
+				merged:   singleRow(1, 2, 3),
 			},
 			{
-				name:         "convergent adds with differing nullness, plus convergent data change",
-				ancestor:     singleRow(1, 2),
-				left:         singleRow(1, 3, nil),
-				right:        singleRow(1, 3, 4),
-				dataConflict: true,
+				name:     "convergent adds with differing nullness, plus convergent data change",
+				ancestor: singleRow(1, 2),
+				left:     singleRow(1, 3, nil),
+				right:    singleRow(1, 3, 4),
+				merged:   singleRow(1, 3, 4),
 			},
 		},
 	},
@@ -409,18 +416,18 @@ var columnAddDropTests = []schemaMergeTest{
 				merged:   singleRow(1, nil, 2),
 			},
 			{
-				name:         "convergent adds with differing nullness",
-				ancestor:     singleRow(1, 2),
-				left:         singleRow(1, nil, 2),
-				right:        singleRow(1, 3, 2),
-				dataConflict: true,
+				name:     "convergent adds with differing nullness",
+				ancestor: singleRow(1, 2),
+				left:     singleRow(1, nil, 2),
+				right:    singleRow(1, 3, 2),
+				merged:   singleRow(1, 3, 2),
 			},
 			{
-				name:         "convergent adds with differing nullness, plus convergent data change",
-				ancestor:     singleRow(1, 2),
-				left:         singleRow(1, nil, 3),
-				right:        singleRow(1, 4, 3),
-				dataConflict: true,
+				name:     "convergent adds with differing nullness, plus convergent data change",
+				ancestor: singleRow(1, 2),
+				left:     singleRow(1, nil, 3),
+				right:    singleRow(1, 4, 3),
+				merged:   singleRow(1, 4, 3),
 			},
 		},
 	},
@@ -548,6 +555,21 @@ var columnAddDropTests = []schemaMergeTest{
 		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c int, b text)")),
 		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c int, b text)")),
 	},
+	{
+		name:     "regression test to ensure merging uses the comparator in the result schema when comparing cells",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a char(1) COLLATE utf8mb4_0900_ai_ci, b char(1) COLLATE utf8mb4_0900_bin)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a char(1) COLLATE utf8mb4_0900_ai_ci, b char(1) COLLATE utf8mb4_0900_bin)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, b char(1) COLLATE utf8mb4_0900_bin)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, b char(1) COLLATE utf8mb4_0900_bin)")),
+		dataTests: []dataTest{
+			{
+				ancestor:     nil,
+				left:         singleRow(1, "", "a"),
+				right:        singleRow(1, "A"),
+				dataConflict: true,
+			},
+		},
+	},
 }
 
 type constraintViolation struct {
@@ -638,43 +660,43 @@ var collationTests = []schemaMergeTest{
 	},
 	{
 		name:     "no collation changes",
-		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(5,3) unique)")),
-		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(5,3) unique)")),
-		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(5,3) unique)")),
-		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(5,3) unique)")),
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(6,3) unique)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(6,3) unique)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(6,3) unique)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a int, b int, c varchar(10) collate utf8mb4_0900_ai_ci unique, d decimal(6,3) unique)")),
 		dataTests: []dataTest{
 			{
 				name:     "no data change",
-				ancestor: singleRow(1, 1, 1, "foo", decimal.New(8, 0)),
-				left:     singleRow(1, 1, 2, "foo", decimal.New(8, 0)),
-				right:    singleRow(1, 2, 1, "foo", decimal.New(8, 0)),
-				merged:   singleRow(1, 2, 2, "foo", decimal.New(8, 0)),
+				ancestor: singleRow(1, 1, 1, "foo", apd.New(8, 0)),
+				left:     singleRow(1, 1, 2, "foo", apd.New(8, 0)),
+				right:    singleRow(1, 2, 1, "foo", apd.New(8, 0)),
+				merged:   singleRow(1, 2, 2, "foo", apd.New(8, 0)),
 			},
 			{
 				name:     "replace varchar with equal replacement",
-				ancestor: singleRow(1, 1, 1, "foo", decimal.New(100, 0)),
-				left:     singleRow(1, 1, 2, "FOO", decimal.New(100, 0)),
-				right:    singleRow(1, 2, 1, "foo", decimal.New(100, 0)),
-				merged:   singleRow(1, 2, 2, "foo", decimal.New(100, 0)),
+				ancestor: singleRow(1, 1, 1, "foo", apd.New(100, 0)),
+				left:     singleRow(1, 1, 2, "FOO", apd.New(100, 0)),
+				right:    singleRow(1, 2, 1, "foo", apd.New(100, 0)),
+				merged:   singleRow(1, 2, 2, "foo", apd.New(100, 0)),
 			},
 			{
 				name:         "conflict removal and replace varchar with equal replacement",
-				ancestor:     singleRow(1, 1, 1, "foo", decimal.New(100, 0)),
-				left:         singleRow(1, 1, 2, "FOO", decimal.New(100, 0)),
+				ancestor:     singleRow(1, 1, 1, "foo", apd.New(100, 0)),
+				left:         singleRow(1, 1, 2, "FOO", apd.New(100, 0)),
 				right:        nil,
 				dataConflict: true,
 			},
 			{
 				name:     "replace decimal with equal replacement",
-				ancestor: singleRow(1, 1, 1, "foo", decimal.New(100, 0)),
-				left:     singleRow(1, 1, 2, "foo", decimal.New(1, 2)),
-				right:    singleRow(1, 2, 1, "foo", decimal.New(100, 0)),
-				merged:   singleRow(1, 2, 2, "foo", decimal.New(1, 2)),
+				ancestor: singleRow(1, 1, 1, "foo", apd.New(100, 0)),
+				left:     singleRow(1, 1, 2, "foo", apd.New(1, 2)),
+				right:    singleRow(1, 2, 1, "foo", apd.New(100, 0)),
+				merged:   singleRow(1, 2, 2, "foo", apd.New(1, 2)),
 			},
 			{
 				name:     "conflict removal and replace decimal with equal replacement",
-				ancestor: singleRow(1, 1, 1, "foo", decimal.New(100, 0)),
-				left:     singleRow(1, 1, 1, "foo", decimal.New(1, 2)),
+				ancestor: singleRow(1, 1, 1, "foo", apd.New(100, 0)),
+				left:     singleRow(1, 1, 1, "foo", apd.New(1, 2)),
 				right:    nil,
 				merged:   nil,
 			},
@@ -1171,6 +1193,30 @@ var simpleConflictTests = []schemaMergeTest{
 	},
 }
 
+var generatedColumnTests = []schemaMergeTest{
+	{
+		name:     "conflicting generated column adds: same name, different expressions",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 3) VIRTUAL)")),
+		conflict: true,
+	},
+	{
+		name:     "conflicting generated column adds: same expression, different stored types",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) STORED)")),
+		conflict: true,
+	},
+	{
+		name:     "convergent generated column adds",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+	},
+}
+
 var jsonMergeTests = []schemaMergeTest{
 	{
 		name:     "json merge",
@@ -1395,13 +1441,32 @@ var jsonMergeTests = []schemaMergeTest{
 	},
 }
 
+var adaptiveEncodingTests = []schemaMergeTest{
+	{
+		name:     "cell-wise merge would create row with different inlining",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a text, b text)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a text, b text)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a text, b text)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, a text, b text)")),
+		dataTests: []dataTest{
+			{
+				name:     "",
+				ancestor: singleRow(1, "", ""),
+				left:     singleRow(1, strings.Repeat("a", 2000), ""),
+				right:    singleRow(1, "", strings.Repeat("a", 2000)),
+				merged:   singleRow(1, strings.Repeat("a", 2000), strings.Repeat("a", 2000)),
+			},
+		},
+	},
+}
+
 // newIndexedJsonDocumentFromValue creates an IndexedJsonDocument from a provided value.
 func newIndexedJsonDocumentFromValue(t *testing.T, ctx context.Context, ns tree.NodeStore, v interface{}) tree.IndexedJsonDocument {
 	doc, _, err := sqltypes.JSON.Convert(ctx, v)
 	require.NoError(t, err)
 	root, err := tree.SerializeJsonToAddr(ctx, ns, doc.(sql.JSONWrapper))
 	require.NoError(t, err)
-	return tree.NewIndexedJsonDocument(ctx, root, ns)
+	return tree.NewIndexedJsonDocument(root, ns)
 }
 
 // createLargeDocumentForTesting creates a JSON document large enough to be split across multiple chunks.
@@ -1419,7 +1484,7 @@ func createLargeDocumentForTesting(t *testing.T, ctx *sql.Context, ns tree.NodeS
 	var err error
 
 	for level := 0; level < 8; level++ {
-		docExpression, err = json.NewJSONInsert(docExpression, expression.NewLiteral(fmt.Sprintf("$.level%d", level), sqltypes.Text), docExpression)
+		docExpression, err = json.NewJSONInsert(ctx, docExpression, expression.NewLiteral(fmt.Sprintf("$.level%d", level), sqltypes.Text), docExpression)
 		require.NoError(t, err)
 	}
 	doc, err := docExpression.Eval(ctx, nil)
@@ -1651,7 +1716,7 @@ func testSchemaMergeHelper(t *testing.T, tests []schemaMergeTest, flipSides bool
 				var mo merge.MergeOpts
 				var eo editor.Options
 				// attempt merge before skipping to assert no panics
-				result, err := merge.MergeRoots(sql.NewContext(ctx), doltdb.SimpleTableResolver{}, l, r, a, rootish{r}, rootish{a}, eo, mo)
+				result, err := merge.MergeRoots(newOwnedMergeContext(ctx), doltdb.SimpleTableResolver{}, l, r, a, rootish{r}, rootish{a}, eo, mo)
 				maybeSkip(t, test, flipSides)
 
 				if test.conflict {
@@ -1843,6 +1908,7 @@ func sch(definition string) namedSchema {
 	ns := denv.DoltDB(ctx).NodeStore()
 	root, _ := doltdb.EmptyRootValue(ctx, vrw, ns)
 	eng, dbName, _ := engine.NewSqlEngineForEnv(ctx, denv)
+	defer eng.Close()
 	sqlCtx, _ := eng.NewDefaultContext(ctx)
 	defer sql.SessionEnd(sqlCtx.Session)
 	sql.SessionCommandBegin(sqlCtx.Session)
@@ -1872,7 +1938,8 @@ func makeEmptyRoot(t *testing.T, ddb *doltdb.DoltDB, eo editor.Options) doltdb.R
 
 	gst, err := dsess.NewAutoIncrementTracker(ctx, "dolt", ws)
 	require.NoError(t, err)
-	sess := writer.NewWriteSession(ws, gst, eo)
+	noop := func(ctx *sql.Context, dbName string, root doltdb.RootValue) (err error) { return }
+	sess := writer.NewDetachedWriteSession("test", ws, gst, noop, eo)
 
 	ws, err = sess.Flush(sql.NewContext(ctx))
 	require.NoError(t, err)
@@ -1894,12 +1961,20 @@ func makeRootWithTable(t *testing.T, ddb *doltdb.DoltDB, eo editor.Options, tbl 
 	gst, err := dsess.NewAutoIncrementTracker(ctx, "dolt", ws)
 	require.NoError(t, err)
 	noop := func(ctx *sql.Context, dbName string, root doltdb.RootValue) (err error) { return }
-	sess := writer.NewWriteSession(ws, gst, eo)
-	wr, err := sess.GetTableWriter(sql.NewContext(ctx), doltdb.TableName{Name: tbl.ns.name}, "test", noop, false)
+	sess := writer.NewDetachedWriteSession("test", ws, gst, noop, eo)
+	wr, err := sess.GetTableWriter(sql.NewContext(ctx), doltdb.TableName{Name: tbl.ns.name})
 	require.NoError(t, err)
 
+	columns := tbl.ns.sch.GetAllCols().GetColumns()
 	sctx := sql.NewEmptyContext()
 	for _, r := range tbl.rows {
+		for i, column := range columns {
+			// Some SQL types (mostly Decimal) have a canonical representation for their values.
+			// We convert the test values here to ensure that we match that representation.
+			r[i], _, err = column.TypeInfo.ToSqlType().Convert(ctx, r[i])
+			require.NoError(t, err)
+		}
+
 		err = wr.Insert(sctx, r)
 		assert.NoError(t, err)
 	}

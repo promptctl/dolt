@@ -35,8 +35,8 @@ SQL
 }
 
 teardown() {
-    teardown_common
     stop_sql_server 1
+    teardown_common
     rm -rf $TMPDIRS
     cd $BATS_TMPDIR
 }
@@ -48,7 +48,7 @@ teardown() {
 
     run dolt sql -r csv -q "call dolt_stats_once()"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '{""dbCnt"":1,""bucketWrites"":2,""tablesProcessed"":2,""tablesSkipped"":0}"' ]] || false
+    [[ "$output" =~ '{""dbCnt"":1,""bucketWrites"":2,""tablesProcessed"":2,""tablesSkipped"":0,"' ]] || false
 }
 
 
@@ -59,7 +59,7 @@ teardown() {
 
     run dolt sql -r csv -q "call dolt_stats_once(); call dolt_stats_once()"
     [ "$status" -eq 0 ]
-    [[ "${lines[3]}" =~ '{""dbCnt"":1,""bucketWrites"":0,""tablesProcessed"":0,""tablesSkipped"":2}"' ]] || false
+    [[ "${lines[3]}" =~ '{""dbCnt"":1,""bucketWrites"":0,""tablesProcessed"":0,""tablesSkipped"":2,"' ]] || false
 }
 
 @test "stats: once after reload does no incremental work" {
@@ -70,7 +70,7 @@ teardown() {
     dolt sql -r csv -q "call dolt_stats_once();"
     run dolt sql -r csv -q "call dolt_stats_once();"
     [ "$status" -eq 0 ]
-    [[ "${lines[1]}" =~ '{""dbCnt"":1,""bucketWrites"":0,""tablesProcessed"":2,""tablesSkipped"":0}"' ]] || false
+    [[ "${lines[1]}" =~ '{""dbCnt"":1,""bucketWrites"":0,""tablesProcessed"":2,""tablesSkipped"":0,"' ]] || false
 }
 
 @test "stats: dolt_stats_wait" {
@@ -93,7 +93,7 @@ EOF
 
     run dolt sql -r csv -q "call dolt_stats_once(); call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: dolt_stats_server_wait" {
@@ -137,7 +137,7 @@ EOF
 
     run dolt sql -r csv -q "call dolt_stats_once(); call dolt_stats_purge(); call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "${lines[5]}" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2""}"' ]] || false
+    [[ "${lines[5]}" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: dolt_stats_purge server" {
@@ -151,7 +151,7 @@ EOF
     dolt sql -q "call dolt_stats_purge()"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "${lines[1]}" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2""}"' ]] || false
+    [[ "${lines[1]}" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: dolt_stats_gc fails in shell" {
@@ -168,7 +168,7 @@ SQL
 
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":4,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":0,""active"":false,""storageBucketCnt"":4,""cachedBucketCnt"":0,""cachedBoundCnt"":0,""cachedTemplateCnt"":0,""statCnt"":0,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: dolt_stats_gc server" {
@@ -210,14 +210,14 @@ SQL
     # stats: repo2:[xy,ab,toDelete]*3, other:[ot]*1
     run dolt sql -r csv -q "call dolt_stats_info('--short');"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":6,""cachedBucketCnt"":6,""cachedBoundCnt"":6,""cachedTemplateCnt"":6,""statCnt"":10,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":6,""cachedBucketCnt"":6,""cachedBoundCnt"":6,""cachedTemplateCnt"":6,""statCnt"":10,""backing"":""repo2"","' ]] || false
 
     # clear invalid xy
     dolt sql -q "call dolt_stats_gc()"
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":6,""statCnt"":10,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":6,""statCnt"":10,""backing"":""repo2"","' ]] || false
 
     # remove toDelete table from 2/3 branches and gc
     dolt sql -q "use repo2; call dolt_checkout('feat1'); drop table toDelete"
@@ -226,7 +226,7 @@ SQL
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":6,""statCnt"":8,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":4,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":6,""statCnt"":8,""backing"":""repo2"","' ]] || false
 
     # remove branch stats and gc
     dolt sql -q "use repo2; call dolt_branch('-D', 'feat1', 'feat2')"
@@ -235,7 +235,7 @@ SQL
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":2,""active"":true,""storageBucketCnt"":3,""cachedBucketCnt"":3,""cachedBoundCnt"":3,""cachedTemplateCnt"":5,""statCnt"":3,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":2,""active"":true,""storageBucketCnt"":3,""cachedBucketCnt"":3,""cachedBoundCnt"":3,""cachedTemplateCnt"":5,""statCnt"":3,""backing"":""repo2"","' ]] || false
 
     # delete whole db and gc
     dolt sql -q "drop database other;"
@@ -244,7 +244,7 @@ SQL
     dolt sql -r csv -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: delete database clean swap" {
@@ -276,7 +276,7 @@ SQL
     dolt sql -q "call dolt_stats_info('--short');"
     run dolt sql -r csv -q "call dolt_stats_info('--short');"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":1,""cachedBucketCnt"":1,""cachedBoundCnt"":1,""cachedTemplateCnt"":1,""statCnt"":1,""backing"":""other""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":1,""cachedBucketCnt"":1,""cachedBoundCnt"":1,""cachedTemplateCnt"":1,""statCnt"":1,""backing"":""other"","' ]] || false
 }
 
 @test "stats: multiple stats dbs at start is OK" {
@@ -293,10 +293,9 @@ SQL
     start_sql_server
 
     dolt sql -q "call dolt_stats_wait();"
-    dolt sql -q "call dolt_stats_info('--short');"
     run dolt sql -r csv -q "call dolt_stats_info('--short');"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":2,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":3,""backing"":""repo1""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":2,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":3,""backing"":""repo1"","' ]] || false
 }
 
 @test "stats: dolt_stats_stop_restart" {
@@ -311,14 +310,14 @@ SQL
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 
     # stop turns stats off
     dolt sql -q "call dolt_stats_stop()"
     dolt sql -r csv -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 
 
     # don't pick up changes when stopped
@@ -329,14 +328,14 @@ SQL
 
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":2,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 
     dolt sql -r csv -q "call dolt_stats_restart()"
     dolt sql -r csv -q "call dolt_stats_wait()"
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":4,""cachedBucketCnt"":4,""cachedBoundCnt"":4,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""repo2"","' ]] || false
 }
 
 @test "stats: memory only doesn't write to disk" {
@@ -351,7 +350,7 @@ SQL
     dolt sql -q "call dolt_stats_info('--short')"
     run dolt sql -r csv -q "call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":0,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""memory""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":true,""storageBucketCnt"":0,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""memory"","' ]] || false
 
     run dolt sql -r csv -q "select count(*) from dolt_statistics"
     [ "$status" -eq 0 ]
@@ -361,7 +360,7 @@ SQL
 
     run dolt sql -r csv -q "call dolt_stats_once(); call dolt_stats_info('--short')"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""memory""}"' ]] || false
+    [[ "$output" =~ '"{""dbCnt"":1,""active"":false,""storageBucketCnt"":0,""cachedBucketCnt"":2,""cachedBoundCnt"":2,""cachedTemplateCnt"":4,""statCnt"":2,""backing"":""memory"","' ]] || false
 }
 
 
@@ -474,4 +473,79 @@ EOF
     run dolt sql -r csv -q "call dolt_stats_once(); select count(*) from dolt_statistics"
     [ "$status" -eq 0 ]
     [ "${lines[3]}" = "1" ]
+}
+
+@test "stats: worker thread quiesces and then runs again on new writes" {
+    # genCnt goes up once every time stats is swapped.
+    get_stats_gen() {
+        dolt sql -r csv -q 'call dolt_stats_info()' | tail -n 1 | sed -e 's|.*genCnt"":||' -e 's|,.*||'
+    }
+
+    # Poll until the generation counter holds steady, i.e. the worker has
+    # stopped running. Fails if it keeps advancing, which is what a
+    # non-quiescing worker would do.
+    wait_for_quiesced() {
+        local prev cur stable
+        prev=$(get_stats_gen)
+        stable=0
+        for _ in $(seq 1 20); do
+            sleep 0.2
+            cur=$(get_stats_gen)
+            if [[ "$cur" == "$prev" ]]; then
+                stable=$((stable+1))
+                if [[ "$stable" -ge 5 ]]; then
+                    return 0
+                fi
+            else
+                stable=0
+            fi
+            prev=$cur
+        done
+        echo "stats worker never quiesced; generation still advancing (last=$cur)"
+        return 1
+    }
+
+    # Assert a trigger made the worker run, then quiesce, a small finite
+    # number of times. $1 is the generation before the trigger.
+    assert_ran_and_quiesced() {
+        local base=$1 cur delta
+        # First confirm the trigger actually woke the worker.
+        for _ in $(seq 1 20); do
+            cur=$(get_stats_gen)
+            [[ "$cur" != "$base" ]] && break
+            sleep 0.2
+        done
+        if [[ "$cur" == "$base" ]]; then
+            echo "stats did not run after a write; generation stuck at $base"
+            return 1
+        fi
+        # Then confirm it stops, after only a few runs.
+        wait_for_quiesced
+        cur=$(get_stats_gen)
+        delta=$((cur - base))
+        if [[ "$delta" -gt 6 ]]; then
+            echo "stats ran more times than expected for one change ($base -> $cur)"
+            return 1
+        fi
+    }
+
+    start_sql_server
+
+    # After it runs, stats quiesces until a new write.
+    wait_for_quiesced
+    base=$(get_stats_gen)
+
+    # Doing a write makes it run again
+    dolt sql -q 'create table vals (id int primary key)'
+    assert_ran_and_quiesced "$base"
+    base=$(get_stats_gen)
+
+    # Creating a new database makes it run again
+    dolt sql -q 'create database newdb'
+    assert_ran_and_quiesced "$base"
+    base=$(get_stats_gen)
+
+    # Writing against the new database makes it run again
+    dolt sql -q 'create table `newdb`.`newtable` (id int primary key)'
+    assert_ran_and_quiesced "$base"
 }

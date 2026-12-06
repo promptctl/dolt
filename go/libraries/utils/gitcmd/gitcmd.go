@@ -19,7 +19,9 @@
 // the root of this fork points to.
 
 // Package gitcmd is the one way lit and Dolt start git. Every git it starts
-// runs with core.longpaths on, and runs as a process tree: when its context is
+// runs with core.longpaths on, in a session of its own with no controlling
+// terminal (so neither git nor ssh can stop to prompt for credentials; a
+// missing credential fails as an auth error), and runs as a process tree: when its context is
 // cancelled, git and everything git started (ssh, git-remote-http, the real
 // git.exe behind Git for Windows' launcher) are ended, and the error says
 // what the cancel ended.
@@ -34,8 +36,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
+	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
 	"github.com/dolthub/dolt/go/libraries/utils/proctree"
 )
 
@@ -47,9 +51,18 @@ import (
 const LongPaths = "core.longpaths=true"
 
 // outputBound is how long git's output may stay open once the run's context
-// is done and git has exited. Every run is unbounded while its context lives,
-// so an uncancelled git's output is read to the end; a done context bounds it.
+// is done and git has exited. While the context lives, the output is read to
+// its end, bounded only by waitDelay.
 const outputBound = time.Second
+
+// waitDelay is how long a read of git's output may wait for more once git has
+// exited and its context lives, as exec.Cmd.WaitDelay bounds exec's own pipes.
+// What writes after git exits is a process git left behind; one that holds the
+// output without writing - an ssh ControlMaster, a credential cache daemon -
+// would otherwise hold the run for its whole life. A read that is merely slow
+// to be taken, by a caller reading a Stream at its own pace, is not waiting
+// for output and is not bounded. [LAW:no-ambient-temporal-coupling]
+const waitDelay = 10 * time.Second
 
 // CancelBound is the longest a cancelled run takes to return once git itself
 // has exited: proctree's ExitBound for the processes the kill ended, then
@@ -74,6 +87,8 @@ type Spec struct {
 type Cmd struct {
 	ctx context.Context
 	cmd *exec.Cmd
+	// waitDelay is the run's waitDelay; a test shortens it.
+	waitDelay time.Duration
 }
 
 // Command builds "git -c core.longpaths=true <args...>".
@@ -82,7 +97,9 @@ func Command(ctx context.Context, spec Spec, args ...string) *Cmd {
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	cmd.Stdin = spec.Stdin
-	return &Cmd{ctx: ctx, cmd: cmd}
+	// [LAW:single-enforcer] the no-prompt policy is applied here, where every git starts.
+	gitauth.CmdSetsid(cmd)
+	return &Cmd{ctx: ctx, cmd: cmd, waitDelay: waitDelay}
 }
 
 // Output runs git and returns its stdout. A git that exits non-zero leaves
@@ -175,27 +192,38 @@ func (c *Cmd) start(out *outputs) (*proctree.Tree, error) {
 
 // wait waits for git, settles its tree, and waits for its output, every run
 // the same way. A run its context ended is handed to the context's observer
-// and returned. Otherwise the run is exec's result, or the first copy error,
-// with the output complete.
+// and returned. Otherwise the run is exec's result; then, for a git that
+// succeeded, output left held past waitDelay, or the first copy error.
 func (c *Cmd) wait(tree *proctree.Tree, out *outputs) error {
 	err := c.cmd.Wait()
 	kill := tree.Settle()
-	cut, copyErr := out.drain(c.ctx)
+	cut, held, copyErr := out.drain(c.ctx, c.waitDelay)
 	if cancelled := cancelledRun(c.ctx.Err(), err, kill, cut); cancelled != nil {
 		observerOf(c.ctx)(cancelled)
 		return cancelled
 	}
-	// A failed git's error already explains why its output stopped.
-	return cmp.Or(err, copyErr)
+	// A failed git's error already explains why its output stopped, as exec
+	// reports a failed process over ErrWaitDelay.
+	return cmp.Or(err, heldOutput(held, c.waitDelay), copyErr)
+}
+
+// heldOutput is the error of a run whose output a process git left behind
+// held past bound, or nil. It is exec.ErrWaitDelay, as exec reports the same
+// for its own pipes, so a caller tells it from git failing.
+func heldOutput(held bool, bound time.Duration) error {
+	if !held {
+		return nil
+	}
+	return fmt.Errorf("git exited, but its output was still open with nothing to read %s later, held by a process git left behind: %w", bound, exec.ErrWaitDelay)
 }
 
 // cancelledRun is the run its context ended, or nil when the context did not
 // end it. A run whose context is done did not finish when the kill ended
 // git's process tree, when its output was cut outputBound after the context
-// was done, or when git exited non-zero. The last is a git the interrupt
-// reached before the kill did: Ctrl-C signals the terminal's foreground
-// process group, git included, so git can die of SIGINT with nothing left for
-// the kill to end. Wait reports a Cancel failure only for a process that
+// was done, or when git exited non-zero. The last is a git that ended on its
+// own as its context did, before the kill reached it (git runs in a session of
+// its own, so a terminal's Ctrl-C reaches the caller, never git directly); the
+// caller still reads it as the cancel's run. Wait reports a Cancel failure only for a process that
 // exited cleanly, and a cancelled git died of the kill, so the *Cancelled
 // carries the kill's record. [LAW:no-silent-failure]
 func cancelledRun(cause, exit error, kill proctree.Kill, cut bool) *Cancelled {
@@ -210,7 +238,7 @@ func cancelledRun(cause, exit error, kill proctree.Kill, cut bool) *Cancelled {
 // returns when git exits; the copies here decide when the output is done.
 type outputs struct {
 	parentEnds []*os.File
-	readEnds   []*os.File
+	readEnds   []*pipeReader
 	copies     chan error
 }
 
@@ -225,15 +253,16 @@ func copyOutputs(cmd *exec.Cmd, stdout, stderr io.Writer) (*outputs, error) {
 		if w == nil {
 			return nil, nil
 		}
-		read, write, err := os.Pipe()
+		f, write, err := os.Pipe()
 		if err != nil {
 			return nil, err
 		}
+		read := &pipeReader{f: f}
 		out.parentEnds = append(out.parentEnds, write)
 		out.readEnds = append(out.readEnds, read)
 		go func() {
 			_, err := io.Copy(w, read)
-			_ = read.Close()
+			_ = read.f.Close()
 			out.copies <- err
 		}()
 		return write, nil
@@ -279,18 +308,22 @@ func (o *outputs) closeParentEnds() {
 	}
 }
 
-// drain waits for every copy to stop, with no bound while ctx lives. Once ctx
-// is done it waits at most outputBound more, then closes the read ends, which
-// stops every copy still running. It reports whether it had to (cut), and the
-// first error a copy that ran to its end returned.
-func (o *outputs) drain(ctx context.Context) (cut bool, copyErr error) {
+// drain waits for every copy to stop. It is called once git has exited, so
+// from here a read waiting for output that does not come gives up after
+// heldBound (held). Once ctx is done it waits at most outputBound more, then
+// closes the read ends, which stops every copy still running (cut). It
+// reports both, and the first error a copy that ran to its end returned.
+func (o *outputs) drain(ctx context.Context, heldBound time.Duration) (cut, held bool, copyErr error) {
+	for _, r := range o.readEnds {
+		r.bound(heldBound)
+	}
 	done := ctx.Done()
 	var expired <-chan time.Time
 	for pending := len(o.readEnds); pending > 0; {
 		select {
 		case err := <-o.copies:
 			pending--
-			if !cut && copyErr == nil {
+			if !cut && copyErr == nil && !errors.Is(err, errHeld) {
 				copyErr = err
 			}
 		case <-done:
@@ -304,7 +337,10 @@ func (o *outputs) drain(ctx context.Context) (cut bool, copyErr error) {
 			o.closeReadEnds()
 		}
 	}
-	return cut, copyErr
+	for _, r := range o.readEnds {
+		held = held || r.gaveUp()
+	}
+	return cut, held, copyErr
 }
 
 // abandon ends the copies of a git that never started.
@@ -316,9 +352,84 @@ func (o *outputs) abandon() {
 }
 
 func (o *outputs) closeReadEnds() {
-	for _, f := range o.readEnds {
-		_ = f.Close()
+	for _, r := range o.readEnds {
+		_ = r.f.Close()
 	}
+}
+
+// errHeld ends a read that waited for output past its bound.
+var errHeld = errors.New("git output held open with nothing to read")
+
+// pipeReader is the read end of one of git's output pipes. Until bound is
+// called its reads wait as long as the pipe is open. After, a read that waits
+// for output - the pipe is empty and still open - for the bound gives up: it
+// closes the pipe and returns errHeld. The bound counts from when the read
+// began or bound was called, whichever was later, and only while a read is
+// waiting, so time a copy spends handing output to a slow writer never
+// counts.
+type pipeReader struct {
+	f *os.File
+
+	mu      sync.Mutex
+	limit   time.Duration // 0 until bound
+	reading uint64        // the read in progress, or 0
+	reads   uint64
+	timer   *time.Timer
+	gave    bool
+}
+
+func (r *pipeReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.reads++
+	r.reading = r.reads
+	r.armLocked()
+	r.mu.Unlock()
+
+	n, err := r.f.Read(p)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reading = 0
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	if r.gave && err != nil {
+		err = errHeld
+	}
+	return n, err
+}
+
+// bound starts bounding reads, including one already waiting.
+func (r *pipeReader) bound(limit time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.limit = limit
+	r.armLocked()
+}
+
+// armLocked starts the bound on the read in progress, if reads are bounded
+// and one is in progress.
+func (r *pipeReader) armLocked() {
+	if r.limit == 0 || r.reading == 0 || r.timer != nil {
+		return
+	}
+	read := r.reading
+	r.timer = time.AfterFunc(r.limit, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.reading == read {
+			r.gave = true
+			_ = r.f.Close()
+		}
+	})
+}
+
+// gaveUp reports whether a read gave up on output that did not come.
+func (r *pipeReader) gaveUp() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gave
 }
 
 // Cancelled is a git run that its context ended, and what ending it did: the

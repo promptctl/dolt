@@ -53,15 +53,14 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
+	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dfunctions"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 	"github.com/dolthub/dolt/go/libraries/events"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/dynassert"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
-	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
@@ -85,11 +84,10 @@ var commandsWithoutCliCtx = []cli.Command{
 	dumpDocsCommand,
 	dumpZshCommand,
 	docscmds.Commands,
-	&commands.Assist{},
 	commands.ProfileCmd{},
-	commands.ArchiveCmd{},
 	commands.FsckCmd{},
 	commands.ConfigCmd{},
+	commands.InitCmd{},
 }
 
 var commandsWithoutGlobalArgSupport = []cli.Command{
@@ -117,9 +115,12 @@ var commandsWithoutCurrentDirWrites = []cli.Command{
 // commands that specifically skip the env.MultiEnvForDirectory loading step. These commands work in a context where
 // we expect the database to fail loading, but we need to get through to the Exec call anyway. The dEnv created with LoadWithoutDB
 // will be passed to these commands, so we can determine where the data root is, but commands will need to load the database
-// on terms that make sense for their purpose.
+// on terms that make sense for their purpose. sql-server builds its own env.MultiRepoEnv, and building one here as well
+// would open each of its databases twice.
 var commandsSkippingDBLoad = []cli.Command{
 	commands.FsckCmd{},
+	commands.InitCmd{},
+	sqlserver.SqlServerCmd{VersionStr: doltversion.Version},
 }
 
 // commands that use stdio directly and must not have it redirected.
@@ -225,14 +226,11 @@ func main() {
 	os.Exit(runMain())
 }
 
+// runMain executes the Dolt CLI process and returns the exit code.
 func runMain() int {
 	args := os.Args[1:]
 
 	start := time.Now()
-
-	// Dolt must never block on interactive git credential prompts. Enforce a
-	// non-interactive git policy for the entire process (CLI + sql-server).
-	gitauth.DisableInteractivePrompts()
 
 	if len(args) == 0 {
 		doltCommand.PrintUsage("dolt")
@@ -448,13 +446,15 @@ func runMain() int {
 
 	warnIfMaxFilesTooLow()
 
+	// Initialize memory budget from GOMEMLIMIT before any DB loading.
+	memlimit.Init()
+
 	if ok, exit := interceptSendMetrics(ctx, cfg.remainingArgs); ok {
 		return exit
 	}
 
 	// This is the dEnv passed to sub-commands, and is used to create the multi-repo environment.
 	dEnv := env.LoadWithoutDB(ctx, env.GetCurrentUserHomeDir, cfg.dataDirFS, doltdb.LocalDirDoltDB, doltversion.Version)
-
 	if dEnv.CfgLoadErr != nil {
 		cli.PrintErrln(color.RedString("Failed to load the global config. %v", dEnv.CfgLoadErr))
 		return 1
@@ -471,15 +471,8 @@ func runMain() int {
 	events.SetGlobalCollector(events.NewCollector(doltversion.Version, metricsEmitter))
 
 	// try verifying contents of local config
-	localConfig, ok := dEnv.Config.GetConfig(env.LocalConfig)
-	if ok {
-		localConfig.Iter(func(name, val string) (stop bool) {
-			option := strings.ToLower(name)
-			if _, ok := config.ConfigOptions[option]; !ok && !strings.HasPrefix(option, env.SqlServerGlobalsPrefix) {
-				cli.PrintErrf("Warning: Unknown local config option '%s'. Use `dolt config --local --unset %s` to remove.", name, name)
-			}
-			return false
-		})
+	if localConfig, ok := dEnv.Config.GetConfig(env.LocalConfig); ok {
+		warnIfUnknownConfigOptions(localConfig, env.LocalConfig)
 	}
 
 	defer emitUsageEvents(metricsEmitter, cfg.subCommand)
@@ -494,9 +487,8 @@ func runMain() int {
 	}
 	defer tempfiles.MovableTempFileProvider.Clean()
 
-	// Find all database names and add global variables for them. This needs to
-	// occur before a call to dsess.InitPersistedSystemVars. Otherwise, database
-	// specific persisted system vars will fail to load.
+	// Engines that bind to these databases load persisted system variables
+	// with sqle.NewEngineVariablesForEnv.
 	//
 	// In general, there is a lot of work TODO in this area. System global
 	// variables are persisted to the Dolt local config if found and if not
@@ -512,20 +504,10 @@ func runMain() int {
 	// part of Dolt config in the first place!).
 	var mrEnv *env.MultiRepoEnv
 	if needsDBLoad(cfg.subCommand) {
-		mrEnv, err = env.MultiEnvForDirectory(ctx, dEnv.Config.WriteableConfig(), cfg.dataDirFS, dEnv.Version, dEnv)
+		mrEnv, err = env.MultiEnvForDirectory(ctx, cfg.dataDirFS, dEnv)
 		if err != nil {
 			cli.PrintErrln("failed to load database names:", err.Error())
 			return 1
-		}
-		_ = mrEnv.Iter(func(dbName string, dEnv *env.DoltEnv) (stop bool, err error) {
-			dsess.DefineSystemVariablesForDB(dbName)
-			return false, nil
-		})
-
-		// TODO: we set persisted vars here, and this should be deferred until after we know what command line arguments might change them
-		err = dsess.InitPersistedSystemVars(dEnv)
-		if err != nil {
-			cli.Printf("error: failed to load persisted global variables: %s\n", err.Error())
 		}
 	}
 
@@ -552,7 +534,10 @@ func runMain() int {
 			return 1
 		}
 	} else {
-		if cfg.hasGlobalArgs {
+		// This is a kludge, like a lot of the of the control flow in this file.
+		// `init` is just going to work on the root dEnv we passed, so it does
+		// support --data-dir.
+		if cfg.hasGlobalArgs && cfg.subCommand != "init" {
 			if supportsGlobalArgs(cfg.subCommand) {
 				cli.PrintErrln(
 					`Global arguments are not supported for this command as it has not yet been migrated to function in a remote context. 
@@ -566,24 +551,33 @@ or check the docs for questions about usage.`)
 		}
 	}
 
-	ctx, stop := context.WithCancel(ctx)
-	res := doltCommand.Exec(ctx, "dolt", cfg.remainingArgs, dEnv, cliCtx)
+	execCtx, stop := context.WithCancel(ctx)
+	res := doltCommand.Exec(execCtx, "dolt", cfg.remainingArgs, dEnv, cliCtx)
 	if cliCtx != nil {
 		cliCtx.Close()
 	}
 	stop()
 
-	if err = dbfactory.CloseAllLocalDatabases(); err != nil {
-		cli.PrintErrln(err)
-		if res == 0 {
-			res = 1
-		}
-	}
-
+	// The summary reads the store, so print it before closing.
 	if csMetrics && dEnv.DoltDB(ctx) != nil {
 		metricsSummary := dEnv.DoltDB(ctx).CSMetricsSummary()
 		cli.Println("Command took", time.Since(start).Seconds())
 		cli.PrintErrln(metricsSummary)
+	}
+
+	// mrEnv closes only the sub-envs it opened; dEnv is ours to close.
+	var closeErrs []error
+	if mrEnv != nil {
+		closeErrs = append(closeErrs, mrEnv.Close(ctx))
+	}
+	closeErrs = append(closeErrs, dEnv.Close())
+	// Backstop for stores opened outside an env until the singleton cache is removed.
+	closeErrs = append(closeErrs, dbfactory.CloseAllLocalDatabases())
+	if err = errors.Join(closeErrs...); err != nil {
+		cli.PrintErrln(err)
+		if res == 0 {
+			res = 1
+		}
 	}
 
 	return res
@@ -667,12 +661,21 @@ If you're interested in running this command against a remote host, hit us up on
 		if apr.Contains(cli.NoTLSFlag) {
 			tlsMode = sqlserver.QueryistTLSMode_Disabled
 		}
-		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb)
+		doltConfigName := rootEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
+		doltConfigEmail := rootEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
+		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb, doltConfigName, doltConfigEmail)
 	} else {
 		_, hasPort := apr.GetInt(cli.PortFlag)
 		if hasPort {
 			return nil, fmt.Errorf("The --%s flag is only meaningful with the --%s flag.", cli.PortFlag, cli.HostFlag)
 		}
+	}
+
+	// Commands which skip the DB load don't use a Queryist.
+	if mrEnv == nil {
+		return func(context.Context, ...cli.LateBindQueryistOption) (res cli.LateBindQueryistResult, err error) {
+			return res, fmt.Errorf("The %s command cannot run queries.", subcommandName)
+		}, nil
 	}
 
 	var dbName string
@@ -705,7 +708,6 @@ If you're interested in running this command against a remote host, hit us up on
 	commandsNotRequiringRepo := map[string]bool{
 		"init":                         true,
 		"sql":                          true,
-		"sql-server":                   true,
 		"sql-client":                   true,
 		commands.DoltBackupCommandName: true,
 	}
@@ -748,10 +750,21 @@ If you're interested in running this command against a remote host, hit us up on
 		// repositories in our MultiEnv are ReadOnly. This includes the
 		// case where there are no repositories in our MultiEnv
 		var allReposAreReadOnly bool = true
+		var anyIsReadOnly bool = false
 		err = mrEnv.Iter(func(name string, dEnv *env.DoltEnv) (stop bool, err error) {
+			if anyIsReadOnly {
+				if dEnv.DBLoadParams == nil {
+					dEnv.DBLoadParams = map[string]any{dbfactory.SkipJournalLockTimeoutParam: true}
+				} else {
+					dEnv.DBLoadParams[dbfactory.SkipJournalLockTimeoutParam] = true
+				}
+			}
 			readOnly, err := dEnv.IsAccessModeReadOnly(ctx)
 			if err != nil {
 				return true, fmt.Errorf("Failed to load database %s due to error: %w", name, err)
+			}
+			if readOnly {
+				anyIsReadOnly = true
 			}
 
 			allReposAreReadOnly = allReposAreReadOnly && readOnly
@@ -778,14 +791,28 @@ If you're interested in running this command against a remote host, hit us up on
 			if !creds.Specified {
 				creds = &cli.UserPassword{Username: sqlserver.LocalConnectionUser, Password: localCreds.Secret, Specified: false}
 			}
-			return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", localCreds.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, useDb)
+			doltConfigName := targetEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
+			doltConfigEmail := targetEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
+			lateBind, err := sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", localCreds.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, useDb, doltConfigName, doltConfigEmail)
+			if err != nil {
+				return nil, err
+			}
+			var withContext cli.LateBindQueryist = func(ctx context.Context, opts ...cli.LateBindQueryistOption) (cli.LateBindQueryistResult, error) {
+				res, err := lateBind(ctx, opts...)
+				if errors.Is(err, sqlserver.ErrServerConnectionFailed) {
+					credsFile := sqlserver.LocalCredsFilePath()
+					return res, fmt.Errorf("database locked; connecting to sql-server on port %d (%s) failed (retry if starting, or delete %s if stale): %w", localCreds.Port, credsFile, credsFile, err)
+				}
+				return res, err
+			}
+			return withContext, nil
 		}
 	}
 
 	if verbose {
 		cli.Println("verbose: starting local mode")
 	}
-	return commands.BuildSqlEngineQueryist(ctx, cwdFS, mrEnv, creds, apr)
+	return commands.BuildSqlEngineQueryistForEnv(ctx, cwdFS, mrEnv, rootEnv, creds, apr)
 }
 
 // doc is currently used only when a `initCliContext` command is specified. This will include all commands in time,
@@ -898,11 +925,33 @@ type bootstrapConfig struct {
 // |terminate| is set to true if the process should end for any reason. Errors or messages to the user will be printed already.
 // |status| is the exit code to terminate with, and can be ignored if |terminate| is false.
 func createBootstrapConfig(ctx context.Context, args []string) (cfg *bootstrapConfig, terminate bool, status int) {
+	_, usage := cli.HelpAndUsagePrinters(globalDocs)
+	apr, remainingArgs, err := globalArgParser.ParseGlobalArgs(args)
+	if errors.Is(err, argparser.ErrHelp) {
+		doltCommand.PrintUsage("dolt")
+		cli.Println(globalSpecialMsg)
+		usage()
+		return nil, true, 0
+	} else if err != nil {
+		cli.PrintErrln(color.RedString("Failed to parse global arguments: %v", err))
+		return nil, true, 1
+	}
+
 	lfs := filesys.LocalFS
 	cwd, err := lfs.Abs("")
+	if err != nil {
+		cli.PrintErrln(color.RedString("Failed to load the current working directory: %v", err))
+		return nil, true, 1
+	}
 	cwdFs, err := lfs.WithWorkingDir(cwd)
 	if err != nil {
 		cli.PrintErrln(color.RedString("Failed to load the current working directory: %v", err))
+		return nil, true, 1
+	}
+
+	cwdFs, err = applyDirectoryArgs(cwdFs, apr)
+	if err != nil {
+		cli.PrintErrln(color.RedString("%v", err))
 		return nil, true, 1
 	}
 
@@ -931,29 +980,16 @@ func createBootstrapConfig(ctx context.Context, args []string) (cfg *bootstrapCo
 		panic("runtime error. tmpEnv.Config is nil by no tmpEnv.CfgLoadErr set")
 	}
 
-	globalConfig.Iter(func(name, val string) (stop bool) {
-		option := strings.ToLower(name)
-		if _, ok := config.ConfigOptions[option]; !ok && !strings.HasPrefix(option, env.SqlServerGlobalsPrefix) {
-			cli.PrintErrf("Warning: Unknown global config option '%s'. Use `dolt config --global --unset %s` to remove.\n", name, name)
-		}
-		return false
-	})
-
-	_, usage := cli.HelpAndUsagePrinters(globalDocs)
-	apr, remainingArgs, err := globalArgParser.ParseGlobalArgs(args)
-	if errors.Is(err, argparser.ErrHelp) {
-		doltCommand.PrintUsage("dolt")
-		cli.Println(globalSpecialMsg)
-		usage()
-		return nil, true, 0
-	} else if err != nil {
-		cli.PrintErrln(color.RedString("Failed to parse global arguments: %v", err))
-		return nil, true, 1
-	}
+	warnIfUnknownConfigOptions(globalConfig, env.GlobalConfig)
 
 	hasGlobalArgs := false
-	if len(remainingArgs) != len(args) {
-		hasGlobalArgs = true
+	for _, option := range globalArgParser.Supported {
+		// --directory only changes the filesystem used as the local working
+		// directory. It does not require command support for remote contexts.
+		if option.Name != "directory" && apr.Contains(option.Name) {
+			hasGlobalArgs = true
+			break
+		}
 	}
 
 	subCommand := remainingArgs[0]
@@ -1021,6 +1057,42 @@ func createBootstrapConfig(ctx context.Context, args []string) (cfg *bootstrapCo
 	}
 
 	return cfg, false, 0
+}
+
+// warnIfUnknownConfigOptions prints a warning for any unrecognized config
+// options in |cfg|.
+func warnIfUnknownConfigOptions(cfg config.ReadableConfig, scope env.ConfigScope) {
+	scopeName := scope.String()
+	cfg.Iter(func(name, val string) (stop bool) {
+		option := strings.ToLower(name)
+		if _, ok := config.ConfigOptions[option]; ok ||
+			strings.HasPrefix(option, env.SqlServerGlobalsPrefix) ||
+			strings.HasPrefix(option, env.SqlServerClusterPrefix) {
+			return false
+		}
+		cli.PrintErrf("Warning: Unknown %s config option '%s'. Use `dolt config --%s --unset %s` to remove.\n", scopeName, name, scopeName, name)
+		return false
+	})
+}
+
+func applyDirectoryArgs(cwdFs filesys.Filesys, apr *argparser.ArgParseResults) (filesys.Filesys, error) {
+	targetDirs, ok := apr.GetValueList("directory")
+	if !ok {
+		return cwdFs, nil
+	}
+
+	for _, targetDir := range targetDirs {
+		absoluteTargetDir, err := cwdFs.Abs(targetDir)
+		if err != nil {
+			return nil, fmt.Errorf("cannot change to directory %q: %v", targetDir, err)
+		}
+		cwdFs, err = filesys.LocalFilesysWithWorkingDir(absoluteTargetDir)
+		if err != nil {
+			return nil, fmt.Errorf("cannot change to directory %q: %v", targetDir, err)
+		}
+	}
+
+	return cwdFs, nil
 }
 
 // injectProfileArgs retrieves the given |profileName| from the provided |profilesJson| and inject the profile details

@@ -41,7 +41,7 @@ const (
 func TestCanCreateDatabaseAtPathAllowsGitRemoteCache(t *testing.T) {
 	dir := "/user/bheni/datasets/allow_git_remote_cache"
 	doltDir := filepath.Join(dir, dbfactory.DoltDir)
-	cacheDir := filepath.Join(doltDir, "git-remote-cache")
+	cacheDir := filepath.Join(doltDir, dbfactory.GitRemoteCacheDirName)
 
 	// Any contents under .dolt/git-remote-cache should be ignored by CanCreateDatabaseAtPath.
 	fs := filesys.NewInMemFS(
@@ -93,7 +93,7 @@ func createTestEnv(isInitialized bool, hasLocalConfig bool) (*DoltEnv, *filesys.
 	}
 
 	fs := filesys.NewInMemFS(initialDirs, initialFiles, workingDir)
-	dEnv := Load(context.Background(), testHomeDirFunc, fs, doltdb.InMemDoltDB, "test")
+	dEnv := LoadWithoutDB(context.Background(), testHomeDirFunc, fs, doltdb.InMemDoltDB, "test")
 
 	return dEnv, fs
 }
@@ -102,7 +102,7 @@ func createFileTestEnv(t *testing.T, workingDir, homeDir string) *DoltEnv {
 	fs, err := filesys.LocalFilesysWithWorkingDir(filepath.ToSlash(workingDir))
 	require.NoError(t, err)
 
-	return Load(context.Background(), func() (string, error) {
+	return LoadWithoutDB(context.Background(), func() (string, error) {
 		return homeDir, nil
 	}, fs, doltdb.LocalDirDoltDB, "test")
 }
@@ -168,11 +168,10 @@ func TestRepoDirNoLocal(t *testing.T) {
 }
 
 func TestInitRepo(t *testing.T) {
-	ctx := context.Background()
 	dEnv, _ := createTestEnv(false, false)
-	err := dEnv.InitRepo(context.Background(), types.Format_Default, "aoeu aoeu", "aoeu@aoeu.org", DefaultInitBranch)
+	err := dEnv.InitRepo(context.Background(), types.Format_DOLT, "aoeu aoeu", "aoeu@aoeu.org", DefaultInitBranch)
 	require.NoError(t, err)
-	defer dEnv.DoltDB(ctx).Close()
+	defer dEnv.Close()
 
 	_, err = dEnv.WorkingRoot(context.Background())
 	require.NoError(t, err)
@@ -196,9 +195,9 @@ func TestMigrateWorkingSet(t *testing.T) {
 	dEnv := createFileTestEnv(t, working, homeDir)
 	assert.NoError(t, dEnv.CfgLoadErr)
 
-	err = dEnv.InitRepo(context.Background(), types.Format_Default, "aoeu aoeu", "aoeu@aoeu.org", DefaultInitBranch)
+	err = dEnv.InitRepo(context.Background(), types.Format_DOLT, "aoeu aoeu", "aoeu@aoeu.org", DefaultInitBranch)
 	require.NoError(t, err)
-	defer dEnv.DoltDB(ctx).Close()
+	defer dEnv.Close()
 
 	ws, err := dEnv.WorkingSet(context.Background())
 	require.NoError(t, err)
@@ -210,7 +209,7 @@ func TestMigrateWorkingSet(t *testing.T) {
 	// persisted to the working set
 	commit, err := dEnv.DoltDB(ctx).ResolveCommitRef(context.Background(), dEnv.RepoState.CWBHeadRef())
 	require.NoError(t, err)
-	ws.StartMerge(commit, "HEAD")
+	ws.StartMerge(nil, commit, "HEAD")
 
 	workingRoot := ws.WorkingRoot()
 	stagedRoot := ws.StagedRoot()
@@ -240,8 +239,10 @@ func TestMigrateWorkingSet(t *testing.T) {
 
 	// Now write the repo state file to disk and re-load the repo
 	require.NoError(t, rs.save(dEnv.FS))
+	require.NoError(t, dEnv.Close())
 
 	dEnv = Load(context.Background(), testHomeDirFunc, dEnv.FS, doltdb.LocalDirDoltDB, "test")
+	defer dEnv.Close()
 	assert.NoError(t, dEnv.RSLoadErr)
 	assert.NoError(t, dEnv.CfgLoadErr)
 

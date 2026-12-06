@@ -23,10 +23,13 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
+	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 )
 
@@ -171,7 +174,14 @@ func CreateCloneArgParser() *argparser.ArgParser {
 func CreateResetArgParser() *argparser.ArgParser {
 	ap := argparser.NewArgParserWithVariableArgs("reset")
 	ap.SupportsFlag(HardResetParam, "", "Resets the working tables and staged tables. Any changes to tracked tables in the working tree since {{.LessThan}}commit{{.GreaterThan}} are discarded.")
-	ap.SupportsFlag(SoftResetParam, "", "Does not touch the working tables, but removes all tables staged to be committed.")
+	ap.SupportsFlag(SoftResetParam, "", "Resets HEAD to the specified revision without touching the index or the working tables.")
+	return ap
+}
+
+func CreateSquashHistoryArgParser() *argparser.ArgParser {
+	ap := argparser.NewArgParserWithMaxArgs("squash-history", 0)
+	ap.SupportsString(MessageArg, "m", "msg", "Use the given {{.LessThan}}msg{{.GreaterThan}} as the commit message for the squashed commit.")
+	ap.SupportsString(FirstParam, "f", "commit", "The oldest commit to include in the squash. Everything from {{.LessThan}}commit{{.GreaterThan}} through HEAD is collapsed into a single commit. Defaults to the initial commit's child.")
 	return ap
 }
 
@@ -194,6 +204,8 @@ func CreateCheckoutArgParser() *argparser.ArgParser {
 	ap.SupportsString(CreateResetBranch, "", "branch", "Similar to '-b'. Forcibly resets the branch to {{.LessThan}}start_point{{.GreaterThan}} if it exists.")
 	ap.SupportsFlag(ForceFlag, "f", "If there is any changes in working set, the force flag will wipe out the current changes and checkout the new branch.")
 	ap.SupportsString(TrackFlag, "t", "", "When creating a new branch, set up 'upstream' configuration.")
+	ap.SupportsFlag(OverwriteIgnoreFlag, "", "Silently overwrite ignored tables when switching branches (default behavior).")
+	ap.SupportsFlag(NoOverwriteIgnoreFlag, "", "Abort the operation when ignored tables in the working set would be overwritten by the checkout.")
 	return ap
 }
 
@@ -222,6 +234,8 @@ func CreateFetchArgParser() *argparser.ArgParser {
 func CreateRevertArgParser() *argparser.ArgParser {
 	ap := argparser.NewArgParserWithVariableArgs("revert")
 	ap.SupportsString(AuthorParam, "", "author", "Specify an explicit author using the standard A U Thor {{.LessThan}}author@example.com{{.GreaterThan}} format.")
+	ap.SupportsFlag(AbortParam, "", "Abort the current revert operation and return the working set to the pre-revert state.")
+	ap.SupportsFlag(ContinueFlag, "", "Continue the current revert operation after resolving conflicts.")
 	ap.ArgListHelp = append(ap.ArgListHelp, [2]string{"revision",
 		"The commit revisions. If multiple revisions are given, they're applied in the order given."})
 
@@ -241,6 +255,7 @@ func CreatePullArgParser() *argparser.ArgParser {
 	ap.SupportsFlag(NoEditFlag, "", "Use an auto-generated commit message when creating a merge commit. The default for interactive CLI sessions is to open an editor.")
 	ap.SupportsString(UserFlag, "", "user", "User name to use when authenticating with the remote. Gets password from the environment variable {{.EmphasisLeft}}DOLT_REMOTE_PASSWORD{{.EmphasisRight}}.")
 	ap.SupportsFlag(PruneFlag, "p", "After fetching, remove any remote-tracking references that don't exist on the remote.")
+	ap.SupportsFlag(RebaseParam, "r", "After fetching, rebase the current branch on top of the upstream branch instead of merging.")
 	ap.SupportsFlag(SilentFlag, "", "Suppress progress information.")
 	ap.SupportsFlag(SkipVerificationFlag, "", "Skip commit verification before merge")
 	return ap
@@ -261,6 +276,7 @@ func CreateBranchArgParser() *argparser.ArgParser {
 	ap := createTracklessBranchArgParser()
 	ap.SupportsFlag(TrackFlag, "t", "Set up upstream configuration for a branch. Uses current branch as default")
 	ap.SupportsString(SetUpstreamToFlag, "u", "", "Set upstream configuration for a branch.")
+	ap.SupportsFlag(OrphanFlag, "", "Create a branch whose single commit has no parents and holds the contents of {{.LessThan}}start-point{{.GreaterThan}}.")
 
 	return ap
 }
@@ -287,7 +303,41 @@ func CreateBackupArgParser() *argparser.ArgParser {
 	ap.SupportsValidatedString(dbfactory.AWSCredsTypeParam, "", "creds-type", "", argparser.ValidatorFromStrList(dbfactory.AWSCredsTypeParam, dbfactory.AWSCredTypes))
 	ap.SupportsString(dbfactory.AWSCredsFileParam, "", "file", "AWS credentials file")
 	ap.SupportsString(dbfactory.AWSCredsProfile, "", "profile", "AWS profile to use")
+	ap.SupportsString(PruneWithGracePeriod, "", "duration", "Only valid with {{.EmphasisLeft}}sync{{.EmphasisRight}} and {{.EmphasisLeft}}sync-url{{.EmphasisRight}} against a {{.EmphasisLeft}}file://{{.EmphasisRight}} backup. Before syncing, delete table files in the destination that no manifest references and that are older than {{.LessThan}}duration{{.GreaterThan}} (e.g. 1h, 30m). Nothing is deleted if any file in the destination has been modified more recently than {{.LessThan}}duration{{.GreaterThan}}, so the duration must be shorter than the interval between syncs for a prune to ever run.")
 	return ap
+}
+
+// BackupPruneMinGracePeriod is the smallest grace period `dolt backup
+// sync --prune-with-grace-period` accepts.
+//
+// A prune decides that a destination is idle by comparing file
+// mtimes, and on NFS an attribute cache can report an mtime stale by
+// up to acregmax (60s by default). The grace period also has to cover
+// the tail of a sync in which a writer has landed its last table file
+// and is loading its index, running ref checks and committing the
+// manifest, all without touching the directory again.
+const BackupPruneMinGracePeriod = 10 * time.Minute
+
+// ParseBackupPruneGracePeriod parses the value of --prune-with-grace-period
+// and enforces [BackupPruneMinGracePeriod].
+func ParseBackupPruneGracePeriod(s string) (time.Duration, error) {
+	grace, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for --%s: %w", PruneWithGracePeriod, err)
+	}
+
+	min := BackupPruneMinGracePeriod
+	if override := os.Getenv(dconfig.EnvBackupPruneMinGrace); override != "" {
+		min, err = time.ParseDuration(override)
+		if err != nil {
+			return 0, fmt.Errorf("invalid value for %s: %w", dconfig.EnvBackupPruneMinGrace, err)
+		}
+	}
+
+	if grace < min {
+		return 0, fmt.Errorf("--%s must be at least %s, got %s", PruneWithGracePeriod, min, grace)
+	}
+	return grace, nil
 }
 
 func CreateVerifyConstraintsArgParser(name string) *argparser.ArgParser {
@@ -316,6 +366,26 @@ func CreateLogArgParser(isTableFunction bool) *argparser.ArgParser {
 		ap.SupportsFlag(GraphFlag, "", "Shows the commit graph.")
 	}
 	return ap
+}
+
+// Values accepted by the --decorate flag. DecorateShort trims ref prefixes,
+// DecorateFull keeps refs/heads/, refs/remotes/, and refs/tags/, DecorateNo
+// produces an empty refs column, and DecorateAuto resolves to DecorateShort
+// on a tty and DecorateNo otherwise.
+const (
+	DecorateAuto  = "auto"
+	DecorateShort = "short"
+	DecorateFull  = "full"
+	DecorateNo    = "no"
+)
+
+// ValidateDecorateOption returns nil when |value| is accepted by the --decorate flag.
+func ValidateDecorateOption(value string) error {
+	switch value {
+	case DecorateShort, DecorateFull, DecorateAuto, DecorateNo:
+		return nil
+	}
+	return fmt.Errorf("invalid --%s option: %q", DecorateFlag, value)
 }
 
 func CreateDiffArgParser(isTableFunction bool) *argparser.ArgParser {
@@ -347,6 +417,7 @@ func CreateGCArgParser() *argparser.ArgParser {
 	ap.SupportsFlag(ShallowFlag, "s", "perform a fast, but incomplete garbage collection pass")
 	ap.SupportsFlag(FullFlag, "f", "perform a full garbage collection, including the old generation")
 	ap.SupportsInt(ArchiveLevelParam, "", "archive compression level", "Specify the archive compression level garbage collection results. Default is 1, Disable with 0")
+	ap.SupportsUint(IncrementalGCFileSize, "", "", "max size in bytes of incremental GC table files")
 	return ap
 }
 
@@ -394,6 +465,7 @@ func CreateGlobalArgParser(name string) *argparser.ArgParser {
 	ap.SupportsString("port", "", "port", "Defines the port to connect to.")
 	ap.SupportsFlag("no-tls", "", "Disables TLS for the connection to remote databases.")
 	ap.SupportsString("data-dir", "", "data-dir", "Defines a data directory whose subdirectories should all be dolt data repositories accessible as independent databases. Defaults to the current directory.")
+	ap.SupportsRepeatableString("directory", "C", "dir", "Run the command as if executed in the directory provided. When repeated, each relative path is resolved from the preceding directory. Matches git -C behaviour.")
 	ap.SupportsString("doltcfg-dir", "", "doltcfg-dir", "Defines a directory that contains configuration files for dolt. Defaults to `$data-dir/.doltcfg`. Will only be created if there is a change to configuration settings.")
 	ap.SupportsString("privilege-file", "", "privilege-file", "Path to a file to load and store users and grants. Defaults to `$doltcfg-dir/privileges.db`. Will only be created if there is a change to privileges.")
 	ap.SupportsString("branch-control-file", "", "branch-control-file", "Path to a file to load and store branch control permissions. Defaults to `$doltcfg-dir/branch_control.db`. Will only be created if there is a change to branch control permissions.")

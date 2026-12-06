@@ -476,7 +476,7 @@ func testInternalNodeSplits(t *testing.T) {
 	for i := range tuples {
 		bld.PutInt32(0, int32(i))
 		bld.PutInt32(1, int32(0))
-		tuples[i][0], err = bld.Build(sharedPool)
+		tuples[i][0], err = bld.Build(context.Background(), sharedPool)
 		require.NoError(t, err)
 		tuples[i][1] = val.EmptyTuple
 	}
@@ -490,7 +490,7 @@ func testInternalNodeSplits(t *testing.T) {
 		for j := 1; j <= k; j++ {
 			bld.PutInt32(0, int32(j))
 			bld.PutInt32(1, int32(j))
-			key, err := bld.Build(sharedPool)
+			key, err := bld.Build(context.Background(), sharedPool)
 			require.NoError(t, err)
 			err = mut.Put(ctx, key, val.EmptyTuple)
 			require.NoError(t, err)
@@ -501,6 +501,43 @@ func testInternalNodeSplits(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, n+k, c)
 	}
+}
+
+// TestMutableMapFlushesWhenFull checks that deletes, and puts that overwrite pending edits, flush the edits once they
+// hold more than maxPending entries.
+func TestMutableMapFlushesWhenFull(t *testing.T) {
+	ctx := context.Background()
+	const maxPending = 64
+
+	t.Run("deletes", func(t *testing.T) {
+		mut := ascendingIntMap(t, 1000).Mutate().WithMaxPending(maxPending)
+		for _, tup := range ascendingTuplesWithStepAndStart(1000, 1, 0) {
+			require.NoError(t, mut.Delete(ctx, tup[0]))
+			require.LessOrEqual(t, mut.tuples.Edits.NodeCount(), maxPending)
+		}
+		m, err := mut.Map(ctx)
+		require.NoError(t, err)
+		cnt, err := m.Count()
+		require.NoError(t, err)
+		assert.Equal(t, 0, cnt)
+	})
+
+	t.Run("overwrites", func(t *testing.T) {
+		const keys, writes = 10, 1000
+		mut := ascendingIntMap(t, keys).Mutate().WithMaxPending(maxPending)
+		for i := 0; i < writes; i++ {
+			k, v := makePut(int64(i%keys), int64(i))
+			require.NoError(t, mut.Put(ctx, k, v))
+			require.LessOrEqual(t, mut.tuples.Edits.NodeCount(), maxPending)
+		}
+		for i := writes - keys; i < writes; i++ {
+			k, expected := makePut(int64(i%keys), int64(i))
+			require.NoError(t, mut.Get(ctx, k, func(_, v val.Tuple) error {
+				assert.Equal(t, expected, v)
+				return nil
+			}))
+		}
+	})
 }
 
 // utilities
@@ -539,11 +576,11 @@ func makePut(k, v int64) (key, value val.Tuple) {
 	mutKeyBuilder.PutInt64(0, k)
 	mutValBuilder.PutInt64(0, v)
 	var err error
-	key, err = mutKeyBuilder.Build(sharedPool)
+	key, err = mutKeyBuilder.Build(context.Background(), sharedPool)
 	if err != nil {
 		panic(err)
 	}
-	value, err = mutValBuilder.Build(sharedPool)
+	value, err = mutValBuilder.Build(context.Background(), sharedPool)
 	if err != nil {
 		panic(err)
 	}
@@ -553,7 +590,7 @@ func makePut(k, v int64) (key, value val.Tuple) {
 func makeDelete(k int64) (key val.Tuple) {
 	mutKeyBuilder.PutInt64(0, k)
 	var err error
-	key, err = mutKeyBuilder.Build(sharedPool)
+	key, err = mutKeyBuilder.Build(context.Background(), sharedPool)
 	if err != nil {
 		panic(err)
 	}
@@ -575,7 +612,8 @@ func materializeMap(t *testing.T, mut *MutableMap) Map {
 		if nextMutation.Key == nil {
 			break
 		}
-		cmp := mut.keyDesc.Compare(ctx, val.Tuple(prevMutation.Key), val.Tuple(nextMutation.Key))
+		cmp, err := mut.keyDesc.Compare(ctx, val.Tuple(prevMutation.Key), val.Tuple(nextMutation.Key))
+		require.NoError(t, err)
 		assert.True(t, cmp < 0)
 		prevMutation = nextMutation
 	}

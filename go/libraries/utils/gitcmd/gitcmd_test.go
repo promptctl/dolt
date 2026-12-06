@@ -396,6 +396,94 @@ func TestCancelAfterGitExitsBoundsTheOutput(t *testing.T) {
 	}
 }
 
+// Output a process git left behind holds open, writing nothing, is read for
+// at most waitDelay after git exits, whatever the context: the run returns
+// exec.ErrWaitDelay with what was written before, and it is not a cancel.
+func TestHeldOutputIsBoundedAfterGitExits(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(*Cmd) (string, error)
+	}{
+		{"Output", func(c *Cmd) (string, error) {
+			out, err := c.Output()
+			return string(out), err
+		}},
+		{"Stream", func(c *Cmd) (string, error) {
+			r, err := c.Stream(io.Discard)
+			if err != nil {
+				return "", err
+			}
+			out, readErr := io.ReadAll(r)
+			closeErr := r.Close()
+			if !errors.Is(readErr, closeErr) {
+				return string(out), fmt.Errorf("read ended with %v, Close with %v: want the same error", readErr, closeErr)
+			}
+			return string(out), readErr
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := 0
+			ctx := WithObserver(context.Background(), func(*Cancelled) { observed++ })
+			mark := filepath.Join(t.TempDir(), "git-exited")
+			cmd := Command(ctx, Spec{Env: append(os.Environ(), "MARK="+mark)}, "-c", "alias.late="+lateHolder, "late")
+			cmd.waitDelay = 50 * time.Millisecond
+			type result struct {
+				out string
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				out, err := tc.run(cmd)
+				done <- result{out, err}
+			}()
+			var r result
+			select {
+			case r = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the run waited on output held open after git exited")
+			}
+			if !errors.Is(r.err, exec.ErrWaitDelay) {
+				t.Fatalf("err = %v, want exec.ErrWaitDelay", r.err)
+			}
+			var cancelled *Cancelled
+			if errors.As(r.err, &cancelled) || observed != 0 {
+				t.Fatalf("err = %v, observed %d: held output is not a cancel", r.err, observed)
+			}
+			if r.out != "early\n" {
+				t.Fatalf("output = %q, want what was written before the cut", r.out)
+			}
+		})
+	}
+}
+
+// A Stream read at the caller's own pace is not held output: the time a copy
+// waits for the caller to take what git wrote does not count toward waitDelay.
+func TestSlowStreamReaderIsNotHeldOutput(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	cmd := Command(context.Background(), Spec{}, "-c", "alias.say=!f() { echo early; echo late; }; f", "say")
+	cmd.waitDelay = time.Millisecond
+	r, err := cmd.Stream(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // git has written and exited; its output waits on this reader
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read = %v, want the whole output", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	if got := string(out); got != "early\nlate\n" {
+		t.Fatalf("output = %q, want both writes", got)
+	}
+}
+
 // A cancelled Stream's reader returns the cancel, not io.EOF: output cut
 // short by the kill never reads as complete.
 func TestCancelledStreamReadsTheCancel(t *testing.T) {

@@ -12,91 +12,95 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
-// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
-// upstream github.com/dolthub/dolt version. What changed, why, and what would
-// let the change be dropped are recorded in the patch ledger that
-// README.lit-fork.md at the root of this fork points to.
-
 package engine
 
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
-	fslock "github.com/promptctl/primitives/filelock"
+	filelocks "github.com/dolthub/file-locks"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 )
 
-// TestCreateDatabase_ReleasesLockOnEngineClose asserts that when embedded callers opt into
-// disable_singleton_cache, closing the SQL engine releases the underlying filesystem lock
-// for a newly created database so subsequent opens can proceed.
+// TestCreateDatabase_ReleasesLockOnEngineClose asserts that closing the SQL engine releases the filesystem lock
+// of a newly created database, so subsequent opens can proceed.
 func TestCreateDatabase_ReleasesLockOnEngineClose(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("skipping on windows due to differing file locking semantics")
 	}
 
-	ctx := context.Background()
-	root := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		params map[string]interface{}
+	}{
+		{"default", map[string]interface{}{}},
+		{"disable_singleton_cache", map[string]interface{}{dbfactory.DisableSingletonCacheParam: struct{}{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
 
-	fs, err := filesys.LocalFS.WithWorkingDir(root)
-	require.NoError(t, err)
+			fs, err := filesys.LocalFS.WithWorkingDir(root)
+			require.NoError(t, err)
 
-	cfg := config.NewMapConfig(map[string]string{
-		config.UserNameKey:  "test",
-		config.UserEmailKey: "test@example.com",
-	})
+			dbLoadParams := maps.Clone(tc.params)
+			dbLoadParams[dbfactory.FailOnJournalLockTimeoutParam] = struct{}{}
 
-	dbLoadParams := map[string]interface{}{
-		dbfactory.DisableSingletonCacheParam:    struct{}{},
-		dbfactory.FailOnJournalLockTimeoutParam: struct{}{},
+			home := t.TempDir()
+
+			rootEnv := env.LoadWithoutDB(ctx, func() (string, error) { return home, nil }, fs, doltdb.LocalDirDoltDB, "test")
+			rootEnv.DBLoadParams = maps.Clone(dbLoadParams)
+			rootEnv.Config.WriteableConfig().SetStrings(map[string]string{
+				config.UserNameKey:  "test",
+				config.UserEmailKey: "test@example.com",
+			})
+			mrEnv, err := env.MultiEnvForDirectory(ctx, fs, rootEnv)
+			require.NoError(t, err)
+
+			seCfg := &SqlEngineConfig{
+				ServerUser:      "root",
+				ServerHost:      "localhost",
+				Autocommit:      true,
+				DBLoadParams:    dbLoadParams,
+				EngineVariables: sqle.NewEngineVariables(),
+			}
+
+			se, err := NewSqlEngine(ctx, mrEnv, seCfg)
+			require.NoError(t, err)
+
+			sqlCtx, err := se.NewLocalContext(ctx)
+			require.NoError(t, err)
+
+			_, _, _, err = se.Query(sqlCtx, "CREATE DATABASE IF NOT EXISTS testdb")
+			require.NoError(t, err)
+
+			err = se.Close()
+			require.True(t, err == nil || errors.Is(err, context.Canceled), "unexpected close error: %v", err)
+
+			// If the DB is properly closed, we should be able to take the lock quickly.
+			lockPath := filepath.Join(root, "testdb", ".dolt", "noms", "LOCK")
+			_, err = os.Stat(lockPath)
+			require.NoError(t, err, "expected lock file to exist at %s", lockPath)
+
+			lck, err := filelocks.New(lockPath)
+			require.NoError(t, err)
+			err = lck.LockWithTimeout(25 * time.Millisecond)
+			require.NoError(t, err, "expected lock to be free after engine close (path=%s)", lockPath)
+			require.NoError(t, lck.Unlock())
+			require.NoError(t, lck.Close())
+		})
 	}
-
-	rootEnv := env.LoadWithoutDB(ctx, env.GetCurrentUserHomeDir, fs, doltdb.LocalDirDoltDB, "test")
-	rootEnv.DBLoadParams = map[string]interface{}{
-		dbfactory.DisableSingletonCacheParam:    struct{}{},
-		dbfactory.FailOnJournalLockTimeoutParam: struct{}{},
-	}
-	mrEnv, err := env.MultiEnvForDirectory(ctx, cfg, fs, "test", rootEnv)
-	require.NoError(t, err)
-
-	seCfg := &SqlEngineConfig{
-		ServerUser:   "root",
-		ServerHost:   "localhost",
-		Autocommit:   true,
-		DBLoadParams: dbLoadParams,
-	}
-
-	se, err := NewSqlEngine(ctx, mrEnv, seCfg)
-	require.NoError(t, err)
-
-	sqlCtx, err := se.NewLocalContext(ctx)
-	require.NoError(t, err)
-
-	_, _, _, err = se.Query(sqlCtx, "CREATE DATABASE IF NOT EXISTS testdb")
-	require.NoError(t, err)
-
-	err = se.Close()
-	require.True(t, err == nil || errors.Is(err, context.Canceled), "unexpected close error: %v", err)
-
-	// If the DB is properly closed, we should be able to take the lock quickly.
-	lockPath := filepath.Join(root, "testdb", ".dolt", "noms", "LOCK")
-	_, err = os.Stat(lockPath)
-	require.NoError(t, err, "expected lock file to exist at %s", lockPath)
-
-	lck := fslock.New(lockPath)
-	err = lck.LockWithTimeout(25 * time.Millisecond)
-	require.NoError(t, err, "expected lock to be free after engine close (path=%s)", lockPath)
-	require.NoError(t, lck.Unlock())
 }

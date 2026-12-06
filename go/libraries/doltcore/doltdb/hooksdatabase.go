@@ -16,8 +16,10 @@ package doltdb
 
 import (
 	"context"
+	"errors"
 	"sync"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/types"
@@ -26,8 +28,55 @@ import (
 type hooksDatabase struct {
 	datas.Database
 	db    *DoltDB
-	hooks []CommitHook
+	hooks *commitHooks
 	rsc   *ReplicationStatusController
+}
+
+// commitHooks is a concurrency-safe container for the CommitHooks registered on
+// a DoltDB. A single *commitHooks is shared by pointer across every
+// hooksDatabase value derived from the same DoltDB (hooksDatabase values are
+// copied freely as writes flow through the database). Guarding the hook slice
+// with a mutex lets hooks be registered via (*DoltDB).PrependCommitHooks while
+// other goroutines - the commit path and the cluster replication threads - read
+// them, without racing on the DoltDB's db field.
+type commitHooks struct {
+	mu    sync.RWMutex
+	hooks []CommitHook
+}
+
+func newCommitHooks() *commitHooks {
+	return &commitHooks{}
+}
+
+// prepend registers |hooks| at the front of the existing hooks.
+func (ch *commitHooks) prepend(hooks ...CommitHook) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	ch.hooks = append(append(make([]CommitHook, 0, len(hooks)+len(ch.hooks)), hooks...), ch.hooks...)
+}
+
+// close unregisters every hook and closes those that implement [CloseableCommitHook].
+func (ch *commitHooks) close() error {
+	ch.mu.Lock()
+	hooks := ch.hooks
+	ch.hooks = nil
+	ch.mu.Unlock()
+	var errs []error
+	for _, h := range hooks {
+		if c, ok := h.(CloseableCommitHook); ok {
+			errs = append(errs, c.Close())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// get returns a copy of the currently registered hooks.
+func (ch *commitHooks) get() []CommitHook {
+	ch.mu.RLock()
+	defer ch.mu.RUnlock()
+	toret := make([]CommitHook, len(ch.hooks))
+	copy(toret, ch.hooks)
+	return toret
 }
 
 // CommitHook is an abstraction for executing arbitrary commands after atomic database commits
@@ -41,6 +90,12 @@ type CommitHook interface {
 	Execute(ctx context.Context, ds datas.Dataset, db *DoltDB) (func(context.Context) error, error)
 	// ExecuteForWorkingSets returns whether or not the hook should be executed for working set updates
 	ExecuteForWorkingSets() bool
+	// ExecuteForReplicaWrite returns whether or not the hook should be executed
+	// for writes received through the remotesapi endpoint as a cluster standby
+	// replica. Hooks like auto GC and stats should return true, while replication
+	// hooks (cluster replication, push-on-write) should return false to avoid
+	// replication loops.
+	ExecuteForReplicaWrite() bool
 }
 
 // NotifyWaitFailedCommitHook is an optional interface that can be implemented by CommitHooks.
@@ -51,10 +106,12 @@ type NotifyWaitFailedCommitHook interface {
 	NotifyWaitFailed()
 }
 
-func (db hooksDatabase) SetCommitHooks(ctx context.Context, postHooks []CommitHook) hooksDatabase {
-	db.hooks = make([]CommitHook, len(postHooks))
-	copy(db.hooks, postHooks)
-	return db
+// CloseableCommitHook is an optional interface for a CommitHook that holds resources, such as an open remote
+// database. [DoltDB.Close] closes the hooks registered on it that implement it, so such a hook must be registered on
+// only one DoltDB.
+type CloseableCommitHook interface {
+	CommitHook
+	Close() error
 }
 
 func (db hooksDatabase) withReplicationStatusController(rsc *ReplicationStatusController) hooksDatabase {
@@ -63,22 +120,22 @@ func (db hooksDatabase) withReplicationStatusController(rsc *ReplicationStatusCo
 }
 
 func (db hooksDatabase) PostCommitHooks() []CommitHook {
-	toret := make([]CommitHook, len(db.hooks))
-	copy(toret, db.hooks)
-	return toret
+	return db.hooks.get()
 }
 
-func (db hooksDatabase) ExecuteCommitHooks(ctx context.Context, ds datas.Dataset, onlyWS bool) {
+func (db hooksDatabase) ExecuteCommitHooks(ctx context.Context, ds datas.Dataset, replicaWrite bool) {
+	hooks := db.hooks.get()
+	isWorkingSet := ref.IsWorkingSet(ds.ID())
 	var wg sync.WaitGroup
 	rsc := db.rsc
 	var ioff int
 	if rsc != nil {
 		ioff = len(rsc.Wait)
-		rsc.Wait = append(rsc.Wait, make([]func(context.Context) error, len(db.hooks))...)
-		rsc.NotifyWaitFailed = append(rsc.NotifyWaitFailed, make([]func(), len(db.hooks))...)
+		rsc.Wait = append(rsc.Wait, make([]func(context.Context) error, len(hooks))...)
+		rsc.NotifyWaitFailed = append(rsc.NotifyWaitFailed, make([]func(), len(hooks))...)
 	}
-	for il, hook := range db.hooks {
-		if !onlyWS || hook.ExecuteForWorkingSets() {
+	for il, hook := range hooks {
+		if (!isWorkingSet || hook.ExecuteForWorkingSets()) && (!replicaWrite || hook.ExecuteForReplicaWrite()) {
 			i := il
 			hook := hook
 			wg.Add(1)
@@ -114,24 +171,16 @@ func (db hooksDatabase) ExecuteCommitHooks(ctx context.Context, ds datas.Dataset
 	}
 }
 
-func (db hooksDatabase) CommitWithWorkingSet(
-	ctx context.Context,
-	commitDS, workingSetDS datas.Dataset,
-	val types.Value, workingSetSpec datas.WorkingSetSpec,
-	prevWsHash hash.Hash, opts datas.CommitOptions,
-) (datas.Dataset, datas.Dataset, error) {
-	commitDS, workingSetDS, err := db.Database.CommitWithWorkingSet(
-		ctx,
-		commitDS,
-		workingSetDS,
-		val,
-		workingSetSpec,
-		prevWsHash,
-		opts)
-	if err == nil {
-		db.ExecuteCommitHooks(ctx, commitDS, false)
+func (db hooksDatabase) CommitDatasets(ctx context.Context, updates []datas.DatasetUpdate) ([]datas.Dataset, error) {
+	datasets, err := db.Database.CommitDatasets(ctx, updates)
+	if err != nil {
+		return nil, err
 	}
-	return commitDS, workingSetDS, err
+
+	for _, ds := range datasets {
+		db.ExecuteCommitHooks(ctx, ds, false)
+	}
+	return datasets, nil
 }
 
 func (db hooksDatabase) Commit(ctx context.Context, ds datas.Dataset, v types.Value, opts datas.CommitOptions) (datas.Dataset, error) {
@@ -150,16 +199,16 @@ func (db hooksDatabase) WriteCommit(ctx context.Context, ds datas.Dataset, commi
 	return ds, err
 }
 
-func (db hooksDatabase) SetHead(ctx context.Context, ds datas.Dataset, newHeadAddr hash.Hash, ws string) (datas.Dataset, error) {
-	ds, err := db.Database.SetHead(ctx, ds, newHeadAddr, ws)
+func (db hooksDatabase) SetHead(ctx context.Context, ds datas.Dataset, newHeadAddr hash.Hash, ws string, preconditions ...datas.Precondition) (datas.Dataset, error) {
+	ds, err := db.Database.SetHead(ctx, ds, newHeadAddr, ws, preconditions...)
 	if err == nil {
 		db.ExecuteCommitHooks(ctx, ds, false)
 	}
 	return ds, err
 }
 
-func (db hooksDatabase) FastForward(ctx context.Context, ds datas.Dataset, newHeadAddr hash.Hash, workingSetPath string) (datas.Dataset, error) {
-	ds, err := db.Database.FastForward(ctx, ds, newHeadAddr, workingSetPath)
+func (db hooksDatabase) FastForward(ctx context.Context, ds datas.Dataset, newHeadAddr hash.Hash, workingSetPath string, allowDirtyWorking bool) (datas.Dataset, error) {
+	ds, err := db.Database.FastForward(ctx, ds, newHeadAddr, workingSetPath, allowDirtyWorking)
 	if err == nil {
 		db.ExecuteCommitHooks(ctx, ds, false)
 	}
@@ -177,7 +226,7 @@ func (db hooksDatabase) Delete(ctx context.Context, ds datas.Dataset, workingSet
 func (db hooksDatabase) UpdateWorkingSet(ctx context.Context, ds datas.Dataset, workingSet datas.WorkingSetSpec, prevHash hash.Hash) (datas.Dataset, error) {
 	ds, err := db.Database.UpdateWorkingSet(ctx, ds, workingSet, prevHash)
 	if err == nil {
-		db.ExecuteCommitHooks(ctx, ds, true)
+		db.ExecuteCommitHooks(ctx, ds, false)
 	}
 	return ds, err
 }

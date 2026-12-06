@@ -1,26 +1,52 @@
 #!/usr/bin/env bats
 load $BATS_TEST_DIRNAME/helper/common.bash
+load $BATS_TEST_DIRNAME/helper/remotesrv-common.bash
 
 remotesrv_pid=
 setup() {
     skiponwindows "tests are flaky on Windows"
+    setup_remotesrv_ports
     setup_common
     cd $BATS_TMPDIR
     mkdir remotes-$$
     mkdir remotes-$$/empty
     echo remotesrv log available here $BATS_TMPDIR/remotes-$$/remotesrv.log
-    remotesrv --http-port 1234 --dir ./remotes-$$ &> ./remotes-$$/remotesrv.log 3>&- &
-    remotesrv_pid=$!
     cd dolt-repo-$$
     mkdir "dolt-repo-clones"
 }
 
 teardown() {
+    if [ -n "$remotesrv_pid" ]; then
+        kill $remotesrv_pid
+        wait $remotesrv_pid || :
+        remotesrv_pid=""
+    fi
     teardown_common
-    kill $remotesrv_pid
-    wait $remotesrv_pid || :
-    remotesrv_pid=""
     rm -rf $BATS_TMPDIR/remotes-$$
+}
+
+# Spawn remotesrv for the current @test, optionally suppressing
+# advertisement of a feature so the legacy-RPC fallback path is
+# exercised. Pass "" to use the server's default features, or the
+# name of a Feature enum value (e.g. "FEATURE_STREAM_CHUNK_LOCATIONS")
+# to suppress it. This used to live in setup(), but to let paired
+# @tests flip feature advertisement via DOLT_REMOTESAPI_DISABLED_FEATURES
+# we spawn remotesrv per-test instead. Every @test in this file that
+# hits http://localhost:$REMOTESRV_GRPC_PORT must call setup_remotesrv at its top.
+setup_remotesrv() {
+    local disabled_features="$1"
+    if [ -n "$disabled_features" ]; then
+        export DOLT_REMOTESAPI_DISABLED_FEATURES="$disabled_features"
+    else
+        unset DOLT_REMOTESAPI_DISABLED_FEATURES
+    fi
+    # Spawn from $BATS_TMPDIR so the `--dir ./remotes-$$` relative
+    # path resolves the same way it did under the old setup(), then
+    # return to the caller's cwd.
+    pushd "$BATS_TMPDIR" > /dev/null
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --dir ./remotes-$$ &> ./remotes-$$/remotesrv.log 3>&- &
+    remotesrv_pid=$!
+    popd > /dev/null
 }
 
 @test "remotes-push-pull: pull also fetches" {
@@ -115,7 +141,8 @@ teardown() {
 }
 
 @test "remotes-push-pull: push and pull an unknown remote" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt push poop main
     [ "$status" -eq 1 ]
     [[ "$output" =~ "remote 'poop' not found" ]] || false
@@ -125,7 +152,8 @@ teardown() {
 }
 
 @test "remotes-push-pull: push with only one argument" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt push test-remote
     [ "$status" -eq 1 ]
     [[ "$output" =~ "fatal: The current branch main has no upstream branch." ]] || false
@@ -136,8 +164,9 @@ teardown() {
 }
 
 @test "remotes-push-pull: push without set-upstream works with autoSetUpRemote set to true" {
+    setup_remotesrv ""
     dolt config --local --add push.autoSetUpRemote true
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt push test-remote main
     [ "$status" -eq 0 ]
     [[ "$output" =~ "Uploading" ]] || false
@@ -147,8 +176,9 @@ teardown() {
     [[ "$output" =~ "Everything up-to-date" ]] || false
 }
 
-@test "remotes-push-pull: push and pull main branch from a remote" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+_do_push_and_pull_main_branch_from_remote_scenario() {
+    setup_remotesrv "$1"
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt push --set-upstream test-remote main
     [ "$status" -eq 0 ]
     [ -d "$BATS_TMPDIR/remotes-$$/test-org/test-repo" ]
@@ -157,8 +187,17 @@ teardown() {
     [[ "$output" =~ "Everything up-to-date" ]] || false
 }
 
+@test "remotes-push-pull: push and pull main branch from a remote, new RPC" {
+    _do_push_and_pull_main_branch_from_remote_scenario ""
+}
+
+@test "remotes-push-pull: push and pull main branch from a remote, legacy RPC" {
+    _do_push_and_pull_main_branch_from_remote_scenario "FEATURE_STREAM_CHUNK_LOCATIONS"
+}
+
 @test "remotes-push-pull: push and pull non-main branch from remote" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt checkout -b test-branch
     run dolt push --set-upstream test-remote test-branch
     [ "$status" -eq 0 ]
@@ -167,8 +206,9 @@ teardown() {
     [[ "$output" =~ "Everything up-to-date" ]] || false
 }
 
-@test "remotes-push-pull: pull with explicit remote and branch" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+_do_pull_with_explicit_remote_and_branch_scenario() {
+    setup_remotesrv "$1"
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt checkout -b test-branch
     dolt sql -q "create table t1(c0 varchar(100));"
     dolt add .
@@ -207,8 +247,17 @@ teardown() {
     [[ "$output" =~ "table with same name 't1' added in 2 commits can't be merged" ]] || false
 }
 
+@test "remotes-push-pull: pull with explicit remote and branch, new RPC" {
+    _do_pull_with_explicit_remote_and_branch_scenario ""
+}
+
+@test "remotes-push-pull: pull with explicit remote and branch, legacy RPC" {
+    _do_pull_with_explicit_remote_and_branch_scenario "FEATURE_STREAM_CHUNK_LOCATIONS"
+}
+
 @test "remotes-push-pull: push and pull from non-main branch and use --set-upstream" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt checkout -b test-branch
     run dolt push --set-upstream test-remote test-branch
     [ "$status" -eq 0 ]
@@ -221,7 +270,8 @@ teardown() {
 }
 
 @test "remotes-push-pull: push output" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt checkout -b test-branch
     dolt sql -q "create table test (pk int, c1 int, primary key(pk))"
     dolt add .
@@ -232,7 +282,8 @@ teardown() {
 }
 
 @test "remotes-push-pull: push and pull with docs from remote" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     echo "license-text" > LICENSE.md
     dolt docs upload LICENSE.md LICENSE.md
     echo "readme-text" > README.md
@@ -241,7 +292,7 @@ teardown() {
     dolt commit -m "test doc commit"
     dolt push test-remote main
     cd "dolt-repo-clones"
-    run dolt clone http://localhost:50051/test-org/test-repo
+    run dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     [ "$status" -eq 0 ]
 
     cd test-repo
@@ -269,7 +320,8 @@ teardown() {
 }
 
 @test "remotes-push-pull: push and pull tags to/from remote" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt sql <<SQL
 CREATE TABLE test (pk int PRIMARY KEY);
 INSERT INTO  test VALUES (1),(2),(3);
@@ -277,7 +329,7 @@ SQL
     dolt add . && dolt commit -m "added table test"
     dolt push test-remote main
     cd "dolt-repo-clones"
-    run dolt clone http://localhost:50051/test-org/test-repo
+    run dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     [ "$status" -eq 0 ]
 
     cd ../
@@ -292,8 +344,31 @@ SQL
     [[ "$output" =~ "v1" ]] || false
 }
 
+@test "remotes-push-pull: delete a tag on the remote" {
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
+    dolt commit --allow-empty -m "commit to tag"
+    dolt tag v1
+    dolt tag v2
+    dolt push test-remote main v1 v2
+
+    run dolt push test-remote :refs/tags/v1
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "- [deleted]             v1" ]] || false
+
+    cd "dolt-repo-clones"
+    run dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
+    [ "$status" -eq 0 ]
+    cd test-repo
+    run dolt tag
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "v1" ]] || false
+    [[ "$output" =~ "v2" ]] || false
+}
+
 @test "remotes-push-pull: tags are fetched when pulling" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt sql <<SQL
 CREATE TABLE test (pk int PRIMARY KEY);
 INSERT INTO  test VALUES (1),(2),(3);
@@ -301,7 +376,7 @@ SQL
     dolt add . && dolt commit -m "added table test"
     dolt push test-remote main
     cd "dolt-repo-clones"
-    run dolt clone http://localhost:50051/test-org/test-repo
+    run dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     [ "$status" -eq 0 ]
 
      cd ../
@@ -326,10 +401,11 @@ SQL
 }
 
 @test "remotes-push-pull: try to push a remote that is behind tip" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt push test-remote main
     cd dolt-repo-clones
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd ..
     dolt sql <<SQL
 CREATE TABLE test (
@@ -353,7 +429,8 @@ SQL
 }
 
 @test "remotes-push-pull: dolt_pull() with divergent head" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt push test-remote main
     dolt sql <<SQL
 CREATE TABLE test (
@@ -371,7 +448,7 @@ SQL
     dolt push test-remote main
 
     cd "dolt-repo-clones"
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd ..
 
     dolt commit --amend -m 'new message'
@@ -390,7 +467,8 @@ SQL
 }
 
 @test "remotes-push-pull: dolt pull onto a dirty working set fails" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt sql <<SQL
 CREATE TABLE test (
   pk BIGINT NOT NULL COMMENT 'tag:0',
@@ -406,7 +484,7 @@ SQL
     dolt commit -m "created table"
     dolt push test-remote main
     cd "dolt-repo-clones"
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd ..
     dolt sql -q "insert into test values (0, 0, 0, 0, 0, 0)"
     dolt add test
@@ -420,11 +498,12 @@ SQL
 }
 
 @test "remotes-push-pull: force push to main" {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt push test-remote main
 
     cd "dolt-repo-clones"
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd ..
 
     dolt sql <<SQL
@@ -487,7 +566,8 @@ SQL
 }
 
 @test "remotes-push-pull: push not specifying a branch throws error on default remote" {
-    dolt remote add origin http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add origin http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt remote -v
     [[ "$output" =~  origin ]] || false
     run dolt push origin
@@ -496,8 +576,9 @@ SQL
 }
 
 @test "remotes-push-pull: push not specifying a branch create new remote branch without setting upstream on non-default remote" {
-    dolt remote add origin http://localhost:50051/test-org/test-repo
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add origin http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt remote -v
     [[ "$output" =~  origin ]] || false
     [[ "$output" =~  test-remote ]] || false
@@ -510,8 +591,9 @@ SQL
 }
 
 @test "remotes-push-pull: push not specifying a branch creates new remote branch and sets upstream on non-default remote when -u is used" {
-    dolt remote add origin http://localhost:50051/test-org/test-repo
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add origin http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt remote -v
     [[ "$output" =~  origin ]] || false
     [[ "$output" =~  test-remote ]] || false
@@ -532,7 +614,8 @@ SQL
 }
 
 @test "remotes-push-pull: push --all with no remote or refspec specified" {
-    dolt remote add origin http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add origin http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     run dolt remote -v
     [[ "$output" =~  origin ]] || false
 
@@ -578,7 +661,8 @@ SQL
     dolt commit -am "add 3s"
     run dolt push --all -u origin   # should set upstream for all branches
     [ "$status" -eq 0 ]
-    [[ "$output" =~ " * [new branch]          branch1 -> branch1" ]] || false
+    [[ "$output" =~ "branch1 -> branch1" ]] || false
+    [[ "$output" =~ " * [new branch]          branch2 -> branch2" ]] || false
     [[ "$output" =~ "branch 'branch1' set up to track 'origin/branch1'." ]] || false
     [[ "$output" =~ "branch 'branch2' set up to track 'origin/branch2'." ]] || false
 }
@@ -687,13 +771,14 @@ SQL
 }
 
 @test "remotes-push-pull: push set upstream succeeds even if up to date" {
-    dolt remote add origin http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add origin http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt push origin main
     dolt checkout -b feature
     dolt push --set-upstream origin feature
 
     cd dolt-repo-clones
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd test-repo
     dolt checkout -b feature
     run dolt push
@@ -771,11 +856,12 @@ SQL
 }
 
 @test "remotes-push-pull: validate that a config is needed for a pull." {
-    dolt remote add test-remote http://localhost:50051/test-org/test-repo
+    setup_remotesrv ""
+    dolt remote add test-remote http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     dolt push test-remote main
     dolt fetch test-remote
     cd "dolt-repo-clones"
-    dolt clone http://localhost:50051/test-org/test-repo
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo
     cd ..
     dolt sql <<SQL
 CREATE TABLE test (

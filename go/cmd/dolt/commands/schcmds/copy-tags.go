@@ -31,8 +31,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
-	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/hash"
 )
 
 var copyTagsDocs = cli.CommandDocumentationContent{
@@ -272,39 +272,40 @@ func doltCommitUpdatedTags(ctx *sql.Context, tableResolver doltdb.TableResolver,
 	workingSet = workingSet.WithWorkingRoot(workingRoot)
 	workingSet = workingSet.WithStagedRoot(workingRoot)
 
-	email, err := dEnv.Config.GetString(config.UserEmailKey)
-	if err != nil {
-		return err
-	}
-
-	name, err := dEnv.Config.GetString(config.UserNameKey)
-	if err != nil {
-		return err
-	}
-
 	doltDB := dEnv.DoltDB(ctx)
-	pendingCommit, err := actions.GetCommitStaged(ctx, tableResolver, roots, workingSet, nil, doltDB, actions.CommitStagedProps{
-		Name:    name,
-		Email:   email,
-		Message: "Syncing column tags from " + fromBranchName + " branch",
-	})
+	commitStagedProps, _, err := dsess.NewCommitStagedProps(ctx, "Syncing column tags from "+fromBranchName+" branch")
 	if err != nil {
 		return err
 	}
 
-	headRef, err := dEnv.RepoStateReader().CWBHeadRef(ctx)
+	pendingCommit, err := actions.GetCommitStaged(ctx, tableResolver, roots, workingSet, nil, hash.Hash{}, doltDB, commitStagedProps)
 	if err != nil {
 		return err
 	}
+
 	prevHash, err := workingSet.HashOf()
 	if err != nil {
 		return err
 	}
 
-	_, err = doltDB.CommitWithWorkingSet(ctx, headRef, workingSet.Ref(), pendingCommit, workingSet, prevHash, &datas.WorkingSetMeta{
-		Name:  name,
-		Email: email,
-	}, nil)
+	headRef, err := workingSet.Ref().ToHeadRef()
+	if err != nil {
+		return err
+	}
+	_, err = doltDB.CommitHeadUpdates(ctx, []doltdb.HeadUpdate{doltdb.WorkingSetUpdate{
+		WorkingSet: workingSet,
+		PrevHash:   prevHash,
+		Meta: &datas.WorkingSetMeta{
+			Name:  commitStagedProps.Committer.Name,
+			Email: commitStagedProps.Committer.Email,
+		},
+	}, doltdb.BranchHeadUpdate{
+		HeadRef:       headRef,
+		Root:          pendingCommit.Roots.Staged,
+		CommitOptions: pendingCommit.CommitOptions,
+		WorkingSetRef: workingSet.Ref(),
+		PrevWsHash:    prevHash,
+	}}, nil)
 	return err
 }
 
@@ -338,38 +339,13 @@ func updateRootWithNewColumnTag(ctx context.Context, root doltdb.RootValue, tabl
 		return nil, err
 	}
 
-	if _, ok := sch.GetAllCols().GetByName(columnName); !ok {
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
 		// If a matching column doesn't exist on the target table, just skip it
 		return root, nil
 	}
 
-	// Update the column tag in the schema
-	updatedSchema, err := updateColumnTag(sch, columnName, tag)
-	if err != nil {
-		return nil, err
-	}
-
-	// Push the updated table schema to a new root
-	return updateTableSchema(ctx, root, tableName, updatedSchema)
-}
-
-// updateTableSchema returns a new RootValue, based on |root|, where |tableName| has been updated to have schema |sch|.
-func updateTableSchema(ctx context.Context, root doltdb.RootValue, tableName string, sch schema.Schema) (doltdb.RootValue, error) {
-	// Put the updated table schemas
-	tbl, ok, err := root.GetTable(ctx, doltdb.TableName{Name: tableName})
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("table %s not found", tableName)
-	}
-
-	tbl, err = tbl.UpdateSchema(ctx, sch)
-	if err != nil {
-		return nil, err
-	}
-
-	return root.PutTable(ctx, doltdb.TableName{Name: tableName}, tbl)
+	return doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tableName}, map[uint64]uint64{col.Tag: tag})
 }
 
 // tagMapping is a map of column tags to the table and column name that uses that tag.

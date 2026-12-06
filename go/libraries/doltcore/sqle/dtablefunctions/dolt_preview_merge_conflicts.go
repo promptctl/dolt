@@ -21,6 +21,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
@@ -51,7 +52,6 @@ type PreviewMergeConflictsTableFunction struct {
 	baseSch         schema.Schema
 	ourSch          schema.Schema
 	theirSch        schema.Schema
-	ctx             *sql.Context
 	tblName         doltdb.TableName
 	sqlSch          sql.PrimaryKeySchema
 }
@@ -59,11 +59,10 @@ type PreviewMergeConflictsTableFunction struct {
 // NewInstance creates a new instance of TableFunction interface
 func (pm *PreviewMergeConflictsTableFunction) NewInstance(ctx *sql.Context, db sql.Database, expressions []sql.Expression) (sql.Node, error) {
 	newInstance := &PreviewMergeConflictsTableFunction{
-		ctx:      ctx,
 		database: db,
 	}
 
-	node, err := newInstance.WithExpressions(expressions...)
+	node, err := newInstance.WithExpressions(ctx, expressions...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +71,7 @@ func (pm *PreviewMergeConflictsTableFunction) NewInstance(ctx *sql.Context, db s
 }
 
 func (pm *PreviewMergeConflictsTableFunction) DataLength(ctx *sql.Context) (uint64, error) {
-	numBytesPerRow := schema.SchemaAvgLength(pm.Schema())
+	numBytesPerRow := schema.SchemaAvgLength(pm.Schema(ctx))
 	numRows, _, err := pm.RowCount(ctx)
 	if err != nil {
 		return 0, err
@@ -123,13 +122,13 @@ func (pm *PreviewMergeConflictsTableFunction) String() string {
 //   - our_diff_type, their_diff_type: Indicates the type of change for our and their columns respectively ("added", "modified", "removed").
 //   - base_cardinality, our_cardinality, their_cardinality: Additional columns for keyless tables only, indicating the number of occurrences of the conflicting row in the base, our, and their branches.
 //   - dolt_conflict_id: Unique identifier for the conflict, derived from the key and the right-side commit hash.
-func (pm *PreviewMergeConflictsTableFunction) Schema() sql.Schema {
+func (pm *PreviewMergeConflictsTableFunction) Schema(ctx *sql.Context) sql.Schema {
 	if !pm.Resolved() {
 		return nil
 	}
 	// Lazy schema generation - generate schema on first access
 	if pm.sqlSch.Schema == nil {
-		err := pm.generateSchema(pm.ctx)
+		err := pm.generateSchema(ctx)
 		if err != nil {
 			// Schema generation failed, but we can't return an error from Schema()
 			// This will surface the error when RowIter() is called
@@ -146,7 +145,7 @@ func (pm *PreviewMergeConflictsTableFunction) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (pm *PreviewMergeConflictsTableFunction) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (pm *PreviewMergeConflictsTableFunction) WithChildren(ctx *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) != 0 {
 		return nil, fmt.Errorf("unexpected children")
 	}
@@ -155,11 +154,11 @@ func (pm *PreviewMergeConflictsTableFunction) WithChildren(children ...sql.Node)
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (pm *PreviewMergeConflictsTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
-	if !types.IsText(pm.tableNameExpr.Type()) {
-		return ExpressionIsDeferred(pm.tableNameExpr)
+	if !types.IsText(pm.tableNameExpr.Type(ctx)) {
+		return ExpressionIsDeferred(ctx, pm.tableNameExpr)
 	}
 
-	tableNameVal, err := pm.tableNameExpr.Eval(pm.ctx, nil)
+	tableNameVal, err := pm.tableNameExpr.Eval(ctx, nil)
 	if err != nil {
 		return false
 	}
@@ -171,7 +170,8 @@ func (pm *PreviewMergeConflictsTableFunction) CheckAuth(ctx *sql.Context, opChec
 		return false
 	}
 
-	subject := sql.PrivilegeCheckSubject{Database: pm.database.Name(), Table: tableName}
+	baseDB := plan.CheckPrivilegeNameForDatabase(pm.database)
+	subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tableName}
 	// TODO: Add tests for privilege checking
 	return opChecker.UserHasPrivileges(ctx, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 }
@@ -182,7 +182,7 @@ func (pm *PreviewMergeConflictsTableFunction) Expressions() []sql.Expression {
 }
 
 // WithExpressions implements the sql.Expressioner interface.
-func (pm *PreviewMergeConflictsTableFunction) WithExpressions(exprs ...sql.Expression) (sql.Node, error) {
+func (pm *PreviewMergeConflictsTableFunction) WithExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
 	if len(exprs) != 3 {
 		return nil, sql.ErrInvalidArgumentNumber.New(pm.Name(), "3", len(exprs))
 	}
@@ -195,6 +195,9 @@ func (pm *PreviewMergeConflictsTableFunction) WithExpressions(exprs ...sql.Expre
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
+		}
 	}
 
 	newPmcs := *pm
@@ -203,13 +206,13 @@ func (pm *PreviewMergeConflictsTableFunction) WithExpressions(exprs ...sql.Expre
 	newPmcs.tableNameExpr = exprs[2]
 
 	// validate the expressions
-	if !types.IsText(newPmcs.leftBranchExpr.Type()) && !expression.IsBindVar(newPmcs.leftBranchExpr) {
+	if !types.IsText(newPmcs.leftBranchExpr.Type(ctx)) && !expression.IsBindVar(newPmcs.leftBranchExpr) {
 		return nil, sql.ErrInvalidArgumentDetails.New(newPmcs.Name(), newPmcs.leftBranchExpr.String())
 	}
-	if !types.IsText(newPmcs.rightBranchExpr.Type()) && !expression.IsBindVar(newPmcs.rightBranchExpr) {
+	if !types.IsText(newPmcs.rightBranchExpr.Type(ctx)) && !expression.IsBindVar(newPmcs.rightBranchExpr) {
 		return nil, sql.ErrInvalidArgumentDetails.New(newPmcs.Name(), newPmcs.rightBranchExpr.String())
 	}
-	if !types.IsText(newPmcs.tableNameExpr.Type()) && !expression.IsBindVar(newPmcs.tableNameExpr) {
+	if !types.IsText(newPmcs.tableNameExpr.Type(ctx)) && !expression.IsBindVar(newPmcs.tableNameExpr) {
 		return nil, sql.ErrInvalidArgumentDetails.New(newPmcs.Name(), newPmcs.tableNameExpr.String())
 	}
 
@@ -231,7 +234,7 @@ func (pm *PreviewMergeConflictsTableFunction) generateSchema(ctx *sql.Context) e
 		return fmt.Errorf("unexpected database type: %T", pm.database)
 	}
 
-	leftBranchVal, rightBranchVal, tableName, err := pm.evaluateArguments()
+	leftBranchVal, rightBranchVal, tableName, err := pm.evaluateArguments(ctx)
 	if err != nil {
 		return err
 	}
@@ -265,7 +268,7 @@ func (pm *PreviewMergeConflictsTableFunction) generateSchema(ctx *sql.Context) e
 		return err
 	}
 
-	sqlSch, err := sqlutil.FromDoltSchema(sqledb.Name(), pm.Name(), confSch)
+	sqlSch, err := sqlutil.FromDoltSchema(ctx, sqledb.Name(), pm.Name(), confSch)
 	if err != nil {
 		return err
 	}
@@ -372,7 +375,16 @@ func getConflictSchemasFromRoots(ctx *sql.Context, tblName doltdb.TableName, lef
 		return nil, nil, nil, err
 	}
 
-	return applySchemaFallbacks(schemas.our, schemas.their, schemas.base, ourOk, theirOk, baseOk)
+	baseSch, ourSch, theirSch, err := applySchemaFallbacks(schemas.our, schemas.their, schemas.base, ourOk, theirOk, baseOk)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if baseOk && theirOk {
+		if baseSch, err = doltdb.ConflictBaseSchema(baseSch, theirSch); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return baseSch, ourSch, theirSch, nil
 }
 
 type extractedSchemas struct {
@@ -407,7 +419,7 @@ func extractSchemas(ctx *sql.Context, ourTbl *doltdb.Table, ourOk bool, theirTbl
 	return schemas, nil
 }
 
-func applySchemaFallbacks(ourSch, theirSch, baseSch schema.Schema, ourOk, theirOk, baseOk bool) (schema.Schema, schema.Schema, schema.Schema, error) {
+func applySchemaFallbacks(ourSch, theirSch, baseSch schema.Schema, ourOk, theirOk, baseOk bool) (base, ours, theirs schema.Schema, err error) {
 	if !theirOk {
 		if ourOk {
 			theirSch = ourSch
@@ -431,7 +443,7 @@ func applySchemaFallbacks(ourSch, theirSch, baseSch schema.Schema, ourOk, theirO
 		return nil, nil, nil, fmt.Errorf("expected our schema to equal their schema since the table did not exist in the ancestor")
 	}
 
-	return ourSch, theirSch, baseSch, nil
+	return baseSch, ourSch, theirSch, nil
 }
 
 // RowIter implements the sql.Node interface
@@ -441,7 +453,7 @@ func (pm *PreviewMergeConflictsTableFunction) RowIter(ctx *sql.Context, row sql.
 		return nil, err
 	}
 
-	merger, err := merge.NewMerger(pm.rootInfo.leftRoot, pm.rootInfo.rightRoot, pm.rootInfo.baseRoot, pm.rootInfo.rightCm, pm.rootInfo.ancCm, pm.rootInfo.leftRoot.VRW(), pm.rootInfo.leftRoot.NodeStore())
+	merger, err := merge.NewMerger(ctx, pm.rootInfo.leftRoot, pm.rootInfo.rightRoot, pm.rootInfo.baseRoot, pm.rootInfo.rightCm, pm.rootInfo.ancCm, pm.rootInfo.leftRoot.VRW(), pm.rootInfo.leftRoot.NodeStore())
 	if err != nil {
 		return nil, err
 	}
@@ -499,15 +511,16 @@ func (pm *PreviewMergeConflictsTableFunction) RowIter(ctx *sql.Context, row sql.
 		return nil, err
 	}
 
-	baseHash, err := pm.rootInfo.ancCm.HashOf()
+	// The merger's ancestor is rekeyed when both sides changed the table's primary key the same way.
+	baseHash, err := merger.Ancestor().HashOf()
 	if err != nil {
 		return nil, err
 	}
 
-	cds := dtables.GetConflictDescriptors(pm.baseSch, pm.ourSch, pm.theirSch, pm.rootInfo.baseRoot.NodeStore())
+	cds := dtables.GetConflictDescriptors(ctx, pm.baseSch, pm.ourSch, pm.theirSch, pm.rootInfo.baseRoot.NodeStore())
 	offsets := dtables.GetConflictOffsets(keyless, cds)
 
-	valueMerger := tm.GetNewValueMerger(mergeSch, leftRows)
+	valueMerger := tm.GetNewValueMerger(ctx, mergeSch, leftRows)
 
 	differ, err := tree.NewThreeWayDiffer(
 		ctx,
@@ -516,6 +529,7 @@ func (pm *PreviewMergeConflictsTableFunction) RowIter(ctx *sql.Context, row sql.
 		rightRows.Tuples(),
 		ancRows.Tuples(),
 		valueMerger.TryMerge,
+		nil,
 		keyless,
 		diffInfo,
 		leftRows.Tuples().Order,
@@ -526,6 +540,7 @@ func (pm *PreviewMergeConflictsTableFunction) RowIter(ctx *sql.Context, row sql.
 
 	return &previewMergeConflictsTableFunctionRowIter{
 		itr:          differ,
+		cellChecker:  tm.NewVirtualBaseConflictChecker(valueMerger, ancRows),
 		tblName:      pm.tblName,
 		vrw:          pm.rootInfo.leftRoot.VRW(),
 		ns:           leftRows.NodeStore(),
@@ -542,18 +557,18 @@ func (pm *PreviewMergeConflictsTableFunction) RowIter(ctx *sql.Context, row sql.
 // evaluateArguments returns leftBranchVal amd rightBranchVal.
 // It evaluates the argument expressions to turn them into values this PreviewMergeConflictsTableFunction
 // can use. Note that this method only evals the expressions, and doesn't validate the values.
-func (pm *PreviewMergeConflictsTableFunction) evaluateArguments() (interface{}, interface{}, string, error) {
-	leftBranchVal, err := pm.leftBranchExpr.Eval(pm.ctx, nil)
+func (pm *PreviewMergeConflictsTableFunction) evaluateArguments(ctx *sql.Context) (interface{}, interface{}, string, error) {
+	leftBranchVal, err := pm.leftBranchExpr.Eval(ctx, nil)
 	if err != nil {
 		return nil, nil, "", err
 	}
 
-	rightBranchVal, err := pm.rightBranchExpr.Eval(pm.ctx, nil)
+	rightBranchVal, err := pm.rightBranchExpr.Eval(ctx, nil)
 	if err != nil {
 		return nil, nil, "", err
 	}
 
-	tableNameVal, err := pm.tableNameExpr.Eval(pm.ctx, nil)
+	tableNameVal, err := pm.tableNameExpr.Eval(ctx, nil)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -581,6 +596,7 @@ type previewMergeConflictsTableFunctionRowIter struct {
 	vrw          dtypes.ValueReadWriter
 	ns           tree.NodeStore
 	itr          *tree.ThreeWayDiffer[val.Tuple, *val.TupleDesc]
+	cellChecker  merge.VirtualBaseConflictChecker
 	tblName      doltdb.TableName
 	ourRows      prolly.Map
 	theirRows    prolly.Map
@@ -626,6 +642,9 @@ func (itr *previewMergeConflictsTableFunctionRowIter) nextConflictVals(ctx *sql.
 	for {
 		ca, err := itr.itr.Next(ctx)
 		if err != nil {
+			return dtables.ConflictVal{}, err
+		}
+		if ca, err = itr.cellChecker.Check(ctx, ca); err != nil {
 			return dtables.ConflictVal{}, err
 		}
 		isConflict := ca.Op == tree.DiffOpDivergentModifyConflict || ca.Op == tree.DiffOpDivergentDeleteConflict
@@ -685,7 +704,6 @@ func (itr *previewMergeConflictsTableFunctionRowIter) loadTableMaps(ctx *sql.Con
 		if err != nil {
 			return err
 		}
-
 		var idx durable.Index
 		if !ok {
 			idx, err = durable.NewEmptyPrimaryIndex(ctx, itr.vrw, itr.ns, itr.ourSch)

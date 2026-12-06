@@ -1,4 +1,4 @@
-load helper/query-server-common
+source "${BASH_SOURCE[0]%/*}/query-server-common.bash"
 
 SKIP_SERVER_TESTS=$(cat <<-EOM
 ~sql-spatial-types.bats~
@@ -66,6 +66,7 @@ SKIP_SERVER_TESTS=$(cat <<-EOM
 ~export-tables.bats~
 ~filter-branch.bats~
 ~arg-parsing.bats~
+~directory-flag.bats~
 ~dump.bats~
 ~rename-tables.bats~
 ~drop-create.bats~
@@ -123,8 +124,6 @@ SKIP_SERVER_TESTS=$(cat <<-EOM
 ~doltpy.bats~
 ~sql-batch.bats~
 ~send-metrics.bats~
-~commit.bats~
-~sql-commit.bats~
 ~reset.bats~
 ~sql-reset.bats~
 ~sql-checkout.bats~
@@ -140,11 +139,14 @@ SKIP_SERVER_TESTS=$(cat <<-EOM
 ~import-no-header-psv.bats~
 ~admin-conjoin.bats~
 ~admin-archive-inspect.bats~
+~admin-set-ref.bats~
 ~nonlocal.bats~
 ~branch-activity.bats~
 ~mutual-tls-auth.bats~
 ~requires-repo.bats~
 ~commit_verification.bats~
+~docker-entrypoint.bats~
+~tzdata.bats~
 EOM
 )
 

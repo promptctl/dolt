@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file is not part of upstream
+// github.com/dolthub/dolt; it was added in 2026 by Brandon Fryslie for the
+// links-issue-tracker (`lit`) project. What it adds, why, and what would let
+// it be dropped are recorded in the patch ledger that README.lit-fork.md at
+// the root of this fork points to.
+
 package sqle
 
 import (
@@ -21,9 +27,10 @@ import (
 )
 
 func TestGitRemoteDialerCarriesTheCacheBaseNamedForItsRoot(t *testing.T) {
-	p := (&DoltDatabaseProvider{}).WithGitCacheBaseFor(func(root string) string { return "/short/" + root })
+	p := &DoltDatabaseProvider{}
+	p.SetGitCacheBaseFor(func(root string) string { return "/short/" + root })
 
-	d := p.gitRemoteDialer("db")
+	d := p.gitRemoteDialer(nil, "db")
 	root, ok := d.GitCacheRoot()
 	require.True(t, ok)
 	require.Equal(t, "db", root)
@@ -33,7 +40,7 @@ func TestGitRemoteDialerCarriesTheCacheBaseNamedForItsRoot(t *testing.T) {
 }
 
 func TestGitRemoteDialerWithoutACacheBaseKeepsTheCacheUnderTheRoot(t *testing.T) {
-	d := (&DoltDatabaseProvider{}).gitRemoteDialer("db")
+	d := (&DoltDatabaseProvider{}).gitRemoteDialer(nil, "db")
 	_, ok := d.GitCacheBase()
 	require.False(t, ok)
 }

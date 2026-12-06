@@ -22,11 +22,29 @@ package blobstore
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
 // DoltDataRef is the default remote ref backing a git-object-db dolt blobstore.
 const DoltDataRef = "refs/dolt/data"
+
+// DefaultInfoBranch is the default short branch name for the visible info branch
+// that indicates a repository is being used as a Dolt remote.
+const DefaultInfoBranch = "__dolt_remote_info__"
+
+// InfoBranchEnvVar is the environment variable that overrides the info branch name.
+// Set to an empty string to disable the info branch entirely.
+const InfoBranchEnvVar = "DOLT_REMOTE_INFO_BRANCH"
+
+// ResolveInfoBranch returns the info branch name from the environment, falling
+// back to the provided default. An empty return value means "disabled".
+func ResolveInfoBranch(defaultBranch string) string {
+	if v, ok := os.LookupEnv(InfoBranchEnvVar); ok {
+		return strings.TrimSpace(v)
+	}
+	return defaultBranch
+}
 
 func trimRefsPrefix(ref string) string {
 	return strings.TrimPrefix(ref, "refs/")
@@ -39,27 +57,8 @@ func RemoteTrackingRef(remoteName, remoteRef, uuid string) string {
 	return fmt.Sprintf("refs/dolt/remotes/%s/%s/%s", remoteName, trimRefsPrefix(remoteRef), uuid)
 }
 
-// LastKnownRemoteRef returns the ref every GitBlobstore instance on a remote
-// publishes its view of that remote to when it closes. It is the durable
-// counterpart of the UUID-owned tracking refs: one per remote, outliving every
-// instance, so the cache holds one snapshot per remote — the one the last
-// instance to close saw — and nothing older. Every close publishes, so an
-// instance that closes after a later-synced one moves the ref back to an
-// earlier state; the next fetch then negotiates from that state and downloads
-// the difference again. Which of two states is later cannot be read off the
-// commits, because the blobstore severs its history chain periodically
-// (maxParentedCommits).
-//
-// It lives outside refs/dolt/remotes/ because git cannot hold a ref at a path
-// that other refs sit beneath, and RemoteTrackingRef puts every instance's ref
-// beneath refs/dolt/remotes/<remote>/<ref>/.
-func LastKnownRemoteRef(remoteName, remoteRef string) string {
-	return fmt.Sprintf("refs/dolt/last-known/%s/%s", remoteName, trimRefsPrefix(remoteRef))
-}
-
 // OwnedLocalRef returns a UUID-owned local ref for a GitBlobstore instance.
-//
-// Close deletes it. One survives only if its instance is never closed.
+// The instance's Teardown deletes it.
 func OwnedLocalRef(remoteName, remoteRef, uuid string) string {
 	return fmt.Sprintf("refs/dolt/blobstore/%s/%s/%s", remoteName, trimRefsPrefix(remoteRef), uuid)
 }

@@ -30,11 +30,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
-	fslock "github.com/promptctl/primitives/filelock"
+	filelocks "github.com/dolthub/file-locks"
 
-	"github.com/dolthub/dolt/go/libraries/utils/earl"
+	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
+	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
 	"github.com/dolthub/dolt/go/libraries/utils/gitcmd"
 	"github.com/dolthub/dolt/go/store/blobstore"
@@ -42,30 +46,37 @@ import (
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
+	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
 const (
-	// GitCacheRootParam is the absolute path to the local Dolt repository root (the directory that contains `.dolt/`).
-	// Required for git remotes. GitRemoteFactory stores its local cache repo under:
-	// `<git_cache_root>/.dolt/git-remote-cache/<sha256(remoteURL|remoteRef)>/repo.git`.
+	// GitCacheRootParam is the directory that holds the per-remote local cache
+	// repositories, used as given: <git_cache_root>/<hash>/repo.git. Callers choose
+	// the layout: the Dolt CLI passes <repoRoot>/.dolt/git-remote-cache (see
+	// GitRemoteCacheDirName), while other embedders can pass any directory.
 	GitCacheRootParam = "git_cache_root"
-	// GitCacheBaseParam, when present, is the absolute directory GitRemoteFactory keeps its cache
-	// repos in, as `<git_cache_base>/<sha256(remoteURL|remoteRef)>/repo.git`, in place of
-	// `<git_cache_root>/.dolt/git-remote-cache`. An embedder sets it to keep the cache at a path
-	// whose length does not grow with the repository's depth: git refuses a GIT_DIR longer than
-	// PATH_MAX-40, which on Windows is 220 characters.
-	GitCacheBaseParam    = "git_cache_base"
-	GitRefParam          = "git_ref"
-	GitRemoteNameParam   = "git_remote_name"
-	defaultGitRef        = "refs/dolt/data"
-	defaultGitRemoteName = "origin"
+	// GitRemoteCacheDirName is the conventional directory, under a Dolt repository's
+	// `.dolt/`, that the Dolt CLI uses for git remote caches.
+	GitRemoteCacheDirName = "git-remote-cache"
+	// GitRemoteSpoolDirName is the directory under the git cache root for the local
+	// table file copies of the git remotes under that root.
+	GitRemoteSpoolDirName = "spools"
+	GitRefParam           = "git_ref"
+	GitRemoteNameParam    = "git_remote_name"
+	defaultGitRef         = "refs/dolt/data"
+	defaultGitRemoteName  = "origin"
 )
 
 var ErrGitRemoteHasNoBranches = errors.New("git remote has no branches")
 
+// ErrNotGitRemote is the error GitRemoteCacheKey and the git remote factory return for a URL whose scheme is
+// not a git+ scheme: the remote is not git-backed, so it has no cache repository.
+var ErrNotGitRemote = errors.New("not a git remote")
+
 // GitCacheBaseProvider provides the directory a repo's git remote caches live in, when the
-// embedder keeps them outside the repo (see GitCacheBaseParam). Implementations should return
-// ok=false to keep the caches under the repo root.
+// embedder keeps them outside the repo; it is passed as GitCacheRootParam in place of
+// <repo root>/.dolt/git-remote-cache. Implementations should return ok=false to keep the
+// caches under the repo root.
 type GitCacheBaseProvider interface {
 	GitCacheBase() (string, bool)
 }
@@ -113,73 +124,369 @@ func (fact GitRemoteFactory) PrepareDB(ctx context.Context, nbf *types.NomsBinFo
 	}
 }
 
+// gitRemoteStore is the one store CreateDB builds for a cache repository, shared by every open of that
+// repository in the process, and the number of holds open on it.
+type gitRemoteStore struct {
+	key   string
+	nbs   *nbs.NomsBlockStore
+	holds int // guarded by gitRemoteCacheMu
+}
+
+// [LAW:no-shared-mutable-globals] gitRemoteCache is owned by this file: acquireCachedGitRemote,
+// cacheGitRemote, releaseGitRemote and CloseGitRemotesUnderRoot are its only writers. Invariant: a store is
+// in the map from the open that built it until the release of its last hold, or until its root is removed,
+// and while it is there holds counts the holds open on it.
+var (
+	gitRemoteCacheMu sync.Mutex
+	gitRemoteCache   = map[string]*gitRemoteStore{}
+)
+
+// gitRemoteHold is one open of a cached store: each database CreateDB returns for a git remote reads and
+// writes through a hold of its own. Closing the hold, or tearing it down, releases it. The release that
+// leaves the store with no holds tears the store down (gc, the last-known anchor, deleting the instance's
+// own refs) and closes it, and returns what failed; any other release has nothing to report.
+type gitRemoteHold struct {
+	*nbs.NomsBlockStore
+	store   *gitRemoteStore
+	release sync.Once
+}
+
+func (h *gitRemoteHold) Close() error { return h.Teardown(context.Background()) }
+
+// Teardown releases the hold; a second release of the same hold does nothing.
+func (h *gitRemoteHold) Teardown(ctx context.Context) error {
+	var err error
+	h.release.Do(func() { err = releaseGitRemote(ctx, h.store) })
+	return err
+}
+
+// acquireCachedGitRemote takes a hold on the cached store for |key|, reporting false when there is none.
+func acquireCachedGitRemote(key string) (*gitRemoteHold, bool) {
+	gitRemoteCacheMu.Lock()
+	defer gitRemoteCacheMu.Unlock()
+	s, ok := gitRemoteCache[key]
+	if !ok {
+		return nil, false
+	}
+	s.holds++
+	return &gitRemoteHold{NomsBlockStore: s.nbs, store: s}, true
+}
+
+// cacheGitRemote caches |cs|, which the caller built for |key|, and returns the first hold on it.
+func cacheGitRemote(key string, cs *nbs.NomsBlockStore) *gitRemoteHold {
+	s := &gitRemoteStore{key: key, nbs: cs, holds: 1}
+	gitRemoteCacheMu.Lock()
+	gitRemoteCache[key] = s
+	gitRemoteCacheMu.Unlock()
+	return &gitRemoteHold{NomsBlockStore: s.nbs, store: s}
+}
+
+// releaseGitRemote gives up one hold on |s|. The release that leaves |s| with none, while |s| is still the
+// cached store for its key, forgets it, tears it down and closes it. A store CloseGitRemotesUnderRoot
+// already closed is no longer cached, so releasing its holds closes nothing twice.
+//
+// The teardown runs holding the cache repository's init.lock, the lock every build of a store over that
+// repository takes, so no new store fetches into the repository while the teardown's gc prunes it. An open
+// that takes a hold while the release waits for the lock keeps the store: the release finds it held again
+// and leaves it.
+func releaseGitRemote(ctx context.Context, s *gitRemoteStore) error {
+	if !s.release() {
+		return nil
+	}
+	// [LAW:single-enforcer] init.lock orders a store's teardown against every build over its repository.
+	return withInitLock(filepath.Dir(s.key), func() error {
+		if !s.forgetIfUnheld() {
+			return nil
+		}
+		return errors.Join(s.nbs.Teardown(ctx), s.nbs.Close())
+	})
+}
+
+// release gives up one hold on |s| and reports whether it left |s| unheld while still cached.
+func (s *gitRemoteStore) release() bool {
+	gitRemoteCacheMu.Lock()
+	defer gitRemoteCacheMu.Unlock()
+	s.holds--
+	return s.holds == 0 && gitRemoteCache[s.key] == s
+}
+
+// forgetIfUnheld removes |s| from the cache if it is still cached and has no holds, and reports whether it did.
+func (s *gitRemoteStore) forgetIfUnheld() bool {
+	gitRemoteCacheMu.Lock()
+	defer gitRemoteCacheMu.Unlock()
+	if s.holds != 0 || gitRemoteCache[s.key] != s {
+		return false
+	}
+	delete(gitRemoteCache, s.key)
+	return true
+}
+
+// withInitLock runs |f| holding <hashDir>/init.lock, which serializes building, and tearing down, the store
+// over the cache repository in |hashDir|, across goroutines and processes.
+func withInitLock(hashDir string, f func() error) (err error) {
+	lock, err := filelocks.New(filepath.Join(hashDir, "init.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := lock.Lock(); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Unlock()) }()
+	return f()
+}
+
+// CloseGitRemotesUnderRoot closes and forgets every cached git remote store whose cache repository lives
+// under |root|, the directory that holds a database's `.dolt` directory. Callers use it before deleting
+// |root|: the cached store holds files inside the cache repository open, and an entry left behind would hand
+// the next open of that remote a store backed by files that are no longer on disk.
+//
+// Only a database that is being removed may be passed here: unlike releasing a hold, this really does close a
+// store that other holders of the same remote are still sharing. It does not tear the store down first:
+// tearing down repacks and prunes refs in the cache repository, which is about to be deleted along with the
+// rest of |root|.
+func CloseGitRemotesUnderRoot(root string) error {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	underRoot, err := GitRemoteCachesUnderRoot(root)
+	if err != nil {
+		return err
+	}
+
+	var closing []*gitRemoteStore
+	gitRemoteCacheMu.Lock()
+	for cacheRepo, s := range gitRemoteCache {
+		if underRoot(cacheRepo) {
+			closing = append(closing, s)
+			delete(gitRemoteCache, cacheRepo)
+		}
+	}
+	gitRemoteCacheMu.Unlock()
+
+	var errs []error
+	for _, s := range closing {
+		errs = append(errs, s.nbs.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// GitRemoteCachesUnderRoot returns the predicate that says whether a cache repository (a key
+// GitRemoteCacheKey returns) lives under |root|, the directory that holds a database's `.dolt` directory:
+// that is, whether removing |root| removes the cache repository with it.
+func GitRemoteCachesUnderRoot(root string) (func(cacheRepo string) bool, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	prefix := filepath.Join(abs, DoltDir, GitRemoteCacheDirName) + string(filepath.Separator)
+	return func(cacheRepo string) bool { return strings.HasPrefix(cacheRepo, prefix) }, nil
+}
+
+// databaseOver returns the database that reads and writes through |h|.
+func databaseOver(h *gitRemoteHold) (datas.Database, types.ValueReadWriter, tree.NodeStore) {
+	vrw := types.NewValueStore(h)
+	ns := tree.NewNodeStore(h)
+	return datas.NewTypesDatabase(vrw, ns), vrw, ns
+}
+
+// rebasedDatabaseOver returns the database over |h|, a hold on a store some earlier open built, as if the
+// store had been newly opened: the store can be holding a root read before another holder pushed to the
+// remote, so the rebase reads the manifest again, which fetches from the git remote.
+func rebasedDatabaseOver(ctx context.Context, h *gitRemoteHold) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
+	if err := h.Rebase(ctx); err != nil {
+		return nil, nil, nil, errors.Join(err, h.Close())
+	}
+	db, vrw, ns := databaseOver(h)
+	return db, vrw, ns, nil
+}
+
+// afterGitRemoteCacheMiss runs when an open finds no cached store and goes to build one. Tests set it to
+// line opens up at that step.
+var afterGitRemoteCacheMiss = func() {}
+
+var gitBlobstoreSyncForReadTTLOverride time.Duration
+
+// gitBlobstoreClockOverride is the clock a test gives the stores CreateDB opens; nil means time.Now.
+var gitBlobstoreClockOverride func() time.Time
+
 func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
+	bsOpts, err := gitRemoteHistoryOptions(params)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	remoteURL, ref, err := parseGitRemoteFactoryURL(urlObj, params)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	cacheBase, err := resolveGitCacheBase(params)
+	cacheRepo, err := GitRemoteCacheKey(urlObj, params)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	cacheRepo, err := cacheRepoPath(cacheBase, remoteURL.String(), ref)
-	if err != nil {
-		return nil, nil, nil, err
+	if h, ok := acquireCachedGitRemote(cacheRepo); ok {
+		return rebasedDatabaseOver(ctx, h)
 	}
+	afterGitRemoteCacheMiss()
 
-	remoteName := resolveGitRemoteName(params)
-
-	// Serialize cache repo setup across goroutines and processes.
 	hashDir := filepath.Dir(cacheRepo)
 	if err := os.MkdirAll(hashDir, 0o755); err != nil {
 		return nil, nil, nil, err
 	}
-	initLock := fslock.New(filepath.Join(hashDir, "init.lock"))
-	if err := initLock.Lock(); err != nil {
+	var h *gitRemoteHold
+	built := false
+	// [LAW:single-enforcer] init.lock serializes every build of a store over this cache repository, and every
+	// teardown of one, across goroutines and processes. An open that waited here finds the store the open
+	// ahead of it built, so no store is ever built for a key that already has one. The locked section only
+	// looks the store up or builds it: a rebase of a cached store fetches, and runs after the lock is released.
+	err = withInitLock(hashDir, func() error {
+		if cached, ok := acquireCachedGitRemote(cacheRepo); ok {
+			h = cached
+			return nil
+		}
+		cs, err := buildGitRemoteStore(ctx, nbf, cacheRepo, remoteURL, ref, resolveGitRemoteName(params), bsOpts)
+		if err != nil {
+			return err
+		}
+		h, built = cacheGitRemote(cacheRepo, cs), true
+		return nil
+	})
+	if err != nil {
+		if h != nil {
+			err = errors.Join(err, h.Close())
+		}
 		return nil, nil, nil, err
 	}
-	defer func() {
-		if unlockErr := initLock.Unlock(); unlockErr != nil {
-			panic(fmt.Sprintf("failed to unlock %s: %v", filepath.Join(hashDir, "init.lock"), unlockErr))
-		}
-	}()
+	if built {
+		db, vrw, ns := databaseOver(h)
+		return db, vrw, ns, nil
+	}
+	return rebasedDatabaseOver(ctx, h)
+}
 
-	if err := ensureBareRepo(ctx, cacheRepo); err != nil {
-		return nil, nil, nil, err
+// buildGitRemoteStore sets up the cache repository |cacheRepo| for |remoteURL| and builds a store over it.
+// The caller holds the repository's init.lock.
+func buildGitRemoteStore(ctx context.Context, nbf *types.NomsBinFormat, cacheRepo string, remoteURL *url.URL, ref, remoteName string, bsOpts blobstore.GitBlobstoreOptions) (*nbs.NomsBlockStore, error) {
+	gitURL := gitRemoteURLString(remoteURL)
+	initFlags, err := remoteInitFlags(ctx, cacheRepo, gitURL)
+	if err != nil {
+		return nil, err
+	}
+	// The cache repo must use the remote's object format. Git refuses to push
+	// between repositories with different hash algorithms.
+	if err := ensureBareRepo(ctx, cacheRepo, initFlags...); err != nil {
+		return nil, err
 	}
 
 	// Ensure the configured git remote exists and points to the underlying git remote URL.
-	gitURL := gitRemoteURLString(remoteURL)
 	if err := ensureGitRemoteURL(ctx, cacheRepo, remoteName, gitURL); err != nil {
-		return nil, nil, nil, err
-	}
-	if err := ensureRemoteHasBranches(ctx, cacheRepo, remoteName, gitURL); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	q := nbs.NewUnlimitedMemQuotaProvider()
-	cs, err := nbs.NewGitStore(ctx, nbf.VersionString(), cacheRepo, ref, blobstore.GitBlobstoreOptions{RemoteName: remoteName}, defaultMemTableSize, q)
+	bsOpts.RemoteName = remoteName
+	bsOpts.InfoBranch = blobstore.DefaultInfoBranch
+	bsOpts.SyncForReadTTL = gitBlobstoreSyncForReadTTLOverride
+	bsOpts.Now = gitBlobstoreClockOverride
+	// Remove the spools of processes which died holding them before making this one's, so a
+	// process that is killed does not leave them for good. A failure only leaves them for the
+	// next process to try.
+	spoolParent := filepath.Join(filepath.Dir(filepath.Dir(cacheRepo)), GitRemoteSpoolDirName)
+	_ = tempfiles.CleanDir(spoolParent)
+	bsOpts.SpoolDir, err = tempfiles.NewLockedDir(spoolParent)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-
-	vrw := types.NewValueStore(cs)
-	ns := tree.NewNodeStore(cs)
-	db := datas.NewTypesDatabase(vrw, ns)
-	return db, vrw, ns, nil
+	nbsCS, err := nbs.NewGitStore(ctx, nbf.VersionString(), cacheRepo, ref, bsOpts, memlimit.MemtableSize(), q)
+	if err != nil {
+		return nil, errors.Join(err, bsOpts.SpoolDir.Close())
+	}
+	return nbsCS, nil
 }
 
-func ensureRemoteHasBranches(ctx context.Context, gitDir string, remoteName string, remoteURL string) error {
-	out, err := runGitInDir(ctx, gitDir, "ls-remote", "--heads", "--", remoteName)
+// Environment overrides repository/global configuration supplied by the caller.
+func gitRemoteHistoryOptions(params map[string]interface{}) (blobstore.GitBlobstoreOptions, error) {
+	var opts blobstore.GitBlobstoreOptions
+	for _, setting := range []struct{ key, env string }{
+		{config.GitRemoteMaxHistoryCommits, "DOLT_GIT_REMOTE_MAX_HISTORY_COMMITS"},
+		{config.GitRemoteResetOnPrune, "DOLT_GIT_REMOTE_RESET_HISTORY_ON_PRUNE"},
+	} {
+		value, present := os.LookupEnv(setting.env)
+		if !present {
+			if raw, ok := params[setting.key]; ok {
+				value, present = raw.(string)
+				if !present {
+					return opts, fmt.Errorf("%s must be a string", setting.key)
+				}
+			}
+		}
+		if !present {
+			continue
+		}
+		switch setting.key {
+		case config.GitRemoteMaxHistoryCommits:
+			n, parseErr := strconv.Atoi(value)
+			if parseErr != nil {
+				return opts, fmt.Errorf("%s must be a non-negative integer (0 means unlimited), got %q: %w", setting.key, value, parseErr)
+			}
+			if n < 0 {
+				return opts, fmt.Errorf("%s must be a non-negative integer (0 means unlimited), got %q", setting.key, value)
+			}
+			opts.MaxHistoryCommits = &n
+		case config.GitRemoteResetOnPrune:
+			var resetOnPrune bool
+			switch value {
+			case "true":
+				resetOnPrune = true
+			case "false":
+				resetOnPrune = false
+			default:
+				return opts, fmt.Errorf("%s must be true or false, got %q", setting.key, value)
+			}
+			opts.ResetHistoryOnPrune = &resetOnPrune
+		}
+	}
+	return opts, nil
+}
+
+// remoteInitFlags returns the git init flags that match the object format of
+// the remote at |remoteURL|, read from the length of a branch oid. A SHA-1
+// remote needs none, and git older than 2.29 rejects --object-format. git
+// ls-remote runs with |gitDir|, which need not exist, so the config of the
+// repository dolt runs in does not apply. It returns ErrGitRemoteHasNoBranches
+// when the remote has no branch.
+func remoteInitFlags(ctx context.Context, gitDir string, remoteURL string) ([]string, error) {
+	// The error omits |remoteURL|, which can hold credentials.
+	cmd, err := gitCmd(ctx, "--git-dir", gitDir, "ls-remote", "--heads", "--", remoteURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if strings.TrimSpace(out) == "" {
-		return fmt.Errorf("%w: cannot push to %q; initialize the repository with an initial branch/commit first", ErrGitRemoteHasNoBranches, remoteURL)
+	// Only stdout holds oids. stderr can carry ssh or GIT_TRACE lines.
+	out, err := cmd.Output()
+	if err != nil {
+		var stderr []byte
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = exitErr.Stderr
+		}
+		base := fmt.Errorf("git ls-remote --heads failed: %w\noutput:\n%s", err, strings.TrimSpace(string(stderr)))
+		return nil, gitauth.NormalizeError(ctx, base, stderr)
 	}
-	return nil
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("%w: cannot push to %q; initialize the repository with an initial branch/commit first", ErrGitRemoteHasNoBranches, remoteURL)
+	}
+	if len(fields[0]) == 64 {
+		return []string{"--object-format=sha256"}, nil
+	}
+	return nil, nil
+}
+
+// IsGitRemoteScheme reports whether a remote URL with |scheme| is git-backed: a git+ scheme, which the git
+// remote factory opens.
+func IsGitRemoteScheme(scheme string) bool {
+	return strings.HasPrefix(strings.ToLower(scheme), "git+")
 }
 
 func parseGitRemoteFactoryURL(urlObj *url.URL, params map[string]interface{}) (remoteURL *url.URL, ref string, err error) {
@@ -187,8 +494,8 @@ func parseGitRemoteFactoryURL(urlObj *url.URL, params map[string]interface{}) (r
 		return nil, "", fmt.Errorf("nil url")
 	}
 	scheme := strings.ToLower(urlObj.Scheme)
-	if !strings.HasPrefix(scheme, "git+") {
-		return nil, "", fmt.Errorf("expected git+ scheme, got %q", urlObj.Scheme)
+	if !IsGitRemoteScheme(scheme) {
+		return nil, "", fmt.Errorf("%w: expected git+ scheme, got %q", ErrNotGitRemote, urlObj.Scheme)
 	}
 	underlyingScheme := strings.TrimPrefix(scheme, "git+")
 	if underlyingScheme == "" {
@@ -270,27 +577,25 @@ func resolveGitCacheRoot(params map[string]interface{}) (root string, ok bool, e
 	return s, true, nil
 }
 
-// resolveGitCacheBase is the directory CreateDB keeps cache repos in: GitCacheBaseParam when
-// present, else `<GitCacheRootParam>/.dolt/git-remote-cache`. One of the two is required.
-func resolveGitCacheBase(params map[string]interface{}) (string, error) {
-	if v, ok := params[GitCacheBaseParam]; ok && v != nil {
-		s, ok := v.(string)
-		if !ok {
-			return "", fmt.Errorf("%s must be a string", GitCacheBaseParam)
-		}
-		if strings.TrimSpace(s) == "" {
-			return "", fmt.Errorf("%s cannot be empty", GitCacheBaseParam)
-		}
-		return s, nil
+// GitRemoteCacheKey returns the local bare repository path used as the cache key
+// by both GitRemoteFactory and the SQL database provider. It identifies a remote
+// by its local database cache root, underlying URL, and effective Git ref.
+// URL paths and refs retain their case; omitted or blank refs use the default.
+// A URL that is not git-backed has no cache repository: its error wraps
+// [ErrNotGitRemote], which callers tell apart from a malformed URL with errors.Is.
+func GitRemoteCacheKey(urlObj *url.URL, params map[string]interface{}) (string, error) {
+	remoteURL, ref, err := parseGitRemoteFactoryURL(urlObj, params)
+	if err != nil {
+		return "", err
 	}
 	cacheRoot, ok, err := resolveGitCacheRoot(params)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		return "", fmt.Errorf("%s or %s is required for git remotes", GitCacheBaseParam, GitCacheRootParam)
+		return "", fmt.Errorf("%s is required for git remotes", GitCacheRootParam)
 	}
-	return filepath.Join(cacheRoot, DoltDir, "git-remote-cache"), nil
+	return cacheRepoPath(cacheRoot, remoteURL.String(), ref)
 }
 
 func cacheRepoPath(cacheBase, remoteURL, ref string) (string, error) {
@@ -305,28 +610,7 @@ func gitCacheKey(remoteURL, ref string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// GitRemoteCacheKey names the directory under the git cache base (see resolveGitCacheBase) that
-// CreateDB keeps the cache repo of the remote urlStr in, when the remote is opened with params.
-// It parses urlStr, picks the factory, and hashes exactly as CreateDB does, so a caller that
-// needs to recognize a remote's cache directory never re-derives the name. gitBacked is false,
-// with no error, when urlStr does not resolve to GitRemoteFactory: such a remote has no cache
-// directory.
-func GitRemoteCacheKey(urlStr string, params map[string]interface{}) (key string, gitBacked bool, err error) {
-	urlObj, err := earl.Parse(urlStr)
-	if err != nil {
-		return "", false, err
-	}
-	if _, ok := DBFactories[strings.ToLower(urlObj.Scheme)].(GitRemoteFactory); !ok {
-		return "", false, nil
-	}
-	remoteURL, ref, err := parseGitRemoteFactoryURL(urlObj, params)
-	if err != nil {
-		return "", false, err
-	}
-	return gitCacheKey(remoteURL.String(), ref), true, nil
-}
-
-func ensureBareRepo(ctx context.Context, gitDir string) error {
+func ensureBareRepo(ctx context.Context, gitDir string, initFlags ...string) error {
 	if gitDir == "" {
 		return fmt.Errorf("empty gitDir")
 	}
@@ -338,7 +622,7 @@ func ensureBareRepo(ctx context.Context, gitDir string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return runGitInitBare(ctx, gitDir)
+	return runGitInitBare(ctx, gitDir, initFlags...)
 }
 
 func ensureGitRemoteURL(ctx context.Context, gitDir string, remoteName string, remoteURL string) error {
@@ -384,7 +668,7 @@ func gitCmd(ctx context.Context, args ...string) (*gitcmd.Cmd, error) {
 	return gitcmd.Command(ctx, gitcmd.Spec{Env: append(os.Environ(), "LC_ALL=C")}, args...), nil
 }
 
-func runGitInitBare(ctx context.Context, dir string) error {
+func runGitInitBare(ctx context.Context, dir string, initFlags ...string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("empty dir")
 	}
@@ -392,16 +676,7 @@ func runGitInitBare(ctx context.Context, dir string) error {
 		return err
 	}
 	// Use `--git-dir` to make init idempotent if the directory already exists.
-	cmd, err := gitCmd(ctx, "--git-dir", dir, "init", "--bare")
-	if err != nil {
-		return err
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		base := fmt.Errorf("git init --bare failed: %w\noutput:\n%s", err, strings.TrimSpace(string(out)))
-		return gitauth.NormalizeError(base, out)
-	}
-	return nil
+	return runGitInDirNoOutput(ctx, dir, append([]string{"init", "--bare"}, initFlags...)...)
 }
 
 func runGitInDir(ctx context.Context, gitDir string, args ...string) (string, error) {
@@ -413,7 +688,7 @@ func runGitInDir(ctx context.Context, gitDir string, args ...string) (string, er
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		base := fmt.Errorf("git %s failed: %w\noutput:\n%s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-		return "", gitauth.NormalizeError(base, out)
+		return "", gitauth.NormalizeError(ctx, base, out)
 	}
 	return string(out), nil
 }

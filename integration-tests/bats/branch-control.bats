@@ -8,7 +8,7 @@ setup() {
 
 teardown() {
     assert_feature_version
-    stop_sql_server
+    stop_sql_server 1
     teardown_common
 }
 
@@ -121,8 +121,9 @@ setup_test_user() {
     dolt sql -q "create user test2 identified by ''"
     dolt sql -q "grant all on *.* to test2"
 
-    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'admin')"
+    # Creating a branch clears admin entries left for its name, so grant after creating it
     dolt branch test-branch
+    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'admin')"
 
     start_sql_server
     
@@ -139,16 +140,16 @@ setup_test_user() {
     run dolt -u test -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
-    [ ${lines[2]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
     [ ${lines[3]} = "dolt-repo-$$,test-branch,test2,%,write" ]
 
     # test2 can see all branch permissions
     run dolt -u test2 -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
-    [ ${lines[2]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
     [ ${lines[3]} = "dolt-repo-$$,test-branch,test2,%,write" ]
 
     # test2 now has write permissions on test-branch
@@ -160,7 +161,8 @@ setup_test_user() {
     run dolt -u test -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
 
     # test2 cannot write to branch
     run dolt -u test2 -p '' sql -q "call dolt_checkout('test-branch'); insert into t values(1)"
@@ -208,6 +210,52 @@ branch', 'test', '%', 'admin')"
 
     # test2 can create test-branch
     dolt -u test2 -p '' sql -q "call dolt_branch('test-branch')"
+}
+
+@test "branch-control: checks apply to @-delimited revision databases" {
+    setup_test_user
+
+    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'main', 'test', '%', 'write')"
+    dolt sql -q "insert into dolt_branch_namespace_control values ('dolt-repo-$$', 'test-%', 'test2', '%')"
+
+    start_sql_server
+
+    # namespace control applies to dolt-repo@main as it does to dolt-repo/main
+    run dolt -u test -p '' sql -q "use \`dolt-repo-$$/main\`; call dolt_branch('test-branch')"
+    [ $status -ne 0 ]
+    [[ $output =~ "cannot create a branch" ]] || false
+    run dolt -u test -p '' sql -q "use \`dolt-repo-$$@main\`; call dolt_branch('test-branch')"
+    [ $status -ne 0 ]
+    [[ $output =~ "cannot create a branch" ]] || false
+
+    # write access on main is honored through dolt-repo@main
+    dolt -u test -p '' sql -q "use \`dolt-repo-$$@main\`; call dolt_clean()"
+}
+
+@test "branch-control: branch namespace control applies to dolt_checkout" {
+    mkdir remote
+    dolt remote add origin file://remote
+    dolt branch locked-remote
+    dolt push origin locked-remote
+    dolt branch -D locked-remote
+
+    setup_test_user
+    dolt sql -q "insert into dolt_branch_namespace_control values ('dolt-repo-$$', 'locked-%', 'root', '%')"
+
+    start_sql_server
+
+    run dolt -u test -p '' sql -q "call dolt_checkout('-b', 'locked-new')"
+    [ $status -ne 0 ]
+    [[ $output =~ "cannot create a branch" ]] || false
+
+    # Checking out a remote branch creates a local branch tracking it
+    run dolt -u test -p '' sql -q "call dolt_checkout('locked-remote')"
+    [ $status -ne 0 ]
+    [[ $output =~ "cannot create a branch" ]] || false
+
+    run dolt -u test -p '' sql --result-format csv -q "select name from dolt_branches where name like 'locked-%'"
+    [ $status -eq 0 ]
+    [ "${#lines[@]}" -eq 1 ]
 }
 
 @test "branch-control: test longest match in branch namespace control" {

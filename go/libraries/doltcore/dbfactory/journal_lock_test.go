@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 // NOTICE (Apache License 2.0, section 4(b)): this file was added in 2026 by
 // Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not part
 // of upstream github.com/dolthub/dolt. What it pins, and why, is recorded in

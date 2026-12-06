@@ -25,10 +25,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	filelocks "github.com/dolthub/file-locks"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/types"
-	fslock "github.com/promptctl/primitives/filelock"
 )
 
 // lockEvents records what a JournalLockObserver was told, and whether the
@@ -49,7 +49,9 @@ func (e *lockEvents) observer() JournalLockObserver {
 // held probes LOCK from a handle of its own: a second flock on the file fails
 // while the store's is held, even within this process.
 func (e *lockEvents) held() string {
-	probe := fslock.New(e.path)
+	probe, err := filelocks.New(e.path)
+	require.NoError(e.t, err)
+	defer func() { require.NoError(e.t, probe.Close()) }()
 	if err := probe.TryLock(); err != nil {
 		return "yes"
 	}
@@ -60,7 +62,7 @@ func (e *lockEvents) held() string {
 func openObservedJournalingStore(t *testing.T, dir string, lock JournalLock) (*lockEvents, *NomsBlockStore, error) {
 	events := &lockEvents{t: t, path: filepath.Join(dir, lockFileName)}
 	ctx := WithJournalLockObserver(context.Background(), events.observer())
-	st, err := NewLocalJournalingStoreWithOptions(ctx, types.Format_Default.VersionString(), dir, NewUnlimitedMemQuotaProvider(), false, nil, JournalingStoreOptions{Lock: lock})
+	st, err := NewLocalJournalingStoreWithOptions(ctx, types.Format_DOLT.VersionString(), dir, NewUnlimitedMemQuotaProvider(), false, nil, JournalingStoreOptions{Lock: lock})
 	return events, st, err
 }
 
@@ -92,7 +94,11 @@ func TestJournalLockObserverHearsNothingFromAStoreThatNeverHoldsTheLock(t *testi
 func TestJournalLockObserverIsToldTheLockWentWhenTheManifestOpenFails(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, manifestFileName), []byte("not a manifest"), 0o644))
-	events, _, err := openObservedJournalingStore(t, dir, JournalLockOrFail)
+	// A journaling store loads lazily: the open takes the lock, and the
+	// manifest's open, and its failure, come with the first use.
+	events, st, err := openObservedJournalingStore(t, dir, JournalLockOrFail)
+	require.NoError(t, err)
+	_, err = st.Root(context.Background())
 	require.Error(t, err)
 	require.Equal(t, []string{"taken held=yes", "released held=no"}, events.events)
 }

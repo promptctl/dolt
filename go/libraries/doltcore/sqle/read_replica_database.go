@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package sqle
 
 import (
@@ -23,6 +29,7 @@ import (
 	"sync"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/sirupsen/logrus"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -30,8 +37,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/datas/pull"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 type ReadReplicaDatabase struct {
@@ -67,14 +74,14 @@ func NewReadReplicaDatabase(ctx context.Context, db Database, remoteName string,
 		return EmptyReadReplica, fmt.Errorf("%w: '%s'", env.ErrRemoteNotFound, remoteName)
 	}
 
-	srcDB, err := remote.GetRemoteDB(ctx, types.Format_Default, dEnv)
+	srcDB, err := openRemoteDB(ctx, remote, dEnv)
 	if err != nil {
 		return EmptyReadReplica, err
 	}
 
 	tmpDir, err := dEnv.TempTableFilesDir()
 	if err != nil {
-		return EmptyReadReplica, err
+		return EmptyReadReplica, errors.Join(err, srcDB.Close())
 	}
 
 	return ReadReplicaDatabase{
@@ -88,8 +95,7 @@ func NewReadReplicaDatabase(ctx context.Context, db Database, remoteName string,
 
 func (rrd ReadReplicaDatabase) WithBranchRevision(requestedName string, branchSpec dsess.SessionDatabaseBranchSpec) (dsess.SqlDatabase, error) {
 	rrd.rsr, rrd.rsw = branchSpec.RepoState, branchSpec.RepoState
-	rrd.revision = branchSpec.Branch
-	rrd.revName = rrd.baseName + doltdb.DbRevisionDelimiter + branchSpec.Branch
+	rrd.name = rrd.name.WithRevision(branchSpec.Branch)
 	rrd.revType = dsess.RevisionTypeBranch
 	rrd.requestedName = requestedName
 
@@ -105,7 +111,19 @@ func (rrd ReadReplicaDatabase) ValidReplicaState(ctx *sql.Context) bool {
 // This seems like a pointless override from the embedded Database implementation, but it's necessary to pass the
 // correct pointer type to the session initializer.
 func (rrd ReadReplicaDatabase) InitialDBState(ctx *sql.Context) (dsess.InitialDbState, error) {
-	return initialDBState(ctx, rrd, rrd.revision)
+	return initialDBState(ctx, rrd, rrd.name.Revision)
+}
+
+// Close closes the remote this replica pulls from, which it owns. Closing it can release the last hold on a
+// git remote and tear its store down; Close has no error to return, so a failure goes to the warning log
+// replication failures go to.
+func (rrd ReadReplicaDatabase) Close() {
+	rrd.Database.Close()
+	if rrd.srcDB != nil {
+		if err := rrd.srcDB.Close(); err != nil {
+			logrus.Warnf("closing read replica remote %s for database %s: %v", rrd.remote.Name, rrd.Name(), err)
+		}
+	}
 }
 
 func (rrd ReadReplicaDatabase) DoltDatabases() []*doltdb.DoltDB {
@@ -115,18 +133,18 @@ func (rrd ReadReplicaDatabase) DoltDatabases() []*doltdb.DoltDB {
 func (rrd ReadReplicaDatabase) PullFromRemote(ctx *sql.Context) error {
 	ctx.GetLogger().Tracef("pulling from remote %s for database %s", rrd.remote.Name, rrd.Name())
 
-	_, headsArg, ok := sql.SystemVariables.GetGlobal(dsess.ReplicateHeads)
+	_, headsArg, ok := ctx.SystemVariables().GetGlobal(dsess.ReplicateHeads)
 	if !ok {
 		return sql.ErrUnknownSystemVariable.New(dsess.ReplicateHeads)
 	}
 
-	_, allHeads, ok := sql.SystemVariables.GetGlobal(dsess.ReplicateAllHeads)
+	_, allHeads, ok := ctx.SystemVariables().GetGlobal(dsess.ReplicateAllHeads)
 	if !ok {
 		return sql.ErrUnknownSystemVariable.New(dsess.ReplicateAllHeads)
 	}
 
 	behavior := pullBehaviorFastForward
-	if ReadReplicaForcePull() {
+	if ReadReplicaForcePullWithRegistry(ctx.SystemVariables()) {
 		behavior = pullBehaviorForcePull
 	}
 
@@ -237,7 +255,10 @@ func (rrd ReadReplicaDatabase) CreateLocalBranchFromRemote(ctx *sql.Context, bra
 			return nil, nil
 		}
 
-		cm, err := actions.FetchRemoteBranch(ctx, rrd.tmpDir, rrd.remote, rrd.srcDB, rrd.ddb, branchRef, actions.NoopRunProgFuncs, actions.NoopStopProgFuncs)
+		var cm *doltdb.Commit
+		pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
+			cm, err = actions.FetchRemoteBranch(ctx, rrd.tmpDir, rrd.remote, rrd.srcDB, rrd.ddb, branchRef, statsCh)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +269,7 @@ func (rrd ReadReplicaDatabase) CreateLocalBranchFromRemote(ctx *sql.Context, bra
 		}
 
 		// create refs/heads/branch dataset
-		err = rrd.ddb.NewBranchAtCommit(ctx, branchRef, cm, nil)
+		err = rrd.createReplicatedBranch(ctx, branchRef.GetPath(), cm)
 		if err != nil {
 			return nil, err
 		}
@@ -419,8 +440,17 @@ func (rrd ReadReplicaDatabase) createNewBranchFromRemote(ctx *sql.Context, remot
 		return doltdb.ErrGhostCommitEncountered // NM4 - TEST.
 	}
 
-	err = rrd.ddb.NewBranchAtCommit(ctx, remoteRef.Ref, cm, nil)
+	err = rrd.createReplicatedBranch(ctx, remoteRef.Ref.GetPath(), cm)
+	if err != nil {
+		return err
+	}
 	return rrd.ddb.SetHead(ctx, trackingRef, remoteRef.Hash)
+}
+
+// createReplicatedBranch creates the local branch |branch| at |cm|, as its remote has it.
+func (rrd ReadReplicaDatabase) createReplicatedBranch(ctx *sql.Context, branch string, cm *doltdb.Commit) error {
+	opts := dsess.CreateBranchOptions{Force: true, AllowCaseConflict: true}
+	return dsess.DSessFromSess(ctx.Session).BranchOps().CreateBranch(ctx, rrd.Name(), rrd.ddb, branch, cm, opts, nil)
 }
 
 // pullLocalBranch pulls the remote branch into the local branch if they differ and returns if any work was done.
@@ -481,7 +511,11 @@ func (rrd ReadReplicaDatabase) updateWorkingSet(ctx *sql.Context, localRef doltd
 
 	wsMeta := doltdb.TodoWorkingSetMeta()
 	if dtx, ok := ctx.GetTransaction().(*dsess.DoltTransaction); ok {
-		wsMeta = dtx.WorkingSetMeta(ctx)
+		name, email, _, _, err := dsess.ResolveNameEmail(ctx, dsess.DoltCommitterName, dsess.DoltCommitterEmail)
+		if err != nil {
+			return err
+		}
+		wsMeta = dtx.WorkingSetMeta(name, email)
 	}
 
 	newWs := doltdb.EmptyWorkingSet(wsRef).WithWorkingRoot(rv).WithStagedRoot(rv)
@@ -544,7 +578,12 @@ func refsToDelete(remRefs, localRefs []doltdb.RefWithHash) []doltdb.RefWithHash 
 
 func deleteBranches(ctx *sql.Context, rrd ReadReplicaDatabase, branches []doltdb.RefWithHash) error {
 	for _, b := range branches {
-		err := rrd.ddb.DeleteBranch(ctx, b.Ref, nil)
+		var err error
+		if b.Ref.GetType() == ref.BranchRefType {
+			err = dsess.DSessFromSess(ctx.Session).BranchOps().DeleteReplicatedBranch(ctx, rrd.Name(), rrd.ddb, b.Ref.GetPath())
+		} else {
+			err = rrd.ddb.DeleteBranch(ctx, b.Ref, nil)
+		}
 		if errors.Is(err, doltdb.ErrBranchNotFound) {
 			continue
 		} else if err != nil {

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 // NOTICE (Apache License 2.0, section 4(b)): this file was added in 2026 by
 // Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not part
 // of upstream github.com/dolthub/dolt. What it pins, and why, is recorded in
@@ -23,9 +22,9 @@ package nbs
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,7 +137,7 @@ func TestReadOnlyJournalBootstrap(t *testing.T) {
 		wr, ok, err := openReadOnlyJournal(ctx, path)
 		require.NoError(t, err)
 		require.True(t, ok)
-		last, err := wr.bootstrapReadOnlyJournal(ctx, nil, func(err error) { *warnings = append(*warnings, err) })
+		last, err := wr.bootstrapJournal(ctx, false, nil, func(err error) { *warnings = append(*warnings, err) })
 		require.NoError(t, err)
 		assert.Equal(t, root, last)
 		for _, set := range []map[hash.Hash]CompressedChunk{indexed, tail} {
@@ -167,7 +166,7 @@ func TestReadOnlyJournalBootstrap(t *testing.T) {
 		readOnly(t, &warnings)
 		reported := false
 		for _, w := range warnings {
-			reported = reported || errors.Is(w, errCorruptJournalIndex)
+			reported = reported || strings.Contains(w.Error(), journalIndexFileName)
 		}
 		assert.True(t, reported, "the corrupt index is reported through warningsCb: %v", warnings)
 	})
@@ -178,7 +177,7 @@ func TestReadOnlyJournalBootstrap(t *testing.T) {
 		wr, ok, err := openJournalWriter(ctx, path)
 		require.NoError(t, err)
 		require.True(t, ok)
-		last, err := wr.bootstrapJournal(ctx, nil, nil)
+		last, err := wr.bootstrapJournal(ctx, true, nil, nil)
 		require.NoError(t, err)
 		assert.Equal(t, root, last)
 		require.NoError(t, wr.Close())
@@ -208,7 +207,7 @@ func TestReadOnlyJournalNoIndex(t *testing.T) {
 	wr, ok, err := openReadOnlyJournal(ctx, path)
 	require.NoError(t, err)
 	require.True(t, ok)
-	last, err := wr.bootstrapReadOnlyJournal(ctx, nil, nil)
+	last, err := wr.bootstrapJournal(ctx, false, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, root, last)
 	for a, exp := range chnx {
@@ -221,10 +220,9 @@ func TestReadOnlyJournalNoIndex(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist, "a read-only bootstrap creates no index")
 }
 
-func openTestJournalingStore(t *testing.T, dir string, lock JournalLock) *NomsBlockStore {
+func openTestJournalingStoreWithLock(t *testing.T, dir string, lock JournalLock) *NomsBlockStore {
 	t.Helper()
-	cacheOnce.Do(makeGlobalCaches)
-	st, err := NewLocalJournalingStoreWithOptions(context.Background(), types.Format_Default.VersionString(), dir, NewUnlimitedMemQuotaProvider(), false, nil, JournalingStoreOptions{Lock: lock})
+	st, err := NewLocalJournalingStoreWithOptions(context.Background(), types.Format_DOLT.VersionString(), dir, NewUnlimitedMemQuotaProvider(), false, nil, JournalingStoreOptions{Lock: lock})
 	require.NoError(t, err)
 	return st
 }
@@ -234,7 +232,7 @@ func openTestJournalingStore(t *testing.T, dir string, lock JournalLock) *NomsBl
 func writeTestJournalingStore(t *testing.T, dir string, n int) []chunks.Chunk {
 	t.Helper()
 	ctx := context.Background()
-	st := openTestJournalingStore(t, dir, JournalLockOrFail)
+	st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 	var written []chunks.Chunk
 	for i := 0; i < n; i++ {
 		c := chunks.NewChunk([]byte{byte(i), byte(i >> 8), 'r', 'o'})
@@ -284,16 +282,16 @@ func TestReadOnlyJournalingStoreWritesNothing(t *testing.T) {
 	}
 
 	t.Run("JournalReadOnly with the lock free", func(t *testing.T) {
-		check(t, func() *NomsBlockStore { return openTestJournalingStore(t, dir, JournalReadOnly) })
+		check(t, func() *NomsBlockStore { return openTestJournalingStoreWithLock(t, dir, JournalReadOnly) })
 	})
 	t.Run("the fallback under a held lock", func(t *testing.T) {
-		w := openTestJournalingStore(t, dir, JournalLockOrFail)
+		w := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 		defer func() { require.NoError(t, w.Close()) }()
-		check(t, func() *NomsBlockStore { return openTestJournalingStore(t, dir, JournalLockOrReadOnly) })
+		check(t, func() *NomsBlockStore { return openTestJournalingStoreWithLock(t, dir, JournalLockOrReadOnly) })
 	})
 	t.Run("JournalReadOnly with no index", func(t *testing.T) {
 		require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
-		check(t, func() *NomsBlockStore { return openTestJournalingStore(t, dir, JournalReadOnly) })
+		check(t, func() *NomsBlockStore { return openTestJournalingStoreWithLock(t, dir, JournalReadOnly) })
 		_, err := os.Stat(filepath.Join(dir, journalIndexFileName))
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
@@ -301,7 +299,7 @@ func TestReadOnlyJournalingStoreWritesNothing(t *testing.T) {
 		appendGarbage(t, filepath.Join(dir, chunkJournalName))
 		before := readFileState(t, dir)
 		waitPastMtimeGranularity()
-		st := openTestJournalingStore(t, dir, JournalLockOrReadOnly)
+		st := openTestJournalingStoreWithLock(t, dir, JournalLockOrReadOnly)
 		readAll(t, st)
 		require.NoError(t, st.Close())
 		after := readFileState(t, dir)
@@ -317,9 +315,9 @@ func TestReadOnlyJournalingStoreHoldsNoLock(t *testing.T) {
 	dir := t.TempDir()
 	written := writeTestJournalingStore(t, dir, 4)
 
-	reader := openTestJournalingStore(t, dir, JournalReadOnly)
+	reader := openTestJournalingStoreWithLock(t, dir, JournalReadOnly)
 	defer func() { require.NoError(t, reader.Close()) }()
-	writer := openTestJournalingStore(t, dir, JournalLockOrFail)
+	writer := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 	assert.Equal(t, chunks.ExclusiveAccessMode(chunks.ExclusiveAccessMode_Exclusive), writer.AccessMode())
 	require.NoError(t, writer.Close())
 

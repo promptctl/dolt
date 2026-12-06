@@ -62,7 +62,7 @@ func TestJournalHoldsARootItsManifestDoesNot(t *testing.T) {
 	writeTestJournalingStore(t, dir, 4)
 	before := readFileState(t, dir)
 
-	st := openTestJournalingStore(t, dir, JournalLockOrFail)
+	st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 	waitPastMtimeGranularity()
 	var latest chunks.Chunk
 	for seed := byte(0); seed < 3; seed++ {
@@ -82,7 +82,7 @@ func TestJournalHoldsARootItsManifestDoesNot(t *testing.T) {
 		{"a read-only open", JournalReadOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := openTestJournalingStore(t, dir, tc.lock)
+			st := openTestJournalingStoreWithLock(t, dir, tc.lock)
 			defer func() { require.NoError(t, st.Close()) }()
 			requireRoot(t, st, latest.Hash())
 			got, err := st.Get(context.Background(), latest.Hash())
@@ -100,7 +100,7 @@ func TestWritableOpenOfACleanJournalLeavesItAlone(t *testing.T) {
 	written := writeTestJournalingStore(t, dir, 8)
 	openAndClose := func(t *testing.T) {
 		t.Helper()
-		st := openTestJournalingStore(t, dir, JournalLockOrFail)
+		st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 		requireRoot(t, st, written[len(written)-1].Hash())
 		require.NoError(t, st.Close())
 	}
@@ -141,7 +141,7 @@ func TestCloseRecordsATableSetItsManifestDoesNotHold(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeTestJournalingStore(t, dir, 4)
-			st := openTestJournalingStore(t, dir, JournalLockOrFail)
+			st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 			c := commitTestChunk(t, st, 9)
 			j := st.persister.(*ChunkJournal)
 			tc.split(t, dir, j)
@@ -161,8 +161,8 @@ func TestCloseRecordsATableSetItsManifestDoesNotHold(t *testing.T) {
 
 // TestRootlessJournalAgreesWithItsManifest pins the open of a journal holding no
 // root record, which a process that died before its first root leaves. The
-// manifest takes the journal's empty root, so the block store and the journal
-// give one answer, and a commit lands and survives a reopen.
+// journal takes the manifest's root, so the block store, the journal and the
+// manifest give one answer, and a commit lands and survives a reopen.
 func TestRootlessJournalAgreesWithItsManifest(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -176,7 +176,9 @@ func TestRootlessJournalAgreesWithItsManifest(t *testing.T) {
 			dir := t.TempDir()
 			writeTestJournalingStore(t, dir, 4)
 
-			jm, err := newJournalManifest(ctx, dir, JournalLockOrFail)
+			l, _, err := newJournalLock(ctx, dir, JournalLockOrFail, lockFileTimeout)
+			require.NoError(t, err)
+			jm, err := newJournalManifest(ctx, dir, l)
 			require.NoError(t, err)
 			ok, mc, err := jm.ParseIfExists(ctx, &Stats{}, nil)
 			require.NoError(t, err)
@@ -190,18 +192,18 @@ func TestRootlessJournalAgreesWithItsManifest(t *testing.T) {
 			require.NoError(t, os.Truncate(filepath.Join(dir, chunkJournalName), 0))
 			require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
 
-			st := openTestJournalingStore(t, dir, JournalLockOrFail)
-			requireRoot(t, st, hash.Hash{})
+			st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
+			requireRoot(t, st, mc.root)
 			f, err := os.Open(filepath.Join(dir, manifestFileName))
 			require.NoError(t, err)
 			defer f.Close()
 			onDisk, err := parseManifest(f)
 			require.NoError(t, err)
-			assert.Equal(t, hash.Hash{}, onDisk.root)
+			assert.Equal(t, mc.root, onDisk.root)
 			c := commitTestChunk(t, st, 9)
 			require.NoError(t, st.Close())
 
-			st = openTestJournalingStore(t, dir, JournalLockOrFail)
+			st = openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
 			defer func() { require.NoError(t, st.Close()) }()
 			requireRoot(t, st, c.Hash())
 		})

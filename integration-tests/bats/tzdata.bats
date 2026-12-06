@@ -9,10 +9,20 @@ TEST_NAME="dolt-tzdata"
 TEST_IMAGE="$TEST_NAME:bookworm-slim"
 
 setup_file() {
+    skip_if_remote
+    skiponwindows "GitHub's Windows runners cannot run the Linux containers these tests build"
+
+    # Docker isn't available on GitHub's macOS runners
+    if [ "$IS_MAC" = true ]; then
+        command -v docker >/dev/null 2>&1 || skip "docker not found on PATH (expected on macOS runners)"
+    fi
+
     WORKSPACE_ROOT=$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)
     export WORKSPACE_ROOT
 
-    docker build -f "$BATS_TEST_DIRNAME/tzdataDockerfile" -t "$TEST_IMAGE" "$WORKSPACE_ROOT"
+    if ! docker image inspect "$TEST_IMAGE" >/dev/null 2>&1; then
+        docker build -f "$BATS_TEST_DIRNAME/tzdataDockerfile" -t "$TEST_IMAGE" "$WORKSPACE_ROOT"
+    fi
 }
 
 # The 'c' prefixes avoid conflicts with binaries on the local bats runner machine. The normal binaries are still
@@ -39,13 +49,14 @@ setup() {
 rm -rf $DOLT_REPOSITORY
 mkdir -p $DOLT_REPOSITORY
 cd $DOLT_REPOSITORY
-dolt config --global --add user.email 'bats@email.fake'
-dolt config --global --add user.name 'Bats Tests'
-dolt init"
+dolt init --name 'Bats Tests' --email 'bats@email.fake'"
 }
 
 teardown() {
-    docker rm -f "$TEST_CONTAINER" >/dev/null 2>&1
+    command -v docker >/dev/null 2>&1 || return 0
+    if [ -n "$TEST_CONTAINER" ]; then
+        docker rm -f "$TEST_CONTAINER" >/dev/null 2>&1
+    fi
 }
 
 # bats test_tags=no_lambda
@@ -63,12 +74,12 @@ teardown() {
     run cdolt sql -q "SELECT CONVERT_TZ('2023-01-01 12:00:00','UTC','America/New_York') AS iana_ok;"
     [ "$status" -eq 0 ]
     [[ "$output" =~ "iana_ok" ]] || false
-    [[ "$output" =~ '2023-01-01 07:00:00' ]] || false
+    [[ "$output" =~ '2023-01-01 07:00:00.000000' ]] || false
     [[ "$output" != *NULL* ]] || false
 
     run cdolt sql -r csv -q "SELECT
   CONVERT_TZ('2007-03-11 2:00:00','US/Eastern','US/Central') AS time1,
   CONVERT_TZ('2007-03-11 3:00:00','US/Eastern','US/Central') AS time2;"
     [[ "$output" =~ "time1,time2" ]] || false
-    [[ "$output" =~ "2007-03-11 01:00:00,2007-03-11 02:00:00" ]] || false
+    [[ "$output" =~ "2007-03-11 01:00:00.000000,2007-03-11 02:00:00.000000" ]] || false
 }

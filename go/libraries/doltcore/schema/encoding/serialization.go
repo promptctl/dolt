@@ -28,6 +28,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/store/types"
+	"github.com/dolthub/dolt/go/store/val"
 )
 
 const (
@@ -39,7 +40,7 @@ const (
 
 // SerializeSchema serializes a schema.Schema as a Flatbuffer message wrapped in a serial.Message.
 func SerializeSchema(ctx context.Context, vrw types.ValueReadWriter, sch schema.Schema) (types.SerialMessage, error) {
-	buf, err := serializeSchemaAsFlatbuffer(sch)
+	buf, err := serializeSchemaAsFlatbuffer(ctx, sch)
 	if err != nil {
 		return nil, err
 	}
@@ -51,9 +52,9 @@ func SerializeSchema(ctx context.Context, vrw types.ValueReadWriter, sch schema.
 	return v, nil
 }
 
-func serializeSchemaAsFlatbuffer(sch schema.Schema) ([]byte, error) {
+func serializeSchemaAsFlatbuffer(ctx context.Context, sch schema.Schema) ([]byte, error) {
 	b := fb.NewBuilder(1024)
-	columns := serializeSchemaColumns(b, sch)
+	columns := serializeSchemaColumns(ctx, b, sch)
 	rows := serializeClusteredIndex(b, sch)
 	indexes := serializeSecondaryIndexes(b, sch, sch.Indexes().AllIndexes())
 	checks := serializeChecks(b, sch.Checks().AllChecks())
@@ -75,6 +76,10 @@ func serializeSchemaAsFlatbuffer(sch schema.Schema) ([]byte, error) {
 	serial.TableSchemaAddCollation(b, serial.Collation(sch.GetCollation()))
 	if sch.GetComment() != "" {
 		serial.TableSchemaAddComment(b, comment)
+		hasFeaturesAfterTryAccessors = true
+	}
+	if targetRowSize := sch.GetTargetRowSize(); targetRowSize != val.DefaultTupleLengthTarget {
+		serial.TableSchemaAddTargetRowSize(b, targetRowSize)
 		hasFeaturesAfterTryAccessors = true
 	}
 	if hasFeaturesAfterTryAccessors {
@@ -129,6 +134,7 @@ func deserializeSchemaFromFlatbuffer(ctx context.Context, buf []byte) (schema.Sc
 
 	sch.SetCollation(schema.Collation(s.Collation()))
 	sch.SetComment(string(s.Comment()))
+	sch.SetTargetRowSize(s.TargetRowSize())
 
 	return sch, nil
 }
@@ -213,7 +219,7 @@ func deserializeClusteredIndex(s *serial.TableSchema) ([]int, error) {
 	return pkOrdinals, nil
 }
 
-func serializeSchemaColumns(b *fb.Builder, sch schema.Schema) fb.UOffsetT {
+func serializeSchemaColumns(ctx context.Context, b *fb.Builder, sch schema.Schema) fb.UOffsetT {
 	cols := sch.GetAllCols().GetColumns()
 	offs := make([]fb.UOffsetT, len(cols))
 
@@ -247,7 +253,7 @@ func serializeSchemaColumns(b *fb.Builder, sch schema.Schema) fb.UOffsetT {
 		do := b.CreateString(defVal)
 		ou := b.CreateString(onUpdateVal)
 
-		typeString := sqlTypeString(col.TypeInfo)
+		typeString := sqlTypeString(ctx, col.TypeInfo)
 		to := b.CreateString(typeString)
 		no := b.CreateString(col.Name)
 
@@ -259,7 +265,7 @@ func serializeSchemaColumns(b *fb.Builder, sch schema.Schema) fb.UOffsetT {
 		// schema.Schema determines display order
 		serial.ColumnAddDisplayOrder(b, int16(i))
 		serial.ColumnAddTag(b, col.Tag)
-		serial.ColumnAddEncoding(b, encodingFromTypeinfo(col.TypeInfo))
+		serial.ColumnAddEncoding(b, serial.Encoding(col.TypeInfo.Encoding()))
 		serial.ColumnAddPrimaryKey(b, col.IsPartOfPK)
 		serial.ColumnAddAutoIncrement(b, col.AutoIncrement)
 		serial.ColumnAddNullable(b, col.IsNullable())
@@ -268,7 +274,26 @@ func serializeSchemaColumns(b *fb.Builder, sch schema.Schema) fb.UOffsetT {
 		if onUpdateVal != "" {
 			serial.ColumnAddOnUpdateValue(b, ou)
 		}
-		serial.ColumnAddHidden(b, false)
+
+		// Only write the adaptive encoding field if the column uses adaptive encoding. This will force older clients that
+		// don't know about this field to update in order to read it. Older versions of Dolt ignored the serialized
+		// |encoding| field and inferred the encoding based on column type, which means they would try to interpret an
+		// adaptive encoded field as a literal value.
+		if usesAdaptiveEncoding(col) {
+			serial.ColumnAddUsesAdaptiveEncoding(b, true)
+			serial.ColumnAddAdaptiveEncodingBreakingChange(b, true)
+		}
+		if col.TypeInfo.Encoding() == val.CommitAddrEnc {
+			serial.ColumnAddUsesCommitAddrEncoding(b, true)
+		}
+
+		if col.Hidden {
+			serial.ColumnAddHidden(b, col.Hidden)
+		}
+
+		if col.SystemHidden {
+			serial.ColumnAddHiddenSystem(b, col.SystemHidden)
+		}
 		offs[i] = serial.ColumnEnd(b)
 	}
 
@@ -278,6 +303,16 @@ func serializeSchemaColumns(b *fb.Builder, sch schema.Schema) fb.UOffsetT {
 		b.PrependUOffsetT(offs[i])
 	}
 	return b.EndVector(len(offs))
+}
+
+func usesAdaptiveEncoding(col schema.Column) bool {
+	switch col.TypeInfo.Encoding() {
+	// val.ExtendedAdaptiveEnc is absent from this list because the extended types have their own ser / deser logic
+	case val.BytesAdaptiveEnc, val.StringAdaptiveEnc, val.GeomAdaptiveEnc, val.JsonAdaptiveEnc:
+		return true
+	default:
+		return false
+	}
 }
 
 func serializeHiddenKeylessColumns(b *fb.Builder) (id, card fb.UOffsetT) {
@@ -340,10 +375,11 @@ func deserializeColumns(ctx context.Context, s *serial.TableSchema) ([]schema.Co
 		if err != nil {
 			return nil, err
 		}
-		sqlType, err := typeinfoFromSqlType(string(c.SqlType()))
+		sqlType, err := typeinfoFromSqlType(ctx, string(c.SqlType()))
 		if err != nil {
 			return nil, err
 		}
+		sqlType = sqlType.WithEncoding(val.Encoding(c.Encoding()))
 
 		var defVal, generatedVal, onUpdateVal string
 		if c.DefaultValue() != nil {
@@ -371,6 +407,8 @@ func deserializeColumns(ctx context.Context, s *serial.TableSchema) ([]schema.Co
 			AutoIncrement: c.AutoIncrement(),
 			Comment:       string(c.Comment()),
 			Constraints:   constraintsFromSerialColumn(&c),
+			Hidden:        c.Hidden(),
+			SystemHidden:  c.HiddenSystem(),
 		}
 	}
 	return cols, nil
@@ -383,6 +421,10 @@ func serializeSecondaryIndexes(b *fb.Builder, sch schema.Schema, indexes []schem
 		idx := indexes[i]
 		no := b.CreateString(idx.Name())
 		co := b.CreateString(idx.Comment())
+		var predOffset fb.UOffsetT
+		if idx.Predicate() != "" {
+			predOffset = b.CreateString(idx.Predicate())
+		}
 
 		// serialize indexed columns
 		tags := idx.IndexedColumnTags()
@@ -409,6 +451,37 @@ func serializeSecondaryIndexes(b *fb.Builder, sch schema.Schema, indexes []schem
 			b.PrependUint16(prefixLengths[j])
 		}
 		po := b.EndVector(len(prefixLengths))
+
+		// serialize column orders
+		var descendingOff, nullsLastOff fb.UOffsetT
+		columnOrders := idx.ColumnOrders()
+		if len(columnOrders) > 0 {
+			serial.IndexStartDescendingVector(b, len(columnOrders))
+			for j := len(columnOrders) - 1; j >= 0; j-- {
+				b.PrependBool(columnOrders[j].Descending)
+			}
+			descendingOff = b.EndVector(len(columnOrders))
+			serial.IndexStartNullsLastVector(b, len(columnOrders))
+			for j := len(columnOrders) - 1; j >= 0; j-- {
+				b.PrependBool(columnOrders[j].NullsLast)
+			}
+			nullsLastOff = b.EndVector(len(columnOrders))
+		}
+
+		// serialize operator classes
+		var opClassesOff fb.UOffsetT
+		opClasses := idx.OpClasses()
+		if len(opClasses) > 0 {
+			opClassOffs := make([]fb.UOffsetT, len(opClasses))
+			for j := range opClasses {
+				opClassOffs[j] = b.CreateString(opClasses[j])
+			}
+			serial.IndexStartOpClassesVector(b, len(opClasses))
+			for j := len(opClasses) - 1; j >= 0; j-- {
+				b.PrependUOffsetT(opClassOffs[j])
+			}
+			opClassesOff = b.EndVector(len(opClasses))
+		}
 
 		var ftInfo fb.UOffsetT
 		if idx.IsFullText() {
@@ -437,6 +510,19 @@ func serializeSecondaryIndexes(b *fb.Builder, sch schema.Schema, indexes []schem
 		if idx.IsVector() {
 			serial.IndexAddVectorKey(b, true)
 			serial.IndexAddVectorInfo(b, vectorInfo)
+		}
+		if idx.Predicate() != "" {
+			serial.IndexAddPredicate(b, predOffset)
+		}
+		if len(columnOrders) > 0 {
+			serial.IndexAddDescending(b, descendingOff)
+			serial.IndexAddNullsLast(b, nullsLastOff)
+		}
+		if len(opClasses) > 0 {
+			serial.IndexAddOpClasses(b, opClassesOff)
+		}
+		if idx.NullsNotDistinct() {
+			serial.IndexAddNullsNotDistinct(b, true)
 		}
 		offs[i] = serial.IndexEnd(b)
 	}
@@ -468,6 +554,22 @@ func deserializeSecondaryIndexes(sch schema.Schema, s *serial.TableSchema) error
 			return err
 		}
 
+		var columnOrders []sql.IndexColumnOrder
+		if idx.DescendingLength() > 0 {
+			columnOrders = make([]sql.IndexColumnOrder, idx.DescendingLength())
+			for j := range columnOrders {
+				columnOrders[j] = sql.IndexColumnOrder{Descending: idx.Descending(j), NullsLast: idx.NullsLast(j)}
+			}
+		}
+
+		var opClasses []string
+		if idx.OpClassesLength() > 0 {
+			opClasses = make([]string, idx.OpClassesLength())
+			for j := range opClasses {
+				opClasses[j] = string(idx.OpClasses(j))
+			}
+		}
+
 		name := string(idx.Name())
 		props := schema.IndexProperties{
 			IsUnique:           idx.UniqueKey(),
@@ -476,6 +578,10 @@ func deserializeSecondaryIndexes(sch schema.Schema, s *serial.TableSchema) error
 			IsVector:           idx.VectorKey(),
 			IsUserDefined:      !idx.SystemDefined(),
 			Comment:            string(idx.Comment()),
+			Predicate:          string(idx.Predicate()),
+			ColumnOrders:       columnOrders,
+			OpClasses:          opClasses,
+			NullsNotDistinct:   idx.NullsNotDistinct(),
 			FullTextProperties: fti,
 			VectorProperties:   vi,
 		}
@@ -516,6 +622,7 @@ func serializeChecks(b *fb.Builder, checks []schema.Check) fb.UOffsetT {
 		serial.CheckConstraintAddEnforced(b, checks[i].Enforced())
 		serial.CheckConstraintAddExpression(b, eo)
 		serial.CheckConstraintAddName(b, no)
+		serial.CheckConstraintAddIsNotValid(b, checks[i].IsNotValid())
 		offs[i] = serial.CheckConstraintEnd(b)
 	}
 
@@ -535,7 +642,7 @@ func deserializeChecks(sch schema.Schema, s *serial.TableSchema) error {
 			return err
 		}
 		n, e := string(c.Name()), string(c.Expression())
-		if _, err := coll.AddCheck(n, e, c.Enforced()); err != nil {
+		if _, err := coll.AddCheck(n, e, c.Enforced(), c.IsNotValid()); err != nil {
 			return err
 		}
 	}
@@ -579,6 +686,17 @@ func serializeVectorInfo(b *fb.Builder, idx schema.Index) fb.UOffsetT {
 	switch props.DistanceType {
 	case vector.DistanceL2Squared{}:
 		serial.VectorInfoAddDistanceType(b, serial.DistanceTypeL2_Squared)
+	case vector.DistanceEuclidean{}:
+		// DistanceEuclidean produces the same ordering as DistanceL2Squared, so they build identical indexes.
+		serial.VectorInfoAddDistanceType(b, serial.DistanceTypeL2_Squared)
+	case vector.DistanceCosine{}:
+		serial.VectorInfoAddDistanceType(b, serial.DistanceTypeCosine)
+	case vector.DistanceInnerProduct{}:
+		serial.VectorInfoAddDistanceType(b, serial.DistanceTypeInnerProduct)
+	case vector.DistanceL1{}:
+		serial.VectorInfoAddDistanceType(b, serial.DistanceTypeL1)
+	default:
+		panic(fmt.Sprintf("unsupported distance type for vector index: %v", props.DistanceType))
 	}
 
 	return serial.VectorInfoEnd(b)
@@ -630,6 +748,18 @@ func deserializeVectorInfo(idx *serial.Index) (schema.VectorProperties, error) {
 		return schema.VectorProperties{
 			DistanceType: vector.DistanceL2Squared{},
 		}, nil
+	case serial.DistanceTypeCosine:
+		return schema.VectorProperties{
+			DistanceType: vector.DistanceCosine{},
+		}, nil
+	case serial.DistanceTypeInnerProduct:
+		return schema.VectorProperties{
+			DistanceType: vector.DistanceInnerProduct{},
+		}, nil
+	case serial.DistanceTypeL1:
+		return schema.VectorProperties{
+			DistanceType: vector.DistanceL1{},
+		}, nil
 	}
 	return schema.VectorProperties{}, fmt.Errorf("unknown distance type in vector index info: %s", vectorInfo.DistanceType())
 }
@@ -667,7 +797,7 @@ func keylessSerialSchema(s *serial.TableSchema) (bool, error) {
 		string(card.Name()) == keylessCardCol, nil
 }
 
-func sqlTypeString(t typeinfo.TypeInfo) string {
+func sqlTypeString(ctx context.Context, t typeinfo.TypeInfo) string {
 	typ := t.ToSqlType()
 	if st, ok := typ.(sql.SpatialColumnType); ok {
 		// for spatial types, we must append the SRID
@@ -688,7 +818,11 @@ func sqlTypeString(t typeinfo.TypeInfo) string {
 
 	// Extended types are string serializable, so we'll just prepend a tag
 	if extendedType, ok := typ.(sql.ExtendedType); ok {
-		serializedType, err := sqltypes.SerializeTypeToString(extendedType)
+		sqlCtx, ok := ctx.(*sql.Context)
+		if !ok {
+			panic("SQL context needed for extended type deserialization")
+		}
+		serializedType, err := sqltypes.SerializeTypeToString(sqlCtx, extendedType)
 		if err != nil {
 			panic(err)
 		}
@@ -698,16 +832,12 @@ func sqlTypeString(t typeinfo.TypeInfo) string {
 	return typ.String()
 }
 
-func typeinfoFromSqlType(s string) (typeinfo.TypeInfo, error) {
-	sqlType, err := planbuilder.ParseColumnTypeString(s)
+func typeinfoFromSqlType(ctx context.Context, s string) (typeinfo.TypeInfo, error) {
+	sqlType, err := planbuilder.ParseColumnTypeString(ctx, s)
 	if err != nil {
 		return nil, err
 	}
 	return typeinfo.FromSqlType(sqlType)
-}
-
-func encodingFromTypeinfo(t typeinfo.TypeInfo) serial.Encoding {
-	return schema.EncodingFromSqlType(t.ToSqlType())
 }
 
 func constraintsFromSerialColumn(col *serial.Column) (cc []schema.ColConstraint) {

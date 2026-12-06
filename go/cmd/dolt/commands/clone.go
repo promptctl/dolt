@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package commands
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path"
 	"strings"
@@ -33,6 +40,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/events"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/earl"
+	"github.com/dolthub/dolt/go/store/datas/pull"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -107,7 +115,7 @@ func (cmd CloneCmd) Exec(ctx context.Context, commandStr string, args []string, 
 	return 0
 }
 
-func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEnv) errhand.VerboseError {
+func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEnv) (verr errhand.VerboseError) {
 	remoteName := apr.GetValueOrDefault(cli.RemoteParam, "origin")
 	branch := apr.GetValueOrDefault(cli.BranchParam, "")
 	singleBranch := apr.Contains(cli.SingleBranchFlag)
@@ -150,9 +158,16 @@ func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEn
 	if verr != nil {
 		return verr
 	}
+	// [LAW:no-silent-failure] the clone's hold is the only one on a git remote's store, so closing it tears
+	// the store down; a failed teardown fails the clone.
+	defer func() {
+		if closeErr := srcDB.Close(); closeErr != nil {
+			verr = errhand.VerboseErrorFromError(errors.Join(verr, closeErr))
+		}
+	}()
 
 	// Create a new Dolt env for the clone
-	clonedEnv, err := actions.EnvForClone(ctx, srcDB.ValueReadWriter().Format(), r, dir, dEnv.FS, dEnv.Version, env.GetCurrentUserHomeDir)
+	clonedEnv, err := actions.EnvForCloneOf(ctx, srcDB, r, dir, dEnv.FS, dEnv.Version, env.GetCurrentUserHomeDir)
 	if err != nil {
 		return errhand.VerboseErrorFromError(err)
 	}
@@ -165,16 +180,13 @@ func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEn
 	// Nil out the old Dolt env so we don't accidentally operate on the wrong database
 	dEnv = nil
 
-	err = actions.CloneRemote(ctx, srcDB, remoteName, branch, singleBranch, depth, clonedEnv)
+	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
+		err = actions.CloneRemote(ctx, srcDB, remoteName, branch, singleBranch, depth, clonedEnv, statsCh)
+	})
 	if err != nil {
-		// If we're cloning into a directory that already exists do not erase it. Otherwise
-		// make best effort to delete the directory we created.
-		if userDirExists {
-			clonedEnv.FS.Delete(dbfactory.DoltDir, true)
-		} else {
-			clonedEnv.FS.Delete(".", true)
-		}
-		return errhand.VerboseErrorFromError(err)
+		// If we're cloning into a directory that already exists do not erase it, only the Dolt state we wrote
+		// into it. Otherwise make best effort to delete the directory we created.
+		return errhand.VerboseErrorFromError(errors.Join(err, actions.AbortIncompleteClone(clonedEnv, userDirExists)))
 	}
 
 	evt := events.GetEventFromContext(ctx)
@@ -190,7 +202,15 @@ func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEn
 		Remote: remoteName,
 	})
 	if err != nil {
-		return errhand.VerboseErrorFromError(err)
+		// The clone is still marked in progress, so the directory it produced is unusable. Remove it rather
+		// than leaving a marked directory behind for the user to clean up by hand.
+		return errhand.VerboseErrorFromError(errors.Join(err, actions.AbortIncompleteClone(clonedEnv, userDirExists)))
+	}
+
+	err = dbfactory.ClearDatabaseInProgress(clonedEnv.FS)
+	if err != nil {
+		// The marker is still on disk, so the clone is unusable however complete it is. Take it with us.
+		return errhand.VerboseErrorFromError(errors.Join(err, actions.AbortIncompleteClone(clonedEnv, userDirExists)))
 	}
 
 	return nil
@@ -233,6 +253,11 @@ func parseArgs(apr *argparser.ArgParseResults) (string, string, errhand.VerboseE
 	return dir, urlStr, nil
 }
 
+// createRemote opens the remote at |remoteUrl| for reading. |cloneRoot| is the absolute path of the directory
+// the local database is being created in, which is where a git remote keeps its cache repository.
+//
+// The remote is opened without the singleton and chunk caches, the way fetch, push and pull open one, so the
+// caller gets a view of its own. The caller owns the returned DoltDB and must close it.
 func createRemote(ctx context.Context, remoteName, remoteUrl string, params map[string]string, dEnv *env.DoltEnv, cloneRoot string) (env.Remote, *doltdb.DoltDB, errhand.VerboseError) {
 	cli.Printf("cloning %s\n", remoteUrl)
 
@@ -241,7 +266,7 @@ func createRemote(ctx context.Context, remoteName, remoteUrl string, params map[
 	if strings.TrimSpace(cloneRoot) != "" {
 		dialer = remoteDialerWithGitCacheRoot{GRPCDialProvider: dEnv, root: cloneRoot}
 	}
-	ddb, err := r.GetRemoteDB(ctx, types.Format_Default, dialer)
+	ddb, err := r.GetRemoteDBWithoutCaching(ctx, types.Format_DOLT, dialer)
 	if err != nil {
 		bdr := errhand.BuildDError("error: failed to get remote db").AddCause(err)
 		return env.NoRemote, nil, bdr.Build()

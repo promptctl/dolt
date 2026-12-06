@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -55,6 +56,11 @@ var ErrNoRefSpecForRemote = errors.New("no refspec for remote")
 var ErrInvalidFetchSpec = errors.New("invalid fetch spec")
 var ErrPullWithRemoteNoUpstream = errors.New("You asked to pull from the remote '%s', but did not specify a branch. Because this is not the default configured remote for your current branch, you must specify a branch.")
 var ErrPullWithNoRemoteAndNoUpstream = errors.New("There is no tracking information for the current branch.\nPlease specify which branch you want to merge with.\n\n\tdolt pull <remote> <branch>\n\nIf you wish to set tracking information for this branch you can do so with:\n\n\t dolt push --set-upstream <remote> <branch>\n")
+var ErrPullWithNoUpstreamMergeRef = goerrors.NewKind("there is no tracking information for the current branch '%s'.\n" +
+	"Please specify which branch you want to merge with:\n\n" +
+	"\tdolt pull %s <branch>\n\n" +
+	"If you wish to set tracking information for this branch, run:\n\n" +
+	"\tdolt push --set-upstream %s %s")
 
 var ErrCurrentBranchHasNoUpstream = goerrors.NewKind("fatal: The current branch %s has no upstream branch.\n" +
 	"To push the current branch and set the remote as upstream, use\n" +
@@ -104,49 +110,63 @@ func (r *Remote) GetParamOrDefault(pName, defVal string) string {
 	return val
 }
 
-// addGitParams adds to params what dbfactory needs to open r when it is a git remote: its name,
-// and where its cache repo lives, from whatever dialer provides.
-func (r *Remote) addGitParams(params map[string]interface{}, dialer dbfactory.GRPCDialProvider) {
-	u, err := earl.Parse(r.Url)
-	if err != nil || u == nil || !strings.HasPrefix(strings.ToLower(u.Scheme), "git+") {
-		return
-	}
-	params[dbfactory.GitRemoteNameParam] = r.Name
-	if p, ok := dialer.(dbfactory.GitCacheRootProvider); ok {
-		if root, ok := p.GitCacheRoot(); ok {
-			params[dbfactory.GitCacheRootParam] = root
-		}
-	}
-	if p, ok := dialer.(dbfactory.GitCacheBaseProvider); ok {
-		if base, ok := p.GitCacheBase(); ok {
-			params[dbfactory.GitCacheBaseParam] = base
-		}
-	}
-}
-
-func (r *Remote) GetRemoteDB(ctx context.Context, nbf *types.NomsBinFormat, dialer dbfactory.GRPCDialProvider) (*doltdb.DoltDB, error) {
+// DBFactoryParams returns a fresh parameter map for opening or identifying this
+// remote. Git cache lookups and database opens must use the same cache root.
+func (r *Remote) DBFactoryParams(dialer dbfactory.GRPCDialProvider) (map[string]interface{}, error) {
 	params := make(map[string]interface{})
 	for k, v := range r.Params {
 		params[k] = v
 	}
 
 	params[dbfactory.GRPCDialProviderParam] = dialer
-	r.addGitParams(params, dialer)
+	u, err := earl.Parse(r.Url)
+	if err != nil {
+		return nil, err
+	}
+	if dbfactory.IsGitRemoteScheme(u.Scheme) {
+		params[dbfactory.GitRemoteNameParam] = r.Name
+		if err := addGitRemoteHistoryConfig(params, dialer); err != nil {
+			return nil, err
+		}
+		if dir, ok := gitRemoteCacheDir(dialer); ok {
+			params[dbfactory.GitCacheRootParam] = dir
+		}
+	}
 
+	return params, nil
+}
+
+// gitRemoteCacheDir is the directory |dialer| keeps git remote cache repos in: the embedder's
+// cache base when it keeps them outside the repository, else <repo root>/.dolt/git-remote-cache.
+func gitRemoteCacheDir(dialer dbfactory.GRPCDialProvider) (string, bool) {
+	if p, ok := dialer.(dbfactory.GitCacheBaseProvider); ok {
+		if base, ok := p.GitCacheBase(); ok {
+			return base, true
+		}
+	}
+	if p, ok := dialer.(dbfactory.GitCacheRootProvider); ok {
+		if root, ok := p.GitCacheRoot(); ok {
+			return filepath.Join(root, dbfactory.DoltDir, dbfactory.GitRemoteCacheDirName), true
+		}
+	}
+	return "", false
+}
+
+func (r *Remote) GetRemoteDB(ctx context.Context, nbf *types.NomsBinFormat, dialer dbfactory.GRPCDialProvider) (*doltdb.DoltDB, error) {
+	params, err := r.DBFactoryParams(dialer)
+	if err != nil {
+		return nil, err
+	}
 	return doltdb.LoadDoltDBWithParams(ctx, nbf, r.Url, filesys2.LocalFS, params)
 }
 
 // Prepare does whatever work is necessary to prepare the remote given to receive pushes. Not all remote types can
 // support this operations and must be prepared manually. For existing remotes, no work is done.
 func (r *Remote) Prepare(ctx context.Context, nbf *types.NomsBinFormat, dialer dbfactory.GRPCDialProvider) error {
-	params := make(map[string]interface{})
-	for k, v := range r.Params {
-		params[k] = v
+	params, err := r.DBFactoryParams(dialer)
+	if err != nil {
+		return err
 	}
-
-	params[dbfactory.GRPCDialProviderParam] = dialer
-	r.addGitParams(params, dialer)
-
 	return dbfactory.PrepareDB(ctx, nbf, r.Url, params)
 }
 
@@ -163,16 +183,41 @@ func (r *Remote) Prepare(ctx context.Context, nbf *types.NomsBinFormat, dialer d
 // for closing the returned [doltdb.DoltDB] when done to release file descriptors and other
 // associated resources.
 func (r *Remote) GetRemoteDBWithoutCaching(ctx context.Context, nbf *types.NomsBinFormat, dialer dbfactory.GRPCDialProvider) (*doltdb.DoltDB, error) {
-	params := make(map[string]interface{})
-	for k, v := range r.Params {
-		params[k] = v
+	params, err := r.DBFactoryParams(dialer)
+	if err != nil {
+		return nil, err
 	}
 	params[dbfactory.DisableSingletonCacheParam] = "true"
 	params[dbfactory.NoCachingParameter] = "true"
-	params[dbfactory.GRPCDialProviderParam] = dialer
-	r.addGitParams(params, dialer)
-
 	return doltdb.LoadDoltDBWithParams(ctx, nbf, r.Url, filesys2.LocalFS, params)
+}
+
+func addGitRemoteHistoryConfig(params map[string]interface{}, dialer dbfactory.GRPCDialProvider) error {
+	var fs filesys2.Filesys = filesys2.LocalFS
+	if p, ok := dialer.(dbfactory.GitCacheRootProvider); ok {
+		if root, ok := p.GitCacheRoot(); ok {
+			var err error
+			fs, err = fs.WithWorkingDir(root)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	cfg, err := loadDoltConfig(GetCurrentUserHomeDir, fs)
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{config.GitRemoteMaxHistoryCommits, config.GitRemoteResetOnPrune} {
+		value, err := cfg.GetString(key)
+		if errors.Is(err, config.ErrConfigParamNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", key, err)
+		}
+		params[key] = value
+	}
+	return nil
 }
 
 func (r Remote) WithParams(params map[string]string) Remote {
@@ -254,9 +299,16 @@ func NewPushOpts[C doltdb.Context](ctx C, apr *argparser.ArgParseResults, rsr Re
 			return nil, nil, ErrAllFlagCannotBeUsedWithRefSpec.New()
 		}
 
-		refSpecNames := apr.Args[1:]
+		refSpecNames := slices.Clone(apr.Args[1:])
 		// validate given refSpec names
-		for _, refSpecName := range refSpecNames {
+		for i, refSpecName := range refSpecNames {
+			if src, dest, hasDest := strings.Cut(refSpecName, ":"); src == "HEAD" {
+				refSpecName = currentBranch.GetPath()
+				if hasDest {
+					refSpecName += ":" + dest
+				}
+				refSpecNames[i] = refSpecName
+			}
 			if len(refSpecName) == 0 {
 				return nil, nil, fmt.Errorf("%w: '%s'", ref.ErrInvalidRefSpec, refSpecName)
 			}
@@ -393,8 +445,14 @@ func getPushTargetFromRefSpec(refSpec ref.RefSpec, currentBranch ref.DoltRef, re
 	var err error
 	switch src.GetType() {
 	case ref.BranchRefType:
+		if !ref.IsValidBranchName(dest.GetPath()) {
+			return nil, fmt.Errorf("%w: '%s'", doltdb.ErrInvBranchName, dest.GetPath())
+		}
 		remoteRef, err = GetTrackingRef(dest, *remote)
 	case ref.TagRefType:
+		if !ref.IsValidTagName(dest.GetPath()) {
+			return nil, fmt.Errorf("%w: '%s'", doltdb.ErrInvTagName, dest.GetPath())
+		}
 		if setUpstream {
 			err = ErrCannotSetUpstreamForTag
 		}
@@ -502,7 +560,8 @@ func ParseRSFromArgs(remName string, args []string) ([]ref.RemoteRefSpec, error)
 		rsStr := args[i]
 		rs, err := ref.ParseRefSpec(rsStr)
 
-		if err != nil {
+		// A tag delete refspec is only meaningful for push.
+		if tagSpec, ok := rs.(ref.TagToTagRefSpec); err != nil || ok && tagSpec.SrcRef(nil) == ref.EmptyTagRef {
 			return nil, fmt.Errorf("%w: '%s'", ErrInvalidFetchSpec, rsStr)
 		}
 
@@ -645,8 +704,11 @@ func WithForce(force bool) PullSpecOpt {
 	}
 }
 
-// NewPullSpec returns a PullSpec for the arguments given. This function validates remote and gets remoteRef
-// for given remoteRefName; if it's not defined, it uses current branch to get its upstream branch if it exists.
+// NewPullSpec builds a [PullSpec] for the given remote and branch. When |remoteRefName|
+// is empty, the merge ref is read from the tracking configuration for the current branch.
+// If the tracking entry exists but has no merge ref set, [ErrPullWithNoUpstreamMergeRef] is
+// returned. When |remoteOnly| is true and no tracking configuration exists, an error is
+// returned rather than falling back to a default.
 func NewPullSpec[C doltdb.Context](
 	ctx C,
 	rsr RepoStateReader[C],
@@ -692,6 +754,9 @@ func NewPullSpec[C doltdb.Context](
 		}
 
 		remoteRef = trackedBranch.Merge.Ref
+		if remoteRef == nil {
+			return nil, ErrPullWithNoUpstreamMergeRef.New(branch.GetPath(), remoteName, remoteName, branch.GetPath())
+		}
 	} else {
 		remoteRef = ref.NewBranchRef(remoteRefName)
 	}
@@ -813,6 +878,39 @@ func GetDefaultBranch(dEnv *DoltEnv, branches []ref.DoltRef) string {
 	}
 
 	return branches[0].GetPath()
+}
+
+// UpstreamRef returns the local ref that is |branchRef|'s upstream.
+//
+// It returns nil when |branchRef| has no BranchConfig (upstream)
+// recorded, when the remote field is empty or unknown, or when that
+// remote's fetch specs do not map the merge ref.
+//
+// The returned ref is not checked for existence.
+func UpstreamRef[C doltdb.Context](rsr RepoStateReader[C], branchRef ref.DoltRef) (ref.DoltRef, error) {
+	branchConfigs, err := rsr.GetBranches()
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO(elianddb): delete a branch's config entry on remote removal,
+	// so there's no ambiguity with an explicit non-remote merge ref.
+	upstream, hasUpstream := branchConfigs.Get(branchRef.GetPath())
+	if !hasUpstream || upstream.Merge.Ref == nil || upstream.Remote == "" {
+		return nil, nil
+	}
+
+	remotes, err := rsr.GetRemotes()
+	if err != nil {
+		return nil, err
+	}
+
+	remote, ok := remotes.Get(upstream.Remote)
+	if !ok {
+		return nil, nil
+	}
+
+	return GetTrackingRef(upstream.Merge.Ref, remote)
 }
 
 // SetRemoteUpstreamForRefSpec set upstream for given RefSpec, remote name and branch ref. It uses given RepoStateWriter

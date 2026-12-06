@@ -27,10 +27,15 @@ func ApplyCmdAttributes(cmd *exec.Cmd) {
 }
 
 func (s *SqlServer) GracefulStop() error {
+	select {
+	case <-s.Done:
+		return s.CmdWaitErr
+	default:
+	}
 	err := s.Cmd.Process.Signal(syscall.SIGTERM)
 	if err != nil {
 		return err
 	}
 	<-s.Done
-	return s.Cmd.Wait()
+	return s.CmdWaitErr
 }

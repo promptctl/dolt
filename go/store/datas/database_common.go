@@ -51,6 +51,7 @@ var (
 	ErrMergeNeeded          = errors.New("dataset head is not ancestor of commit")
 	ErrAlreadyCommitted     = errors.New("dataset head already pointing at given commit")
 	ErrDirtyWorkspace       = errors.New("target has uncommitted changes. --force required to overwrite")
+	ErrHeadNotFound         = errors.New("head of working set not found")
 )
 
 // ErrStaleInfo is a leased head update refused because the dataset's head is
@@ -107,7 +108,7 @@ func (db *database) loadDatasetsRefmap(ctx context.Context, rootHash hash.Hash) 
 		return prolly.AddressMap{}, fmt.Errorf("root hash doesn't exist: %s", rootHash)
 	}
 
-	return parse_storeroot([]byte(val.(types.SerialMessage)), db.nodeStore())
+	return parse_storeroot(val.(types.SerialMessage), db.nodeStore())
 }
 
 type refmapDatasetsMap struct {
@@ -209,18 +210,41 @@ func (db *database) Close() error {
 	return db.ValueStore.Close()
 }
 
-func (db *database) SetHead(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string) (Dataset, error) {
-	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doSetHead(ctx, ds, nil, newHeadAddr, workingSetPath) })
+// Precondition validates a pending update to the dataset map before it's
+// finalized. It receives the current |datasets| and the |targetID| being
+// written, and returning an error aborts the update.
+//
+// It runs on each write attempt, before the database's compare-and-swap,
+// re-validating against the latest datasets when a concurrent
+// write forces a retry.
+type Precondition func(ctx context.Context, datasets prolly.AddressMap, targetID string) error
+
+func (db *database) SetHead(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, preconditions ...Precondition) (Dataset, error) {
+	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doSetHead(ctx, ds, newHeadAddr, workingSetPath, preconditions) })
 }
 
-func (db *database) SetHeadIfAt(ctx context.Context, ds Dataset, expected, newHeadAddr hash.Hash, workingSetPath string) (Dataset, error) {
-	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doSetHead(ctx, ds, &expected, newHeadAddr, workingSetPath) })
+// HeadIsAt is the lease of a compare-and-swap on one dataset: the update
+// goes ahead only while the head it replaces is |expected|, and refuses with
+// ErrStaleInfo otherwise. As a Precondition it is checked against the root
+// the update replaces, and again on every optimistic-lock retry, so a
+// concurrent writer that moves the dataset is refused rather than
+// overwritten. A head already at |newHeadAddr| is what the update asks for,
+// so it satisfies the lease: a retried push whose first attempt landed, or a
+// peer that pushed the same commit.
+func HeadIsAt(expected, newHeadAddr hash.Hash) Precondition {
+	return func(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
+		curr, err := datasets.Get(ctx, targetID)
+		if err != nil {
+			return err
+		}
+		if curr != expected && curr != newHeadAddr {
+			return ErrStaleInfo
+		}
+		return nil
+	}
 }
 
-// doSetHead sets ds's head to addr. A non-nil |expected| makes it a
-// compare-and-swap: the update refuses with ErrStaleInfo unless the head it
-// replaces is |expected|.
-func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Hash, addr hash.Hash, workingSetPath string) error {
+func (db *database) doSetHead(ctx context.Context, ds Dataset, addr hash.Hash, workingSetPath string, preconditions []Precondition) error {
 	newHead, err := db.readHead(ctx, addr)
 	if err != nil {
 		return err
@@ -270,22 +294,16 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 		return fmt.Errorf("Unrecognized dataset value: %s", headType)
 	}
 
-	return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+	_, err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+		for _, check := range preconditions {
+			if err := check(ctx, am, ds.ID()); err != nil {
+				return prolly.AddressMap{}, err
+			}
+		}
+
 		curr, err := am.Get(ctx, ds.ID())
 		if err != nil {
 			return prolly.AddressMap{}, err
-		}
-		h, err := newVal.Hash(db.Format())
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		// Read from the root this update replaces, and re-read on every
-		// optimistic-lock retry, so the lease is checked against the head
-		// actually being overwritten. A head already at |h| is what the
-		// update asks for, so it satisfies the lease: a retried push whose
-		// first attempt landed, or a peer that pushed the same commit.
-		if expected != nil && curr != *expected && curr != h {
-			return prolly.AddressMap{}, ErrStaleInfo
 		}
 		if curr != (hash.Hash{}) {
 			currHead, err := db.readHead(ctx, curr)
@@ -297,6 +315,10 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 				return prolly.AddressMap{}, fmt.Errorf("cannot change type of head; currently points at %s but new value would point at %s", currType, headType)
 			}
 		}
+		h, err := newVal.Hash(db.Format())
+		if err != nil {
+			return prolly.AddressMap{}, err
+		}
 
 		var newWSHash hash.Hash
 		if workingSetPath != "" {
@@ -304,7 +326,12 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 			if err != nil {
 				return prolly.AddressMap{}, err
 			}
-			// If the current root has a working set, update it. Do nothing if it doesn't exist.
+			cmtRtHsh, err := GetCommitRootHash(newVal)
+			if err != nil {
+				return prolly.AddressMap{}, err
+			}
+			// If the current root has a working set, assert it isn't dirty and then update it.
+			// If this branch does not have a working set yet, create it to match the commit contents.
 			if hasWS {
 				currWSHash, err := am.Get(ctx, workingSetPath)
 				if err != nil {
@@ -317,11 +344,6 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 				}
 
 				if _, ok := targetCmt.(types.SerialMessage); ok {
-					cmtRtHsh, err := GetCommitRootHash(newVal)
-					if err != nil {
-						return prolly.AddressMap{}, err
-					}
-
 					// TODO - construct new meta instance rather than using the default
 					updateWS := workingset_flatbuffer(cmtRtHsh, &cmtRtHsh, nil, nil, nil)
 					ref, err := db.WriteValue(ctx, types.SerialMessage(updateWS))
@@ -334,6 +356,14 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 					// modern storage.
 					return prolly.AddressMap{}, errors.New("Modern Dolt Database required.")
 				}
+			} else {
+				// TODO - construct new meta instance rather than using the default
+				updateWS := workingset_flatbuffer(cmtRtHsh, &cmtRtHsh, nil, nil, nil)
+				ref, err := db.WriteValue(ctx, types.SerialMessage(updateWS))
+				if err != nil {
+					return prolly.AddressMap{}, err
+				}
+				newWSHash = ref.TargetHash()
 			}
 		}
 
@@ -352,15 +382,17 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, expected *hash.Ha
 
 		return ae.Flush(ctx)
 	})
+
+	return err
 }
 
-func (db *database) FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, wsPath string) (Dataset, error) {
+func (db *database) FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, wsPath string, allowDirtyWorking bool) (Dataset, error) {
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
-		return db.doFastForward(ctx, ds, newHeadAddr, wsPath)
+		return db.doFastForward(ctx, ds, newHeadAddr, wsPath, allowDirtyWorking)
 	})
 }
 
-func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string) error {
+func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, allowDirtyWorking bool) error {
 	newHead, err := db.readHead(ctx, newHeadAddr)
 	if err != nil {
 		return err
@@ -402,7 +434,7 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 		}
 	}
 
-	err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+	_, err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 		curr, err := am.Get(ctx, ds.ID())
 		if err != nil {
 			return prolly.AddressMap{}, err
@@ -426,7 +458,12 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 			if err != nil {
 				return prolly.AddressMap{}, err
 			}
-			// If the current root has a working set, update it. Do nothing if it doesn't exist.
+			cmtRtHsh, err := GetCommitRootHash(cmtValue)
+			if err != nil {
+				return prolly.AddressMap{}, err
+			}
+			// If the current root has a working set, assert it isn't dirty before updating it.
+			// Otherwise, create a new working set with the incoming root hash.
 			if hasWS {
 				currWSHash, err := am.Get(ctx, workingSetPath)
 				if err != nil {
@@ -446,7 +483,7 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 
 					stagedHash := hash.New(msg.StagedRootAddrBytes())
 					workingSetHash := hash.New(msg.WorkingRootAddrBytes())
-					if stagedHash != workingSetHash {
+					if !allowDirtyWorking && stagedHash != workingSetHash {
 						return prolly.AddressMap{}, ErrDirtyWorkspace
 					}
 
@@ -463,11 +500,6 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 						return prolly.AddressMap{}, ErrDirtyWorkspace
 					}
 
-					cmtRtHsh, err := GetCommitRootHash(cmtValue)
-					if err != nil {
-						return prolly.AddressMap{}, err
-					}
-
 					// TODO - construct new meta instance rather than using the default
 					updateWS := workingset_flatbuffer(cmtRtHsh, &cmtRtHsh, nil, nil, nil)
 					ref, err := db.WriteValue(ctx, types.SerialMessage(updateWS))
@@ -480,6 +512,13 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 					// modern storage.
 					return prolly.AddressMap{}, errors.New("Modern Dolt Database required.")
 				}
+			} else {
+				updateWS := workingset_flatbuffer(cmtRtHsh, &cmtRtHsh, nil, nil, nil)
+				ref, err := db.WriteValue(ctx, types.SerialMessage(updateWS))
+				if err != nil {
+					return prolly.AddressMap{}, err
+				}
+				newWSHash = ref.TargetHash()
 			}
 		}
 
@@ -509,23 +548,36 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 	return err
 }
 
+// BuildNewCommit creates a new commit for the dataset with the value and options given. An ordinary commit must
+// have the current dataset head among its parents. An amend commit must name the current dataset head in
+// [CommitOptions.AmendedCommit]. A force commit skips head validation.
 func (db *database) BuildNewCommit(ctx context.Context, ds Dataset, v types.Value, opts CommitOptions) (*Commit, error) {
-	if !opts.Amend {
-		headAddr, ok := ds.MaybeHeadAddr()
-		if ok {
-			if len(opts.Parents) == 0 {
-				opts.Parents = []hash.Hash{headAddr}
-			} else {
-				if !hasParentHash(opts, headAddr) {
-					return nil, ErrMergeNeeded
-				}
-			}
+	if opts.Force && !opts.AmendedCommit.IsEmpty() {
+		return nil, errors.New("datas: the Force and AmendedCommit commit options are mutually exclusive")
+	}
+	headAddr, hasHead := ds.MaybeHeadAddr()
+	if !opts.AmendedCommit.IsEmpty() {
+		if !hasHead {
+			return nil, fmt.Errorf("cannot amend head of dataset '%s': dataset has no head: %w",
+				ds.ID(), ErrMergeNeeded)
+		}
+		if headAddr != opts.AmendedCommit {
+			return nil, fmt.Errorf("cannot amend head of dataset '%s': is at %s but expected %s: %w",
+				ds.ID(), headAddr, opts.AmendedCommit, ErrMergeNeeded)
+		}
+	} else if hasHead && !opts.Force {
+		if len(opts.Parents) == 0 {
+			opts.Parents = []hash.Hash{headAddr}
+		} else if !hasParentHash(opts, headAddr) {
+			return nil, ErrMergeNeeded
 		}
 	}
 
 	return newCommitForValue(ctx, ds.db.chunkStore(), ds.db, ds.db.nodeStore(), v, opts)
 }
 
+// Commit writes a new commit to the database and updates the dataset head to point at it.
+// Only useful when establishing the first commit on a new HEAD.
 func (db *database) Commit(ctx context.Context, ds Dataset, v types.Value, opts CommitOptions) (Dataset, error) {
 	commit, err := db.BuildNewCommit(ctx, ds, v, opts)
 	if err != nil {
@@ -534,56 +586,19 @@ func (db *database) Commit(ctx context.Context, ds Dataset, v types.Value, opts 
 	return db.WriteCommit(ctx, ds, commit)
 }
 
+// WriteCommit writes the given commit to the database and updates the dataset head to point at it.
+// This method is only ever used when initializing the first commit in a new database, and isn't generally safe to use
+// for other use cases. Use CommitDatasets instead.
 func (db *database) WriteCommit(ctx context.Context, ds Dataset, commit *Commit) (Dataset, error) {
-	currentAddr, _ := ds.MaybeHeadAddr()
-
-	val := commit.NomsValue()
-
-	_, err := db.WriteValue(ctx, val)
-	if err != nil {
-		return Dataset{}, err
-	}
-
-	return db.doHeadUpdate(
-		ctx,
-		ds,
-		func(ds Dataset) error {
-			return db.doCommit(ctx, ds.ID(), currentAddr, val)
-		},
-	)
+	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
+		_, err := db.CommitDatasets(ctx, []DatasetUpdate{PrebuiltCommitUpdate{CommitDS: ds, Commit: commit}})
+		return err
+	})
 }
 
 // Calls db.Commit with empty CommitOptions{}.
 func CommitValue(ctx context.Context, db Database, ds Dataset, v types.Value) (Dataset, error) {
-	return db.Commit(ctx, ds, v, CommitOptions{})
-}
-func (db *database) doCommit(ctx context.Context, datasetID string, datasetCurrentAddr hash.Hash, newCommitValue types.Value) error {
-	return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
-		curr, err := am.Get(ctx, datasetID)
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		if curr != datasetCurrentAddr {
-			return prolly.AddressMap{}, ErrMergeNeeded
-		}
-		h, err := newCommitValue.Hash(db.Format())
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		if curr != (hash.Hash{}) {
-			if curr == h {
-				return prolly.AddressMap{}, ErrAlreadyCommitted
-			}
-		}
-
-		ae := am.Editor()
-		err = ae.Update(ctx, datasetID, h)
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-
-		return ae.Flush(ctx)
-	})
+	return db.Commit(ctx, ds, v, CommitOptions{Meta: &CommitMeta{}})
 }
 
 func mergeNeeded(currentAddr hash.Hash, ancestorAddr hash.Hash) bool {
@@ -607,7 +622,7 @@ func (db *database) Tag(ctx context.Context, ds Dataset, commitAddr hash.Hash, o
 // doTag manages concurrent access the single logical piece of mutable state: the current Root. It uses
 // the same optimistic writing algorithm as doCommit (see above).
 func (db *database) doTag(ctx context.Context, datasetID string, tagAddr hash.Hash) error {
-	return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+	_, err := db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 		curr, err := am.Get(ctx, datasetID)
 		if err != nil {
 			return prolly.AddressMap{}, err
@@ -622,6 +637,8 @@ func (db *database) doTag(ctx context.Context, datasetID string, tagAddr hash.Ha
 		}
 		return ae.Flush(ctx)
 	})
+
+	return err
 }
 
 func (db *database) SetTuple(ctx context.Context, ds Dataset, val []byte) (Dataset, error) {
@@ -630,7 +647,7 @@ func (db *database) SetTuple(ctx context.Context, ds Dataset, val []byte) (Datas
 		return Dataset{}, err
 	}
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
-		return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+		_, err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 			ae := am.Editor()
 			err := ae.Update(ctx, ds.ID(), tupleAddr)
 			if err != nil {
@@ -638,6 +655,7 @@ func (db *database) SetTuple(ctx context.Context, ds Dataset, val []byte) (Datas
 			}
 			return ae.Flush(ctx)
 		})
+		return err
 	})
 }
 
@@ -647,7 +665,7 @@ func (db *database) SetStatsRef(ctx context.Context, ds Dataset, mapAddr hash.Ha
 		return Dataset{}, err
 	}
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
-		return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+		_, err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 			ae := am.Editor()
 			err := ae.Update(ctx, ds.ID(), statAddr)
 			if err != nil {
@@ -655,6 +673,7 @@ func (db *database) SetStatsRef(ctx context.Context, ds Dataset, mapAddr hash.Ha
 			}
 			return ae.Flush(ctx)
 		})
+		return err
 	})
 }
 
@@ -666,7 +685,7 @@ func (db *database) UpdateStashList(ctx context.Context, ds Dataset, stashListAd
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
 		// TODO: this function needs concurrency control for using stash in SQL context
 		// this will update the dataset for stashes address map
-		return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+		_, err := db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 			ae := am.Editor()
 			err := ae.Update(ctx, ds.ID(), stashListAddr)
 			if err != nil {
@@ -674,43 +693,14 @@ func (db *database) UpdateStashList(ctx context.Context, ds Dataset, stashListAd
 			}
 			return ae.Flush(ctx)
 		})
+		return err
 	})
 }
 
 func (db *database) UpdateWorkingSet(ctx context.Context, ds Dataset, workingSetSpec WorkingSetSpec, prevHash hash.Hash) (Dataset, error) {
-	return db.doHeadUpdate(
-		ctx,
-		ds,
-		func(ds Dataset) error {
-			addr, err := newWorkingSet(ctx, db, workingSetSpec)
-			if err != nil {
-				return err
-			}
-			return db.doUpdateWorkingSet(ctx, ds.ID(), addr, prevHash)
-		},
-	)
-}
-
-// Update the entry in the datasets map for |datasetID| to point to the address of a new
-// |workingSet|. Unlike |doCommit|, |doTag|, etc., this method requires a
-// compare-and-set for the current target hash of the datasets entry, and will
-// return an error if the application is working with a stale value for the
-// workingset.
-func (db *database) doUpdateWorkingSet(ctx context.Context, datasetID string, addr hash.Hash, currHash hash.Hash) error {
-	return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
-		curr, err := am.Get(ctx, datasetID)
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		if curr != currHash {
-			return prolly.AddressMap{}, ErrOptimisticLockFailed
-		}
-		ae := am.Editor()
-		err = ae.Update(ctx, datasetID, addr)
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		return ae.Flush(ctx)
+	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
+		_, err := db.CommitDatasets(ctx, []DatasetUpdate{WorkingSetUpdate{WorkingSetDS: ds.ID(), WorkingSet: workingSetSpec, PrevWsHash: prevHash}})
+		return err
 	})
 }
 
@@ -727,95 +717,79 @@ func (db *database) PersistGhostCommitIDs(ctx context.Context, ghosts hash.HashS
 	return err
 }
 
-// CommitWithWorkingSet updates two Datasets atomically: the working set, and its corresponding HEAD. Uses the same
-// global locking mechanism as UpdateWorkingSet.
-// The current dataset head will be filled in as the first parent of the new commit if not already present.
-func (db *database) CommitWithWorkingSet(
+// CommitDatasets updates the given Datasets atomically.
+func (db *database) CommitDatasets(
 	ctx context.Context,
-	commitDS, workingSetDS Dataset,
-	val types.Value, workingSetSpec WorkingSetSpec,
-	prevWsHash hash.Hash, opts CommitOptions,
-) (Dataset, Dataset, error) {
-	wsAddr, err := newWorkingSet(ctx, db, workingSetSpec)
-	if err != nil {
-		return Dataset{}, Dataset{}, err
+	atomicCommit []DatasetUpdate,
+) ([]Dataset, error) {
+	if len(atomicCommit) == 0 {
+		return []Dataset{}, nil
+	}
+	pending := make([]writtenDatasetUpdate, len(atomicCommit))
+	seen := make(map[string]struct{}, len(atomicCommit))
+
+	for i, cmt := range atomicCommit {
+		if err := ValidateDatasetId(cmt.DatasetID()); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[cmt.DatasetID()]; ok {
+			return nil, fmt.Errorf("duplicate dataset update: %s", cmt.DatasetID())
+		}
+		seen[cmt.DatasetID()] = struct{}{}
+		built, err := cmt.build(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+		pending[i] = built
 	}
 
-	// Prepend the current head hash to the list of parents if one was provided. This is only necessary if parents were
-	// provided because we fill it in automatically in buildNewCommit otherwise.
-	if len(opts.Parents) > 0 && !opts.Amend {
-		headHash, ok := commitDS.MaybeHeadAddr()
-		if ok {
-			if !hasParentHash(opts, headHash) {
-				opts.Parents = append([]hash.Hash{headHash}, opts.Parents...)
+	currentDatasets, err := db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+		ae := am.Editor()
+
+		for _, built := range pending {
+			for _, condition := range built.Preconditions {
+				current, err := am.Get(ctx, condition.DatasetID)
+				if err != nil {
+					return prolly.AddressMap{}, err
+				}
+				matches := current == condition.ExpectedHead
+				if condition.NotEqual {
+					matches = !matches
+				}
+
+				if !matches {
+					if condition.OnFailure != nil {
+						return prolly.AddressMap{}, condition.OnFailure
+					}
+					return prolly.AddressMap{}, ErrOptimisticLockFailed
+				}
 			}
 		}
-	}
 
-	commit, err := db.BuildNewCommit(ctx, commitDS, val, opts)
-	if err != nil {
-		return Dataset{}, Dataset{}, err
-	}
+		for i, built := range pending {
+			if err := ae.Update(ctx, atomicCommit[i].DatasetID(), built.NewHead); err != nil {
+				return prolly.AddressMap{}, err
+			}
+		}
 
-	commitRef, err := db.WriteValue(ctx, commit.NomsValue())
-	if err != nil {
-		return Dataset{}, Dataset{}, err
-	}
-
-	commitValRef, err := types.ToRefOfValue(commitRef, db.Format())
-	if err != nil {
-		return Dataset{}, Dataset{}, err
-	}
-
-	currDSHash, _ := commitDS.MaybeHeadAddr()
-
-	err = db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
-		currWS, err := am.Get(ctx, workingSetDS.ID())
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		if currWS != prevWsHash {
-			return prolly.AddressMap{}, ErrOptimisticLockFailed
-		}
-		currDS, err := am.Get(ctx, commitDS.ID())
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		if currDS != currDSHash {
-			return prolly.AddressMap{}, ErrMergeNeeded
-		}
-		ae := am.Editor()
-		err = ae.Update(ctx, commitDS.ID(), commitValRef.TargetHash())
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
-		err = ae.Update(ctx, workingSetDS.ID(), wsAddr)
-		if err != nil {
-			return prolly.AddressMap{}, err
-		}
 		return ae.Flush(ctx)
 	})
 
 	if err != nil {
-		return Dataset{}, Dataset{}, err
+		return nil, err
 	}
 
-	currentDatasets, err := db.Datasets(ctx)
-	if err != nil {
-		return Dataset{}, Dataset{}, err
+	updatedDatasets := make([]Dataset, len(atomicCommit))
+	dsMap := DatasetsMap(refmapDatasetsMap{currentDatasets})
+	for i := range atomicCommit {
+		updatedDS, err := db.datasetFromMap(ctx, atomicCommit[i].DatasetID(), dsMap)
+		if err != nil {
+			return nil, err
+		}
+		updatedDatasets[i] = updatedDS
 	}
 
-	commitDS, err = db.datasetFromMap(ctx, commitDS.ID(), currentDatasets)
-	if err != nil {
-		return Dataset{}, Dataset{}, err
-	}
-
-	workingSetDS, err = db.datasetFromMap(ctx, workingSetDS.ID(), currentDatasets)
-	if err != nil {
-		return Dataset{}, Dataset{}, err
-	}
-
-	return commitDS, workingSetDS, nil
+	return updatedDatasets, nil
 }
 
 func (db *database) Delete(ctx context.Context, ds Dataset, wsIDStr string) (Dataset, error) {
@@ -825,7 +799,7 @@ func (db *database) Delete(ctx context.Context, ds Dataset, wsIDStr string) (Dat
 func (db *database) update(
 	ctx context.Context,
 	editFB func(context.Context, prolly.AddressMap) (prolly.AddressMap, error),
-) error {
+) (prolly.AddressMap, error) {
 	var (
 		err  error
 		root hash.Hash
@@ -834,40 +808,42 @@ func (db *database) update(
 	for {
 		root, err = db.rt.Root(ctx)
 		if err != nil {
-			return err
+			return prolly.AddressMap{}, err
 		}
 
 		var newRootHash hash.Hash
 
 		datasets, err := db.loadDatasetsRefmap(ctx, root)
 		if err != nil {
-			return err
+			return prolly.AddressMap{}, err
 		}
 
 		datasets, err = editFB(ctx, datasets)
 		if err != nil {
-			return err
+			return prolly.AddressMap{}, err
 		}
 
 		data := storeroot_flatbuffer(datasets)
 		r, err := db.WriteValue(ctx, types.SerialMessage(data))
 		if err != nil {
-			return err
+			return prolly.AddressMap{}, err
 		}
 
 		newRootHash = r.TargetHash()
 
 		err = db.tryCommitChunks(ctx, newRootHash, root)
-		if err != ErrOptimisticLockFailed {
-			return err
+		if err == ErrOptimisticLockFailed {
+			continue
 		}
+
+		return datasets, err
 	}
 }
 
 func (db *database) doDelete(ctx context.Context, datasetIDstr string, workingsetIDstr string) error {
 	var firstHash hash.Hash
 
-	return db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
+	_, err := db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
 		curr, err := am.Get(ctx, datasetIDstr)
 		if err != nil {
 			return prolly.AddressMap{}, err
@@ -946,11 +922,13 @@ func (db *database) doDelete(ctx context.Context, datasetIDstr string, workingse
 
 		return ae.Flush(ctx)
 	})
+
+	return err
 }
 
 // GC traverses the database starting at the Root and removes all unreferenced data from persistent storage.
-func (db *database) GC(ctx context.Context, mode types.GCMode, cmp chunks.GCArchiveLevel, oldGenRefs, newGenRefs hash.HashSet, safepointController types.GCSafepointController) error {
-	return db.ValueStore.GC(ctx, mode, cmp, oldGenRefs, newGenRefs, safepointController)
+func (db *database) GC(ctx context.Context, gcConfig chunks.GCConfig, oldGenRefs, newGenRefs hash.HashSet, safepointController types.GCSafepointController) error {
+	return db.ValueStore.GC(ctx, gcConfig, oldGenRefs, newGenRefs, safepointController)
 }
 
 func (db *database) tryCommitChunks(ctx context.Context, newRootHash hash.Hash, currentRootHash hash.Hash) error {

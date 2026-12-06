@@ -25,10 +25,10 @@ import (
 	"github.com/dolthub/dolt/go/store/types"
 )
 
-// TestSetHeadIfAt is the lease's contract: the head moves only while it is
-// the one named, and the comparison is against the head being replaced, not
-// the head the caller's Dataset last read.
-func (suite *DatabaseSuite) TestSetHeadIfAt() {
+// TestSetHeadUnderHeadIsAt is the lease's contract: under HeadIsAt the head
+// moves only while it is the one named, and the comparison is against the head
+// being replaced, not the head the caller's Dataset last read.
+func (suite *DatabaseSuite) TestSetHeadUnderHeadIsAt() {
 	ctx := context.Background()
 
 	// |a| <- |b| <- |c|
@@ -45,12 +45,12 @@ func (suite *DatabaseSuite) TestSetHeadIfAt() {
 	c := mustHeadAddr(ds)
 
 	// The lease names the head: a non-fast-forward move lands.
-	ds, err = suite.db.SetHeadIfAt(ctx, ds, c, a, "")
+	ds, err = suite.db.SetHead(ctx, ds, a, "", HeadIsAt(c, a))
 	suite.Require().NoError(err)
 	suite.Equal(a, mustHeadAddr(ds))
 
 	// The lease names a commit the head is not at: refused, head unchanged.
-	_, err = suite.db.SetHeadIfAt(ctx, ds, b, c, "")
+	_, err = suite.db.SetHead(ctx, ds, c, "", HeadIsAt(b, c))
 	suite.ErrorIs(err, ErrStaleInfo)
 	ds, err = suite.db.GetDataset(ctx, "ds1")
 	suite.Require().NoError(err)
@@ -61,7 +61,7 @@ func (suite *DatabaseSuite) TestSetHeadIfAt() {
 	stale := ds
 	_, err = suite.db.SetHead(ctx, ds, b, "")
 	suite.Require().NoError(err)
-	_, err = suite.db.SetHeadIfAt(ctx, stale, a, c, "")
+	_, err = suite.db.SetHead(ctx, stale, c, "", HeadIsAt(a, c))
 	suite.ErrorIs(err, ErrStaleInfo)
 	ds, err = suite.db.GetDataset(ctx, "ds1")
 	suite.Require().NoError(err)
@@ -69,14 +69,14 @@ func (suite *DatabaseSuite) TestSetHeadIfAt() {
 
 	// A head already at the new address satisfies any lease: the retry of
 	// an update that landed, or a peer that pushed the same commit.
-	ds, err = suite.db.SetHeadIfAt(ctx, ds, c, b, "")
+	ds, err = suite.db.SetHead(ctx, ds, b, "", HeadIsAt(c, b))
 	suite.Require().NoError(err)
 	suite.Equal(b, mustHeadAddr(ds))
 
 	// A dataset with no head matches no lease, and is not created.
 	empty, err := suite.db.GetDataset(ctx, "ds2")
 	suite.Require().NoError(err)
-	_, err = suite.db.SetHeadIfAt(ctx, empty, a, c, "")
+	_, err = suite.db.SetHead(ctx, empty, c, "", HeadIsAt(a, c))
 	suite.ErrorIs(err, ErrStaleInfo)
 	empty, err = suite.db.GetDataset(ctx, "ds2")
 	suite.Require().NoError(err)

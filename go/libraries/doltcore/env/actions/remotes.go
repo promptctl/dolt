@@ -31,6 +31,7 @@ import (
 	eventsapi "github.com/dolthub/eventsapi_schema/dolt/services/eventsapi/v1alpha1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
@@ -51,106 +52,215 @@ var ErrFailedToGetRemoteDb = errors.New("failed to get remote db")
 var ErrUnknownPushErr = errors.New("unknown push error")
 var ErrShallowPushImpossible = errors.New("shallow repository missing chunks to complete push")
 
-type ProgStarter func(ctx context.Context) (*sync.WaitGroup, chan pull.Stats)
-type ProgStopper func(cancel context.CancelFunc, wg *sync.WaitGroup, statsCh chan pull.Stats)
+// PushRefResultType identifies how a pushed reference was modified on
+// the remote database.
+type PushRefResultType int
 
-// Push will update a destination branch, in a given destination database if it can be done as a fast forward merge.
-// This is accomplished first by verifying that the remote tracking reference for the source database can be updated to
-// the given commit via a fast forward merge.  If this is the case, an attempt will be made to update the branch in the
-// destination db to the given commit via fast forward move.  If that succeeds the tracking branch is updated in the
-// source db.
-func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef ref.BranchRef, remoteRef ref.RemoteRef, srcDB, destDB *doltdb.DoltDB, commit *doltdb.Commit, statsCh chan pull.Stats) error {
-	var err error
-	if !mode.Force && mode.Lease == nil {
-		canFF, err := destDB.CanFastForward(ctx, destRef, commit)
+const (
+	// PushResultTypeNewBranch indicates a new remote branch was created.
+	PushResultTypeNewBranch PushRefResultType = iota
+	// PushResultTypeUpdated indicates an existing remote branch was
+	// fast-forwarded.
+	PushResultTypeUpdated
+	// PushResultTypeForced indicates an existing remote branch was
+	// force-updated.
+	PushResultTypeForced
+	// PushResultTypeDeleted indicates a remote branch or tag was deleted.
+	PushResultTypeDeleted
+	// PushResultTypeNewTag indicates a new remote tag was created.
+	PushResultTypeNewTag
+)
 
-		if err != nil {
-			return err
-		} else if !canFF {
-			return ErrCantFF
-		}
-	}
+// PushRefResult records the outcome and commit hash transition of
+// pushing a single reference to a remote database.
+type PushRefResult struct {
+	Type    PushRefResultType
+	OldHash hash.Hash
+	NewHash hash.Hash
+}
 
+// Push updates |destRef| on |destDB| with commits from |srcDB| and
+// updates |remoteRef| in |srcDB| to track the newly pushed commit.
+//
+// |destRef| specifies the destination branch on |destDB|. Push
+// inspects |destDB| before transferring chunks to distinguish branch
+// creation from updates and returns a *PushRefResult recording the
+// commit hashes. Returns ErrCantFF if a fast-forward update cannot be
+// performed, [doltdb.ErrUpToDate] if the remote branch already points
+// to the given commit, or an error if chunks cannot be transferred.
+func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef ref.BranchRef, remoteRef ref.RemoteRef, srcDB, destDB *doltdb.DoltDB, commit *doltdb.Commit, statsCh chan pull.Stats) (*PushRefResult, error) {
 	h, err := commit.HashOf()
 	if err != nil {
-		return err
+		return nil, err
+	}
+
+	var oldHash hash.Hash
+	isNewBranch := false
+	// forced is whether the update rewrites the branch's history: git's
+	// "+ old...new (forced update)".
+	forced := false
+	prevCommit, err := destDB.ResolveCommitRef(ctx, destRef)
+	if errors.Is(err, doltdb.ErrBranchNotFound) {
+		isNewBranch = true
+	} else if err != nil {
+		return nil, err
+	} else {
+		if oldHash, err = prevCommit.HashOf(); err != nil {
+			return nil, err
+		}
+		if oldHash == h {
+			return nil, doltdb.ErrUpToDate
+		}
+		// A forced push does not need an ancestry check against the
+		// destination. Besides being unnecessary for the update itself,
+		// checking ancestry there can be very expensive for remotes backed by
+		// the remotes API because every parent lookup may be a network
+		// request. Keep the check for normal pushes, where it is required to
+		// reject non-fast-forward updates.
+		switch {
+		case mode.Lease != nil:
+			ff, err := fastForwardsLocally(ctx, srcDB, oldHash, commit)
+			if err != nil {
+				return nil, err
+			}
+			forced = !ff
+		case mode.Force:
+			forced = true
+		default:
+			canFF, err := prevCommit.CanFastForwardTo(ctx, commit)
+			if err != nil {
+				return nil, err
+			}
+			if !canFF {
+				return nil, ErrCantFF
+			}
+		}
 	}
 
 	err = destDB.PullChunks(ctx, tempTableDir, srcDB, []hash.Hash{h}, statsCh, nil)
-
 	if errors.Is(err, nbs.ErrGhostChunkRequested) {
 		err = ErrShallowPushImpossible
 	}
-
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	switch {
-	case mode.Lease != nil:
-		err = destDB.SetHeadAndWorkingSetToCommitIfAt(ctx, destRef, *mode.Lease, commit)
-		if err != nil {
-			return err
+	case mode.Lease != nil || mode.Force:
+		// [LAW:dataflow-not-control-flow] a leased push is a forced push carrying one
+		// precondition; the lease is data on the one head move, not a second path.
+		var preconds []datas.Precondition
+		if mode.Lease != nil {
+			preconds = append(preconds, datas.HeadIsAt(*mode.Lease, h))
 		}
-		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
-	case mode.Force:
-		err = destDB.SetHeadAndWorkingSetToCommit(ctx, destRef, commit)
+		err = destDB.SetHeadAndWorkingSetToCommit(ctx, destRef, commit, preconds...)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
 	default:
-		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit)
+		// Working sets with only ignored tables are allowed through
+		// fast-forward updates without failing the workspace check.
+		onlyIgnored := false
+		roots, rootsErr := destDB.ResolveBranchRoots(ctx, destRef)
+		if rootsErr == nil {
+			onlyIgnored, _ = diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots)
+		}
+		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit, onlyIgnored)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// We set the remote ref to the commit here, regardless of its
 		// previous value. It does not need to be a FastForward update
 		// of the local ref for this operation to succeed.
 		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
 	}
+	if err != nil {
+		return nil, err
+	}
 
-	return err
+	resultType := PushResultTypeUpdated
+	if isNewBranch {
+		resultType = PushResultTypeNewBranch
+	} else if forced {
+		resultType = PushResultTypeForced
+	}
+
+	return &PushRefResult{
+		Type:    resultType,
+		OldHash: oldHash,
+		NewHash: h,
+	}, nil
 }
 
-// DoPush returns a message about whether the push was successful for each branch or a tag.
-// This includes if there is a new remote branch created, upstream is set or push was rejected for a branch.
+// fastForwardsLocally reports whether moving a branch from |old| to |commit|
+// is a fast-forward, judged as git judges a push's "(forced update)": from
+// what the pushing database |srcDB| holds, with no lookup on the destination.
+// It is a fast-forward only when srcDB holds |old| as a commit and |old| is
+// |commit|'s merge base with it; an |old| that srcDB does not hold, holds only
+// as a ghost, or shares no history with |commit| is not known to be an
+// ancestor, so the move counts as a rewrite.
+func fastForwardsLocally(ctx context.Context, srcDB *doltdb.DoltDB, old hash.Hash, commit *doltdb.Commit) (bool, error) {
+	optOld, err := srcDB.ReadCommit(ctx, old)
+	if errors.Is(err, datas.ErrCommitNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	oldCommit, ok := optOld.ToCommit()
+	if !ok {
+		return false, nil
+	}
+	optAnc, err := doltdb.GetCommitAncestor(ctx, oldCommit, commit)
+	if errors.Is(err, doltdb.ErrNoCommonAncestor) || errors.Is(err, doltdb.ErrGhostCommitEncountered) || errors.Is(err, doltdb.ErrGhostCommitRuntimeFailure) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return optAnc.Addr == old, nil
+}
+
+// DoPush executes a push for each target in |pushMeta| and returns a
+// summary string describing created, updated, or rejected references.
+//
+// Targets are evaluated sequentially. If any target fails with an
+// unrecoverable error, DoPush returns the accumulated output string
+// along with the error.
 //
 // A rejected target, refused because its lease went stale or because the push
 // is not a fast-forward, is reported as rejected, as git reports it, and the
 // returned error wraps the rejection's own error (datas.ErrStaleInfo,
 // doltdb.ErrIsAhead, ErrCantFF or datas.ErrMergeNeeded) so a caller can tell
 // each refusal from every other failure.
-func DoPush[C doltdb.Context](ctx C, pushMeta *env.PushOptions[C], progStarter ProgStarter, progStopper ProgStopper) (returnMsg string, err error) {
+func DoPush[C doltdb.Context](ctx C, pushMeta *env.PushOptions[C], statsCh chan pull.Stats) (returnMsg string, err error) {
 	var successPush, setUpstreamPush, failedPush []string
 	var rejected []error
 	for _, targets := range pushMeta.Targets {
-		err = push(ctx, pushMeta.Rsr, pushMeta.TmpDir, pushMeta.SrcDb, pushMeta.DestDb, pushMeta.Remote, targets, progStarter, progStopper)
-		if err == nil {
-			// TODO: we don't have sufficient information here to know what actually happened in the push. Supporting
-			// git behavior of printing the commit ids updated (e.g. 74476cf38..080b073e7  branch1 -> branch1) isn't
-			// currently possible. We need to plumb through results in the return from the Push(). Having just an error
-			// response is not sufficient, as there are many "success" cases that are not errors.
-			if targets.SrcRef == ref.EmptyBranchRef {
-				successPush = append(successPush, fmt.Sprintf(" - [deleted]             %s", targets.DestRef.GetPath()))
-			} else {
-				successPush = append(successPush, fmt.Sprintf(" * [new branch]          %s -> %s", targets.SrcRef.GetPath(), targets.DestRef.GetPath()))
+		src := targets.SrcRef.GetPath()
+		dest := targets.DestRef.GetPath()
+		res, pushErr := push(ctx, pushMeta.Rsr, pushMeta.TmpDir, pushMeta.SrcDb, pushMeta.DestDb, pushMeta.Remote, targets, statsCh)
+		if pushErr == nil {
+			successPush = append(successPush, formatPushSuccess(res, src, dest))
+		} else if errors.Is(pushErr, datas.ErrStaleInfo) {
+			failedPush = append(failedPush, fmt.Sprintf(" ! [rejected]            %s -> %s (stale info)", src, dest))
+			rejected = append(rejected, pushErr)
+			continue
+		} else if errors.Is(pushErr, doltdb.ErrIsAhead) || errors.Is(pushErr, ErrCantFF) || errors.Is(pushErr, datas.ErrMergeNeeded) {
+			failedPush = append(failedPush, fmt.Sprintf(" ! [rejected]            %s -> %s (non-fast-forward)", src, dest))
+			rejected = append(rejected, pushErr)
+			continue
+		} else if errors.Is(pushErr, doltdb.ErrUpToDate) {
+			if err == nil {
+				err = pushErr
 			}
-
-		} else if errors.Is(err, datas.ErrStaleInfo) {
-			failedPush = append(failedPush, fmt.Sprintf(" ! [rejected]            %s -> %s (stale info)", targets.SrcRef.GetPath(), targets.DestRef.GetPath()))
-			rejected = append(rejected, err)
-			continue
-		} else if errors.Is(err, doltdb.ErrIsAhead) || errors.Is(err, ErrCantFF) || errors.Is(err, datas.ErrMergeNeeded) {
-			failedPush = append(failedPush, fmt.Sprintf(" ! [rejected]            %s -> %s (non-fast-forward)", targets.SrcRef.GetPath(), targets.DestRef.GetPath()))
-			rejected = append(rejected, err)
-			continue
-		} else if !errors.Is(err, doltdb.ErrUpToDate) {
-			// this will allow getting successful push messages along with the error of current push
+		} else {
+			err = pushErr
 			break
 		}
 		if targets.SetUpstream {
-			err = pushMeta.Rsw.UpdateBranch(targets.SrcRef.GetPath(), env.BranchConfig{
+			err = pushMeta.Rsw.UpdateBranch(src, env.BranchConfig{
 				Merge: ref.MarshalableRef{
 					Ref: targets.DestRef,
 				},
@@ -159,7 +269,7 @@ func DoPush[C doltdb.Context](ctx C, pushMeta *env.PushOptions[C], progStarter P
 			if err != nil {
 				return "", err
 			}
-			setUpstreamPush = append(setUpstreamPush, fmt.Sprintf("branch '%s' set up to track '%s'.", targets.SrcRef.GetPath(), targets.RemoteRef.GetPath()))
+			setUpstreamPush = append(setUpstreamPush, fmt.Sprintf("branch '%s' set up to track '%s'.", src, targets.RemoteRef.GetPath()))
 		}
 	}
 
@@ -170,24 +280,50 @@ func DoPush[C doltdb.Context](ctx C, pushMeta *env.PushOptions[C], progStarter P
 	return
 }
 
-// push performs push on a branch or a tag.
-func push[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tmpDir string, src, dest *doltdb.DoltDB, remote *env.Remote, opts *env.PushTarget, progStarter ProgStarter, progStopper ProgStopper) error {
-	switch opts.SrcRef.GetType() {
-	case ref.BranchRefType:
-		if opts.SrcRef == ref.EmptyBranchRef {
-			return deleteRemoteBranch(ctx, opts.DestRef, opts.RemoteRef, src, dest, *remote, opts.Mode.Force)
-		} else {
-			return PushToRemoteBranch(ctx, rsr, tmpDir, opts.Mode, opts.SrcRef, opts.DestRef, opts.RemoteRef, src, dest, *remote, progStarter, progStopper)
-		}
-	case ref.TagRefType:
-		return pushTagToRemote(ctx, tmpDir, opts.SrcRef, opts.DestRef, src, dest, progStarter, progStopper)
+func formatPushSuccess(res *PushRefResult, src, dest string) string {
+	switch res.Type {
+	case PushResultTypeDeleted:
+		return fmt.Sprintf(" - [deleted]             %s", dest)
+	case PushResultTypeNewBranch:
+		return fmt.Sprintf(" * [new branch]          %s -> %s", src, dest)
+	case PushResultTypeNewTag:
+		return fmt.Sprintf(" * [new tag]             %s -> %s", src, dest)
+	case PushResultTypeForced:
+		return fmt.Sprintf(" + %s...%s %s -> %s (forced update)", res.OldHash.String(), res.NewHash.String(), src, dest)
 	default:
-		return fmt.Errorf("%w: %s of type %s", ErrCannotPushRef, opts.SrcRef.String(), opts.SrcRef.GetType())
+		return fmt.Sprintf("   %s..%s  %s -> %s", res.OldHash.String(), res.NewHash.String(), src, dest)
 	}
 }
 
-// buildReturnMsg combines the push progress information of created branches, remote tracking branches
-// and rejected branches, in order. // TODO: updated branches info is missing
+// push performs push on a branch or a tag.
+func push[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tmpDir string, src, dest *doltdb.DoltDB, remote *env.Remote, opts *env.PushTarget, statsCh chan pull.Stats) (*PushRefResult, error) {
+	switch opts.SrcRef.GetType() {
+	case ref.BranchRefType:
+		if opts.SrcRef == ref.EmptyBranchRef {
+			if err := deleteRemoteBranch(ctx, opts.DestRef, opts.RemoteRef, src, dest, *remote, opts.Mode.Force); err != nil {
+				return nil, err
+			}
+			return &PushRefResult{Type: PushResultTypeDeleted}, nil
+		}
+		return PushToRemoteBranch(ctx, rsr, tmpDir, opts.Mode, opts.SrcRef, opts.DestRef, opts.RemoteRef, src, dest, *remote, statsCh)
+	case ref.TagRefType:
+		if opts.SrcRef == ref.EmptyTagRef {
+			if err := deleteRemoteTag(ctx, opts.DestRef, dest, *remote); err != nil {
+				return nil, err
+			}
+			return &PushRefResult{Type: PushResultTypeDeleted}, nil
+		}
+		if err := pushTagToRemote(ctx, tmpDir, opts.SrcRef, opts.DestRef, src, dest, statsCh); err != nil {
+			return nil, err
+		}
+		return &PushRefResult{Type: PushResultTypeNewTag}, nil
+	default:
+		return nil, fmt.Errorf("%w: %s of type %s", ErrCannotPushRef, opts.SrcRef.String(), opts.SrcRef.GetType())
+	}
+}
+
+// buildReturnMsg combines the push progress messages for updated,
+// created, and rejected branches in order.
 func buildReturnMsg(success, setUpstream, failed []string, remoteUrl string, err error) (string, error) {
 	var retMsg string
 	if len(success) == 0 && len(failed) == 0 {
@@ -240,7 +376,14 @@ func deleteRemoteBranch(ctx context.Context, toDelete, remoteRef ref.DoltRef, lo
 	return nil
 }
 
-func PushToRemoteBranch[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tempTableDir string, mode ref.UpdateMode, srcRef, destRef, remoteRef ref.DoltRef, localDB, remoteDB *doltdb.DoltDB, remote env.Remote, progStarter ProgStarter, progStopper ProgStopper) error {
+// PushToRemoteBranch resolves |srcRef| to a commit and pushes it to
+// |destRef| on |remoteDB|, updating the local remote tracking
+// reference |remoteRef|.
+//
+// Returns a *PushRefResult on success recording whether the remote
+// branch was created or updated, or an error if the ref cannot be
+// resolved or the push is rejected.
+func PushToRemoteBranch[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tempTableDir string, mode ref.UpdateMode, srcRef, destRef, remoteRef ref.DoltRef, localDB, remoteDB *doltdb.DoltDB, remote env.Remote, statsCh chan pull.Stats) (*PushRefResult, error) {
 	evt := events.GetEventFromContext(ctx)
 
 	u, err := earl.Parse(remote.Url)
@@ -255,49 +398,48 @@ func PushToRemoteBranch[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tem
 	cs, _ := doltdb.NewCommitSpec(srcRef.GetPath())
 	headRef, err := rsr.CWBHeadRef(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	optCmt, err := localDB.Resolve(ctx, cs, headRef)
 	if err != nil {
-		return fmt.Errorf("%w; refspec not found: '%s'; %s", ref.ErrInvalidRefSpec, srcRef.GetPath(), err.Error())
+		return nil, fmt.Errorf("%w; refspec not found: '%s'; %s", ref.ErrInvalidRefSpec, srcRef.GetPath(), err.Error())
 	}
 	cm, ok := optCmt.ToCommit()
 	if !ok {
-		return doltdb.ErrGhostCommitEncountered
+		return nil, doltdb.ErrGhostCommitEncountered
 	}
 
-	newCtx, cancelFunc := context.WithCancel(ctx)
-	wg, statsCh := progStarter(newCtx)
-	err = Push(ctx, tempTableDir, mode, destRef.(ref.BranchRef), remoteRef.(ref.RemoteRef), localDB, remoteDB, cm, statsCh)
-	progStopper(cancelFunc, wg, statsCh)
-
+	res, err := Push(ctx, tempTableDir, mode, destRef.(ref.BranchRef), remoteRef.(ref.RemoteRef), localDB, remoteDB, cm, statsCh)
 	switch err {
 	case nil:
-		return nil
+		return res, nil
 	case doltdb.ErrUpToDate, doltdb.ErrIsAhead, ErrCantFF, datas.ErrMergeNeeded, datas.ErrStaleInfo, datas.ErrDirtyWorkspace, ErrShallowPushImpossible:
-		return err
+		return nil, err
 	default:
-		return fmt.Errorf("%w; %w", ErrUnknownPushErr, err)
+		return nil, fmt.Errorf("%w; %w", ErrUnknownPushErr, err)
 	}
 }
 
-func pushTagToRemote(ctx context.Context, tempTableDir string, srcRef, destRef ref.DoltRef, localDB, remoteDB *doltdb.DoltDB, progStarter ProgStarter, progStopper ProgStopper) error {
+func pushTagToRemote(ctx context.Context, tempTableDir string, srcRef, destRef ref.DoltRef, localDB, remoteDB *doltdb.DoltDB, statsCh chan pull.Stats) error {
 	tg, err := localDB.ResolveTag(ctx, srcRef.(ref.TagRef))
 
 	if err != nil {
 		return err
 	}
 
-	newCtx, cancelFunc := context.WithCancel(ctx)
-	wg, statsCh := progStarter(newCtx)
 	err = PushTag(ctx, tempTableDir, destRef.(ref.TagRef), localDB, remoteDB, tg, statsCh)
-	progStopper(cancelFunc, wg, statsCh)
-
 	if err != nil {
 		return err
 	}
 
 	cli.Println()
+	return nil
+}
+
+func deleteRemoteTag(ctx context.Context, toDelete ref.DoltRef, remoteDB *doltdb.DoltDB, remote env.Remote) error {
+	if err := remoteDB.DeleteTag(ctx, toDelete); err != nil {
+		return fmt.Errorf("%w; '%s' from remote '%s'; %s", ErrFailedToDeleteRemote, toDelete.String(), remote.Name, err)
+	}
 	return nil
 }
 
@@ -359,7 +501,7 @@ func FetchTag(ctx context.Context, tempTableDir string, srcDB, destDB *doltdb.Do
 // FetchFollowTags fetches all tags from the source DB whose commits have already
 // been fetched into the destination DB.
 // todo: potentially too expensive to iterate over all srcDB tags
-func FetchFollowTags(ctx context.Context, tempTableDir string, srcDB, destDB *doltdb.DoltDB, progStarter ProgStarter, progStopper ProgStopper) error {
+func FetchFollowTags(ctx context.Context, tempTableDir string, srcDB, destDB *doltdb.DoltDB, statsCh chan pull.Stats) error {
 	err := IterUnresolvedTags(ctx, srcDB, func(tag *doltdb.TagResolver) (stop bool, err error) {
 		tagHash := tag.Addr()
 
@@ -400,10 +542,7 @@ func FetchFollowTags(ctx context.Context, tempTableDir string, srcDB, destDB *do
 			return false, nil
 		}
 
-		newCtx, cancelFunc := context.WithCancel(ctx)
-		wg, statsCh := progStarter(newCtx)
 		err = FetchTag(ctx, tempTableDir, srcDB, destDB, t, statsCh)
-		progStopper(cancelFunc, wg, statsCh)
 		if err == nil {
 			cli.Println()
 		} else if err == pull.ErrDBUpToDate {
@@ -434,8 +573,7 @@ func FetchRemoteBranch(
 	rem env.Remote,
 	srcDB, destDB *doltdb.DoltDB,
 	srcRef ref.DoltRef,
-	progStarter ProgStarter,
-	progStopper ProgStopper,
+	statsCh chan pull.Stats,
 ) (*doltdb.Commit, error) {
 	evt := events.GetEventFromContext(ctx)
 
@@ -458,27 +596,7 @@ func FetchRemoteBranch(
 		return nil, doltdb.ErrGhostCommitRuntimeFailure
 	}
 
-	// The code is structured this way (different paths for progress chan v. not) so that the linter can understand there
-	// isn't a context leak happening on one path
-	if progStarter != nil && progStopper != nil {
-		newCtx, cancelFunc := context.WithCancel(ctx)
-		wg, statsCh := progStarter(newCtx)
-		defer progStopper(cancelFunc, wg, statsCh)
-
-		err = FetchCommit(ctx, tempTablesDir, srcDB, destDB, srcDBCommit, statsCh)
-
-		if err == pull.ErrDBUpToDate {
-			err = nil
-		}
-
-		if err != nil {
-			return nil, err
-		}
-
-		return srcDBCommit, nil
-	}
-
-	err = FetchCommit(ctx, tempTablesDir, srcDB, destDB, srcDBCommit, nil)
+	err = FetchCommit(ctx, tempTablesDir, srcDB, destDB, srcDBCommit, statsCh)
 
 	if err == pull.ErrDBUpToDate {
 		err = nil
@@ -500,13 +618,14 @@ func ShallowFetchRefSpec[C doltdb.Context](
 	refSpecs ref.RemoteRefSpec,
 	remote *env.Remote,
 	depth int,
+	statsCh chan pull.Stats,
 ) error {
 
 	if depth < 1 {
 		return fmt.Errorf("invalid depth: %d", depth)
 	}
 
-	return fetchRefSpecsWithDepth(ctx, dbData, srcDB, []ref.RemoteRefSpec{refSpecs}, false, remote, ref.ForceUpdate, depth, nil, nil)
+	return fetchRefSpecsWithDepth(ctx, dbData, srcDB, []ref.RemoteRefSpec{refSpecs}, false, remote, ref.ForceUpdate, depth, statsCh)
 }
 
 // FetchRefSpecs is the common SQL and CLI entrypoint for fetching branches, tags, and heads from a remote.
@@ -520,10 +639,9 @@ func FetchRefSpecs[C doltdb.Context](
 	defaultRefSpec bool,
 	remote *env.Remote,
 	mode ref.UpdateMode,
-	progStarter ProgStarter,
-	progStopper ProgStopper,
+	statsCh chan pull.Stats,
 ) error {
-	return fetchRefSpecsWithDepth(ctx, dbData, srcDB, refSpecs, defaultRefSpec, remote, mode, -1, progStarter, progStopper)
+	return fetchRefSpecsWithDepth(ctx, dbData, srcDB, refSpecs, defaultRefSpec, remote, mode, -1, statsCh)
 }
 
 // fetchRefSpecsWithDepth fetches the remote refSpecs from the source database to the destination database. It fetches
@@ -548,8 +666,7 @@ func fetchRefSpecsWithDepth[C doltdb.Context](
 	remote *env.Remote,
 	mode ref.UpdateMode,
 	depth int,
-	progStarter ProgStarter,
-	progStopper ProgStopper,
+	statsCh chan pull.Stats,
 ) error {
 	var branchRefs []doltdb.RefWithHash
 	err := srcDB.VisitRefsOfType(ctx, ref.HeadRefTypes, func(r ref.DoltRef, addr hash.Hash) error {
@@ -630,24 +747,10 @@ func fetchRefSpecsWithDepth[C doltdb.Context](
 		}
 	}
 
-	err = func() error {
-		newCtx := ctx
-		var statsCh chan pull.Stats
-
-		if progStarter != nil && progStopper != nil {
-			var cancelFunc func()
-			newCtx, cancelFunc = context.WithCancel(ctx)
-			var wg *sync.WaitGroup
-			wg, statsCh = progStarter(newCtx)
-			defer progStopper(cancelFunc, wg, statsCh)
-		}
-
-		err = dbData.Ddb.PullChunks(ctx, tmpDir, srcDB, toFetch, statsCh, skipCmts)
-		if err == pull.ErrDBUpToDate {
-			err = nil
-		}
-		return err
-	}()
+	err = dbData.Ddb.PullChunks(ctx, tmpDir, srcDB, toFetch, statsCh, skipCmts)
+	if err == pull.ErrDBUpToDate {
+		err = nil
+	}
 	if err != nil {
 		return err
 	}
@@ -715,7 +818,9 @@ func fetchRefSpecsWithDepth[C doltdb.Context](
 		// to the skipped commits list, and then we can remove this conditional. Also, FetchFollowTags assumes that
 		// progStarter and progStopper are always non-nil, which we don't assume elsewhere. Shallow clone has no
 		// progress reporting, and as a result they are nil.
-		err = FetchFollowTags(ctx, tmpDir, srcDB, dbData.Ddb, progStarter, progStopper)
+		//
+		// XXX: This used to progStarter again. statsCh might need a start / end signal.
+		err = FetchFollowTags(ctx, tmpDir, srcDB, dbData.Ddb, statsCh)
 		if err != nil {
 			return err
 		}
@@ -827,9 +932,11 @@ func pruneBranches[C doltdb.Context](ctx context.Context, dbData env.DbData[C], 
 //
 // Either way, both dest and source need to be table file stores,
 // since otherwise we need to pull chunks individually.
-func canSyncRootsWithClone(ctx context.Context, srcDb, destDb *doltdb.DoltDB, destDbRoot hash.Hash) (bool, error) {
-	if !destDbRoot.IsEmpty() {
-		return false, nil
+func canSyncRootsWithClone(ctx context.Context, srcDb, destDb *doltdb.DoltDB, destDbRoot hash.Hash, relationship SyncRootsDBRelationship) (bool, error) {
+	if relationship != SyncRootsDBRelationshipUnrelated {
+		if !destDbRoot.IsEmpty() {
+			return false, nil
+		}
 	}
 	if !srcDb.IsTableFileStore() {
 		return false, nil
@@ -855,15 +962,22 @@ func canSyncRootsWithClone(ctx context.Context, srcDb, destDb *doltdb.DoltDB, de
 	return true, nil
 }
 
+type SyncRootsDBRelationship int
+
+const (
+	SyncRootsDBRelationshipUnknown = iota
+	SyncRootsDBRelationshipUnrelated
+)
+
 // SyncRoots copies the entire chunkstore from srcDb to destDb and rewrites the remote manifest. Used to
 // streamline database backup and restores.
 // TODO: this should read/write a backup lock file specific to the client who created the backup
 // TODO     to prevent "restoring a remote", "cloning a backup", "syncing a remote" and "pushing
 // TODO     a backup." SyncRoots has more destructive potential than push right now.
-func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir string, statsCh chan pull.Stats) error {
+func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir string, relationship SyncRootsDBRelationship, statsCh chan pull.Stats) error {
 	srcRoot, err := srcDb.NomsRoot(ctx)
 	if err != nil {
-		return nil
+		return fmt.Errorf("sync roots: failed to read source root: %w", err)
 	}
 
 	destRoot, err := destDb.NomsRoot(ctx)
@@ -875,7 +989,7 @@ func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir s
 		return pull.ErrDBUpToDate
 	}
 
-	canClone, err := canSyncRootsWithClone(ctx, srcDb, destDb, destRoot)
+	canClone, err := canSyncRootsWithClone(ctx, srcDb, destDb, destRoot, relationship)
 	if err != nil {
 		return err
 	}

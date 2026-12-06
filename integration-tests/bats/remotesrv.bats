@@ -6,10 +6,12 @@
 # more concerned with covering remotesrv functionality.
 
 load $BATS_TEST_DIRNAME/helper/common.bash
+load $BATS_TEST_DIRNAME/helper/remotesrv-common.bash
 
 remotesrv_pid=
 setup() {
     skiponwindows "tests are flaky on Windows"
+    setup_remotesrv_ports
     setup_common
 }
 
@@ -26,7 +28,13 @@ stop_remotesrv() {
     fi
 }
 
-@test "remotesrv: can read from remotesrv in repo-mode" {
+_do_read_from_remotesrv_repo_mode_scenario() {
+    local disabled_features="$1"
+    if [ -n "$disabled_features" ]; then
+        export DOLT_REMOTESAPI_DISABLED_FEATURES="$disabled_features"
+    else
+        unset DOLT_REMOTESAPI_DISABLED_FEATURES
+    fi
     mkdir remote
     mkdir cloned
     cd remote
@@ -36,11 +44,11 @@ stop_remotesrv() {
     dolt add vals
     dolt commit -m 'initial vals.'
 
-    remotesrv --http-port 1234 --repo-mode &
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode &
     remotesrv_pid=$!
 
     cd ../cloned
-    dolt clone http://localhost:50051/test-org/test-repo repo1
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo repo1
     cd repo1
     run dolt ls
     [[ "$output" =~ "vals" ]] || false
@@ -52,7 +60,7 @@ stop_remotesrv() {
     dolt sql -q 'insert into vals (i) values (6), (7), (8), (9), (10);'
     dolt commit -am 'add some vals'
 
-    remotesrv --http-port 1234 --repo-mode &
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode &
     remotesrv_pid=$!
 
     cd ../cloned/repo1
@@ -61,7 +69,21 @@ stop_remotesrv() {
     [[ "$output" =~ "10" ]] || false
 }
 
-@test "remotesrv: can write to remotesrv in repo-mode" {
+@test "remotesrv: can read from remotesrv in repo-mode, new RPC" {
+    _do_read_from_remotesrv_repo_mode_scenario ""
+}
+
+@test "remotesrv: can read from remotesrv in repo-mode, legacy RPC" {
+    _do_read_from_remotesrv_repo_mode_scenario "FEATURE_STREAM_CHUNK_LOCATIONS"
+}
+
+_do_write_to_remotesrv_repo_mode_scenario() {
+    local disabled_features="$1"
+    if [ -n "$disabled_features" ]; then
+        export DOLT_REMOTESAPI_DISABLED_FEATURES="$disabled_features"
+    else
+        unset DOLT_REMOTESAPI_DISABLED_FEATURES
+    fi
     mkdir remote
     mkdir cloned
     cd remote
@@ -70,11 +92,11 @@ stop_remotesrv() {
     dolt add vals
     dolt commit -m 'create vals table.'
 
-    remotesrv --http-port 1234 --repo-mode &
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode &
     remotesrv_pid=$!
 
     cd ../cloned
-    dolt clone http://localhost:50051/test-org/test-repo repo1
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo repo1
     cd repo1
     dolt sql -q 'insert into vals values (1), (2), (3), (4), (5);'
     dolt commit -am 'insert some values'
@@ -88,6 +110,42 @@ stop_remotesrv() {
     [[ "$output" =~ "5" ]] || false
 }
 
+@test "remotesrv: can write to remotesrv in repo-mode, new RPC" {
+    _do_write_to_remotesrv_repo_mode_scenario ""
+}
+
+@test "remotesrv: can write to remotesrv in repo-mode, legacy RPC" {
+    _do_write_to_remotesrv_repo_mode_scenario "FEATURE_STREAM_CHUNK_LOCATIONS"
+}
+
+@test "remotesrv: pushing new branch to remotesrv does not create new working set" {
+    mkdir remote
+    mkdir cloned
+    cd remote
+    dolt init
+    dolt sql -q 'create table vals (i int);'
+    dolt add vals
+    dolt commit -m 'create vals table.'
+
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode &
+    remotesrv_pid=$!
+
+    cd ../cloned
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo repo1
+    cd repo1
+    dolt sql -q 'insert into vals values (1), (2), (3), (4), (5);'
+    dolt commit -am 'insert some values'
+    dolt push origin main:new_branch
+
+    stop_remotesrv
+    cd ../../remote
+    run dolt admin show-root
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "workingSets/heads/new_branch" ]] || false
+    [[ "$output" =~ "workingSets/heads/main" ]] || false
+}
+
 @test "remotesrv: can write to remotesrv when repo has a dirty working set" {
     mkdir remote
     mkdir cloned
@@ -98,11 +156,11 @@ stop_remotesrv() {
     dolt commit -m 'create vals table.'
     dolt sql -q 'insert into vals values (38320)' # Dirty the remote.
 
-    remotesrv --http-port 1234 --repo-mode &
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode &
     remotesrv_pid=$!
 
     cd ../cloned
-    dolt clone http://localhost:50051/test-org/test-repo repo1
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo repo1
     cd repo1
     dolt sql -q 'insert into vals values (9778), (12433);'
     dolt commit -am 'insert two unique values'
@@ -136,19 +194,30 @@ stop_remotesrv() {
     dolt add vals
     dolt commit -m 'create vals table.'
 
-    remotesrv --http-port 1234 --repo-mode -read-only &
+    remotesrv --http-port "$REMOTESRV_HTTP_PORT" --grpc-port "$REMOTESRV_GRPC_PORT" --repo-mode -read-only &
     remotesrv_pid=$!
 
     cd ../cloned
-    dolt clone http://localhost:50051/test-org/test-repo repo1
+    dolt clone http://localhost:$REMOTESRV_GRPC_PORT/test-org/test-repo repo1
     cd repo1
     dolt sql -q 'insert into vals values (1), (2), (3), (4), (5);'
     dolt commit -am 'insert some values'
     run dolt push origin main:main
     [[ "$status" != 0 ]] || false
+    [[ "$output" =~ "have you logged into DoltHub using 'dolt login'?" ]] || false
+    [[ "$output" =~ "check that user.email in 'dolt config --list' has write perms to DoltHub repo" ]] || false
+    [[ "$output" =~ "PermissionDenied" ]] || false
+    [[ "$output" =~ "this server only provides read-only access" ]] || false
+    [[ "$output" =~ "localhost:$REMOTESRV_GRPC_PORT" ]] || false
 }
 
-@test "remotesrv: can run grpc and http on same port" {
+_do_grpc_and_http_same_port_scenario() {
+    local disabled_features="$1"
+    if [ -n "$disabled_features" ]; then
+        export DOLT_REMOTESAPI_DISABLED_FEATURES="$disabled_features"
+    else
+        unset DOLT_REMOTESAPI_DISABLED_FEATURES
+    fi
     mkdir remote
     mkdir cloned
     cd remote
@@ -157,9 +226,17 @@ stop_remotesrv() {
     dolt add vals
     dolt commit -m 'create vals table.'
 
-    remotesrv --grpc-port 1234 --http-port 1234 --repo-mode &
+    remotesrv --grpc-port "$REMOTESRV_HTTP_PORT" --http-port "$REMOTESRV_HTTP_PORT" --repo-mode &
     remotesrv_pid=$!
 
     cd ../cloned
-    dolt clone http://localhost:1234/test-org/test-repo repo1
+    dolt clone http://localhost:$REMOTESRV_HTTP_PORT/test-org/test-repo repo1
+}
+
+@test "remotesrv: can run grpc and http on same port, new RPC" {
+    _do_grpc_and_http_same_port_scenario ""
+}
+
+@test "remotesrv: can run grpc and http on same port, legacy RPC" {
+    _do_grpc_and_http_same_port_scenario "FEATURE_STREAM_CHUNK_LOCATIONS"
 }

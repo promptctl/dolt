@@ -107,7 +107,7 @@ func gitProcessesBesidesBlobBytes(t *testing.T, n int) map[string]int {
 		written = append(written, key)
 	}
 	manifest := manifestNaming(append(written, tables...))
-	_, err = bs.CheckAndPut(ctx, manifestVer, "manifest", int64(len(manifest)), bytes.NewReader(manifest))
+	_, err = bs.CheckAndPutManifest(ctx, manifestVer, manifest)
 	require.NoError(t, err)
 
 	counts := log.besidesBlobBytes(t)

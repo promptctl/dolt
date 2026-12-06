@@ -25,14 +25,147 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 )
+
+// TestMain allows the test binary to impersonate deterministic helper commands
+// in place of git for the cmdReadCloser and Runner tests. fakeGitOnPath puts it
+// on PATH as "git", so gitcmd starts it with its own -c settings first.
+func TestMain(m *testing.M) {
+	// See https://abhinavg.net/2022/05/15/hijack-testmain/
+	if os.Getenv(gitWithoutNoWriteFetchHeadEnv) != "" {
+		os.Exit(runGitWithoutNoWriteFetchHead(os.Args[1:]))
+	}
+	if os.Getenv(fakeGitEnv) != "" {
+		os.Exit(runHelper(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// runHelper acts as the helper command its arguments name, after the -c
+// settings gitcmd passes every git.
+func runHelper(args []string) int {
+	for len(args) >= 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "warnsize":
+			// Stands in for a git that warns on stderr and still succeeds.
+			_, _ = os.Stderr.WriteString("error: packfile objects/pack/pack-abc.pack index unavailable\n")
+			_, _ = os.Stdout.WriteString("321\n")
+			os.Exit(0)
+		case "warnfail":
+			_, _ = os.Stdout.WriteString("out\n")
+			_, _ = os.Stderr.WriteString("fatal: boom\n")
+			os.Exit(3)
+		case "stdoutfail":
+			_, _ = os.Stdout.WriteString("abc")
+			os.Exit(3)
+		case "yes":
+			// Dies of SIGPIPE on Unix once the pipe closes. Windows has no signals,
+			// so exit nonzero by hand when the write fails.
+			for {
+				if _, err := os.Stdout.WriteString("y\n"); err != nil {
+					os.Exit(3)
+				}
+			}
+		case "holdpipe":
+			// Stands in for git's transport: records its pid, then holds the pipes it
+			// inherited for a minute. It never writes to them, so nothing about the
+			// read end being closed can end it early.
+			if err := os.WriteFile(args[1], []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				os.Exit(1)
+			}
+			time.Sleep(time.Minute)
+			os.Exit(0)
+		case "orphanwait":
+			// Stands in for git: spawns a "transport" holding our pipes, then stays
+			// alive to be cancelled.
+			exe, err := os.Executable()
+			if err != nil {
+				os.Exit(1)
+			}
+			child := exec.Command(exe, "holdpipe", args[1])
+			child.Stdout = os.Stdout
+			child.Stderr = os.Stderr
+			if err := child.Start(); err != nil {
+				os.Exit(1)
+			}
+			time.Sleep(time.Minute)
+			os.Exit(0)
+		}
+	}
+	_, _ = os.Stderr.WriteString("fake git: no helper command in " + strings.Join(args, " ") + "\n")
+	return 2
+}
+
+// fakeGitEnv marks a process as this test binary standing in for git.
+const fakeGitEnv = "DOLT_TEST_FAKE_GIT"
+
+// realGitEnv carries the real git's path to a helper that stands in for git and
+// then runs it, since PATH finds the helper itself.
+const realGitEnv = "DOLT_TEST_REAL_GIT"
+
+// fakeGitOnPath puts a copy of this test binary first on PATH as "git", so every
+// git that gitcmd starts during the test is one of the helpers in TestMain. It
+// returns an env entry naming the real git. gitcmd always starts the git on
+// PATH, so PATH is the seam; a test that calls this cannot run in parallel.
+func fakeGitOnPath(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dir := t.TempDir()
+	name := "git"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dst, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(dst, src)
+	if err = errors.Join(err, dst.Close()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(fakeGitEnv, "1")
+	return realGitEnv + "=" + realGit
+}
+
+// helperCommandRunner returns a Runner whose git is this test binary, so the
+// helper commands in TestMain act as the child process.
+func helperCommandRunner(t *testing.T) *Runner {
+	t.Helper()
+	fakeGitOnPath(t)
+	r, err := NewRunner(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
 
 func testAuthor() *Identity {
 	return &Identity{Name: "gitapi test", Email: "gitapi@test.invalid"}
@@ -231,7 +364,7 @@ func TestGitAPIImpl_WriteTree_ListingRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := files(entries); !reflect.DeepEqual(got, want) {
-		t.Fatalf("listing of the written tree:\n got %q\nwant %q", got, want)
+		t.Fatalf("listing of the written tree:\n got %v\nwant %v", got, want)
 	}
 }
 
@@ -549,5 +682,189 @@ func TestGitAPIImpl_PushRefWithLease_CreatesWhenMissing(t *testing.T) {
 	}
 	if got != l1 {
 		t.Fatalf("remote ref mismatch after bootstrap push: got %q, want %q", got, l1)
+	}
+}
+
+func TestCmdReadCloser_EarlyCloseSwallowsWaitError(t *testing.T) {
+	ctx := context.Background()
+	r := helperCommandRunner(t)
+
+	// A writer that never exits is still writing whenever we close, regardless of
+	// pipe buffer sizes. Close waits for it, so it cannot outlive the close.
+	rc, err := r.Start(ctx, RunOptions{}, "yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(rc, make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("early Close must swallow the broken-pipe exit, got: %v", err)
+	}
+}
+
+func TestCmdReadCloser_DrainedNonZeroExitSurfaces(t *testing.T) {
+	ctx := context.Background()
+	r := helperCommandRunner(t)
+
+	rc, err := r.Start(ctx, RunOptions{}, "stdoutfail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The read that reaches the end of a failed git's output says it failed,
+	// so the output never reads as complete.
+	got, err := io.ReadAll(rc)
+	if err == nil {
+		t.Fatal("reading a failed git's output to its end must fail, got nil")
+	}
+	if string(got) != "abc" {
+		t.Fatalf("stdout: got %q, want %q", got, "abc")
+	}
+
+	err = rc.Close()
+	if err == nil {
+		t.Fatal("a non-zero exit after a full drain must surface, got nil")
+	}
+	var ce *CmdError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected a *CmdError in the chain, got %T: %v", err, err)
+	}
+	if ce.ExitCode != 3 {
+		t.Fatalf("exit code: got %d, want 3", ce.ExitCode)
+	}
+}
+
+func TestGitAPIImpl_FetchRef_SucceedsWithUnopenableFetchHead(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/11904
+	t.Parallel()
+
+	ctx := context.Background()
+	localRepo, _, localAPI, remoteHead := newFetchableRepos(t, ctx)
+	if err := os.Mkdir(filepath.Join(localRepo.GitDir, "FETCH_HEAD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := localAPI.FetchRef(ctx, "origin", "refs/dolt/data", "refs/dolt/remotes/origin/data"); err != nil {
+		t.Fatalf("FetchRef failed on an unopenable FETCH_HEAD it does not need: %v", err)
+	}
+	requireTrackingRef(t, ctx, localAPI, remoteHead)
+}
+
+func newFetchableRepos(t *testing.T, ctx context.Context) (localRepo *gitrepo.Repo, localRunner *Runner, localAPI GitAPI, remoteHead OID) {
+	t.Helper()
+
+	remoteRepo, _, _ := newTestRepo(t, ctx)
+	c1, err := remoteRepo.SetRefToTree(ctx, "refs/dolt/data", nil, "seed remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	localRepo, localRunner, localAPI = newTestRepo(t, ctx)
+	if _, err := localRunner.Run(ctx, RunOptions{}, "remote", "add", "origin", remoteRepo.GitDir); err != nil {
+		t.Fatal(err)
+	}
+	return localRepo, localRunner, localAPI, OID(c1)
+}
+
+func requireTrackingRef(t *testing.T, ctx context.Context, api GitAPI, want OID) {
+	t.Helper()
+
+	got, ok, err := api.TryResolveRefCommit(ctx, "refs/dolt/remotes/origin/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != want {
+		t.Fatalf("tracking ref: got %q (found %v), want %q", got, ok, want)
+	}
+}
+
+func TestGitAPIImpl_FetchRef_FallsBackOnGitWithoutNoWriteFetchHead(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/11904
+	ctx := context.Background()
+	localRepo, _, _, remoteHead := newFetchableRepos(t, ctx)
+	realGit := fakeGitOnPath(t)
+	r, err := NewRunner(localRepo.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewGitAPIImpl(r.WithExtraEnv(gitWithoutNoWriteFetchHeadEnv+"=1", realGit))
+
+	for i := 0; i < 2; i++ {
+		if err := api.FetchRef(ctx, "origin", "refs/dolt/data", "refs/dolt/remotes/origin/data"); err != nil {
+			t.Fatalf("FetchRef %d with git lacking --no-write-fetch-head: %v", i+1, err)
+		}
+	}
+	requireTrackingRef(t, ctx, api, remoteHead)
+}
+
+// gitWithoutNoWriteFetchHeadEnv makes the test act as git without the flag.
+const gitWithoutNoWriteFetchHeadEnv = "DOLT_TEST_GIT_WITHOUT_NO_WRITE_FETCH_HEAD"
+
+// runGitWithoutNoWriteFetchHead acts as git without the flag. It rejects
+// --no-write-fetch-head and runs real git for other arguments.
+func runGitWithoutNoWriteFetchHead(args []string) int {
+	for _, a := range args {
+		if a == "--no-write-fetch-head" {
+			if _, err := os.Stderr.WriteString("error: unknown option `no-write-fetch-head'\n"); err != nil {
+				return 1
+			}
+			return gitUsageExitCode
+		}
+	}
+	cmd := exec.Command(os.Getenv(realGitEnv), args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		return 1
+	}
+	return 0
+}
+
+func TestGitAPIImpl_FetchRef_DoesNotAutoRepack(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/12488
+	t.Parallel()
+
+	ctx := context.Background()
+	localRepo, localRunner, _, remoteHead := newFetchableRepos(t, ctx)
+
+	// Leave the repository due for a repack once the fetch lands: one pack already
+	// present, the fetch kept as a second, and a limit of one. Maintenance runs in
+	// the foreground so that its trace is complete when the fetch returns.
+	if _, err := localRepo.SetRefToTree(ctx, "refs/heads/local", nil, "seed local"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"repack"},
+		{"config", "gc.autoPackLimit", "1"},
+		{"config", "fetch.unpackLimit", "1"},
+		{"config", "gc.autoDetach", "false"},
+		{"config", "maintenance.autoDetach", "false"},
+	} {
+		if _, err := localRunner.Run(ctx, RunOptions{}, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trace := filepath.Join(t.TempDir(), "trace")
+	api := NewGitAPIImpl(localRunner.WithExtraEnv("GIT_TRACE2_EVENT=" + trace))
+	if err := api.FetchRef(ctx, "origin", "refs/dolt/data", "refs/dolt/remotes/origin/data"); err != nil {
+		t.Fatal(err)
+	}
+	requireTrackingRef(t, ctx, api, remoteHead)
+
+	b, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"fetch"`) {
+		t.Fatalf("trace does not record the fetch:\n%s", b)
+	}
+	// Older gits still launch "gc --auto" here, which gc.auto=0 makes a no-op, so
+	// look for the repack rather than for the launch.
+	if strings.Contains(string(b), `"repack"`) {
+		t.Fatalf("fetch repacked the repository:\n%s", b)
 	}
 }

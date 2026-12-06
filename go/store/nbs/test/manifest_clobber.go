@@ -19,12 +19,6 @@
 // Licensed under the Apache License, version 2.0:
 // http://www.apache.org/licenses/LICENSE-2.0
 
-// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
-// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
-// upstream github.com/dolthub/dolt version. What changed, why, and what would
-// let the change be dropped are recorded in the patch ledger that
-// README.lit-fork.md at the root of this fork points to.
-
 package main
 
 import (
@@ -32,7 +26,7 @@ import (
 	"log"
 	"os"
 
-	fslock "github.com/promptctl/primitives/filelock"
+	filelocks "github.com/dolthub/file-locks"
 )
 
 func main() {
@@ -47,16 +41,19 @@ func main() {
 	manifestFile := flag.Arg(1)
 	manifestContents := flag.Arg(2)
 
-	// lock released by closing l.
-	lck := fslock.New(lockFile)
-	err := lck.TryLock()
-	if err == fslock.ErrLocked {
+	lck, err := filelocks.New(lockFile)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	defer lck.Close()
+
+	err = lck.TryLock()
+	if err == filelocks.ErrLocked {
 		return
 	}
 	if err != nil {
 		log.Fatalln(err)
 	}
-
 	defer lck.Unlock()
 
 	m, err := os.Create(manifestFile)

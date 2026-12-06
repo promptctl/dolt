@@ -61,7 +61,7 @@ func TestPushOnWriteHook(t *testing.T) {
 		t.Fatal("Failed to create noms directory")
 	}
 
-	destDB, _ := doltdb.LoadDoltDB(context.Background(), types.Format_Default, doltdb.LocalDirDoltDB, filesys.LocalFS)
+	destDB, _ := doltdb.LoadDoltDB(context.Background(), types.Format_DOLT, doltdb.LocalDirDoltDB, filesys.LocalFS)
 
 	// source repo
 	testDir, err = test.ChangeToTestDir("TestReplicationSource")
@@ -77,7 +77,7 @@ func TestPushOnWriteHook(t *testing.T) {
 		t.Fatal("Failed to create noms directory")
 	}
 
-	ddb, _ := doltdb.LoadDoltDB(context.Background(), types.Format_Default, doltdb.LocalDirDoltDB, filesys.LocalFS)
+	ddb, _ := doltdb.LoadDoltDB(context.Background(), types.Format_DOLT, doltdb.LocalDirDoltDB, filesys.LocalFS)
 	err = ddb.WriteEmptyRepo(context.Background(), "main", committerName, committerEmail)
 
 	if err != nil {
@@ -96,7 +96,7 @@ func TestPushOnWriteHook(t *testing.T) {
 	meta, err := commit.GetCommitMeta(context.Background())
 	assert.NoError(t, err)
 
-	if meta.Name != committerName || meta.Email != committerEmail {
+	if meta.Committer.Name != committerName || meta.Committer.Email != committerEmail {
 		t.Fatal("Unexpected metadata")
 	}
 
@@ -190,7 +190,7 @@ func TestAsyncPushOnWrite(t *testing.T) {
 		t.Fatal("Failed to create noms directory")
 	}
 
-	destDB, _ := doltdb.LoadDoltDB(context.Background(), types.Format_Default, doltdb.LocalDirDoltDB, filesys.LocalFS)
+	destDB, _ := doltdb.LoadDoltDB(context.Background(), types.Format_DOLT, doltdb.LocalDirDoltDB, filesys.LocalFS)
 
 	// source repo
 	testDir, err = test.ChangeToTestDir("TestReplicationSource")
@@ -206,7 +206,7 @@ func TestAsyncPushOnWrite(t *testing.T) {
 		t.Fatal("Failed to create noms directory")
 	}
 
-	ddb, _ := doltdb.LoadDoltDB(context.Background(), types.Format_Default, doltdb.LocalDirDoltDB, filesys.LocalFS)
+	ddb, _ := doltdb.LoadDoltDB(context.Background(), types.Format_DOLT, doltdb.LocalDirDoltDB, filesys.LocalFS)
 	err = ddb.WriteEmptyRepo(context.Background(), "main", committerName, committerEmail)
 
 	if err != nil {
@@ -216,7 +216,7 @@ func TestAsyncPushOnWrite(t *testing.T) {
 	t.Run("replicate to remote", func(t *testing.T) {
 		bThreads := sql.NewBackgroundThreads()
 		defer bThreads.Shutdown()
-		hook, runThreads := NewAsyncPushOnWriteHook(tmpDir, &buffer.Buffer{})
+		hook, runThreads := NewAsyncPushOnWriteHook("[TestReplicationDest]", tmpDir, &buffer.Buffer{})
 		hook.destDb = destDB
 		require.NotNil(t, hook)
 		require.NotNil(t, runThreads)
@@ -236,7 +236,7 @@ func TestAsyncPushOnWrite(t *testing.T) {
 			meta, err := commit.GetCommitMeta(context.Background())
 			assert.NoError(t, err)
 
-			if meta.Name != committerName || meta.Email != committerEmail {
+			if meta.Committer.Name != committerName || meta.Committer.Email != committerEmail {
 				t.Error("Unexpected metadata")
 			}
 
@@ -290,7 +290,7 @@ func TestAsyncPushOnWrite(t *testing.T) {
 		destDB.PrependCommitHooks(context.Background(), counts)
 
 		bThreads := sql.NewBackgroundThreads()
-		hook, runThreads := NewAsyncPushOnWriteHook(tmpDir, &buffer.Buffer{})
+		hook, runThreads := NewAsyncPushOnWriteHook("[TestReplicationDest]", tmpDir, &buffer.Buffer{})
 		hook.destDb = destDB
 		runThreads(bThreads, func(ctx context.Context) (*sql.Context, error) {
 			return sql.NewContext(ctx), nil
@@ -336,6 +336,10 @@ func (c *countingCommitHook) Execute(ctx context.Context, ds datas.Dataset, db *
 }
 
 func (c *countingCommitHook) ExecuteForWorkingSets() bool {
+	return false
+}
+
+func (c *countingCommitHook) ExecuteForReplicaWrite() bool {
 	return false
 }
 

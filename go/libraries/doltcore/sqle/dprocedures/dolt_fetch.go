@@ -34,6 +34,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
+	"github.com/dolthub/dolt/go/store/datas/pull"
 )
 
 // doltFetch is the stored procedure version for the CLI command `dolt fetch`.
@@ -87,7 +88,7 @@ func doDoltFetch(ctx *sql.Context, args []string) (int, error) {
 		})
 	}
 
-	srcDB, err := sess.Provider().GetRemoteDB(ctx, dbData.Ddb.ValueReadWriter().Format(), remote, false)
+	srcDB, err := sess.Provider().GetRemoteDB(ctx, dbData.Ddb.ValueReadWriter().Format(), remote)
 	if err != nil {
 		return 1, err
 	}
@@ -100,17 +101,21 @@ func doDoltFetch(ctx *sql.Context, args []string) (int, error) {
 
 	prune := apr.Contains(cli.PruneFlag)
 	mode := ref.UpdateMode{Force: true, Prune: prune}
-	err = actions.FetchRefSpecs(ctx, dbData, srcDB, refSpecs, defaultRefSpec, &remote, mode, runProgFuncs, stopProgFuncs)
+	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
+		err = actions.FetchRefSpecs(ctx, dbData, srcDB, refSpecs, defaultRefSpec, &remote, mode, statsCh)
+	})
 	if err != nil {
 		return cmdFailure, fmt.Errorf("fetch failed: %w", err)
 	}
 	return cmdSuccess, nil
 }
 
-// CloseRemoteDB closes a remote database opened without the provider's cache,
-// which GetRemoteDBWithoutCaching makes the caller's job. Left open, a
-// git-backed remote's blobstore never deletes its UUID-owned refs, and each one
-// pins a whole snapshot of the remote in the local cache repository forever.
+// CloseRemoteDB closes a remote database GetRemoteDB opened, which is the
+// caller's job. For a git-backed remote it releases the caller's hold on the
+// process's store for that remote: the engine's own hold keeps the store open,
+// and the release that leaves it with no holds tears it down, deleting the
+// instance's UUID-owned refs. A hold never released keeps the store, and those
+// refs, until the process exits.
 //
 // A failure is logged rather than returned: by the time it runs the procedure's
 // work has landed, and what a failed close leaves behind is an orphaned ref,

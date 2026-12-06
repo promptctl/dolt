@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/d"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -94,7 +95,20 @@ const (
 	gcState_Finalizing
 )
 
-func AddrsFromNomsValue(c chunks.Chunk, nbf *NomsBinFormat, addrs hash.HashSet) (err error) {
+// WalkAddrsFromNomsValue calls a callback function for each of a chunk's children, passing the hash of the child chunk.
+func WalkAddrsFromNomsValue(c chunks.Chunk, nbf *NomsBinFormat, cb func(a hash.Hash) error) (err error) {
+	if NomsKind(c.Data()[0]) == SerialMessageKind {
+		err = SerialMessage(c.Data()).WalkAddrs(nbf, cb)
+	} else {
+		err = walkRefs(c.Data(), nbf, func(r Ref) error {
+			return cb(r.TargetHash())
+		})
+	}
+	return
+}
+
+// InsertAddrsFromNomsValue inserts the hashes of each of a chunk's children into the provided hash.HashSet
+func InsertAddrsFromNomsValue(c chunks.Chunk, nbf *NomsBinFormat, addrs hash.HashSet) (err error) {
 	if NomsKind(c.Data()[0]) == SerialMessageKind {
 		err = SerialMessage(c.Data()).WalkAddrs(nbf, func(a hash.Hash) error {
 			addrs.Insert(a)
@@ -110,15 +124,18 @@ func AddrsFromNomsValue(c chunks.Chunk, nbf *NomsBinFormat, addrs hash.HashSet) 
 	return
 }
 
-func (lvs *ValueStore) getAddrs(c chunks.Chunk) chunks.GetAddrsCb {
+func (lvs *ValueStore) getAddrs(c chunks.Chunk) chunks.InsertAddrsCb {
 	return func(ctx context.Context, addrs hash.HashSet, _ chunks.PendingRefExists) error {
-		return AddrsFromNomsValue(c, lvs.nbf, addrs)
+		return InsertAddrsFromNomsValue(c, lvs.nbf, addrs)
 	}
 }
 
+func (lvs *ValueStore) walkAddrs(c chunks.Chunk, cb func(a hash.Hash) error) error {
+	return WalkAddrsFromNomsValue(c, lvs.nbf, cb)
+}
+
 const (
-	defaultDecodedChunksSize = 1 << 25 // 32MB
-	defaultPendingPutMax     = 1 << 28 // 256MB
+	defaultPendingPutMax = 1 << 28 // 256MB
 
 	gcBuffSize = 16
 )
@@ -141,7 +158,7 @@ func NewMemoryValueStore() *ValueStore {
 // ChunkStore and manages its lifetime. Calling Close on the returned
 // ValueStore will Close() cs.
 func NewValueStore(cs chunks.ChunkStore) *ValueStore {
-	return newValueStoreWithCacheAndPending(cs, defaultDecodedChunksSize, defaultPendingPutMax)
+	return newValueStoreWithCacheAndPending(cs, memlimit.DecodedChunksSize(), defaultPendingPutMax)
 }
 
 func newValueStoreWithCacheAndPending(cs chunks.ChunkStore, cacheSize, pendingMax uint64) *ValueStore {
@@ -182,9 +199,10 @@ func (lvs *ValueStore) Format() *NomsBinFormat {
 // returns nil.
 func (lvs *ValueStore) ReadValue(ctx context.Context, h hash.Hash) (Value, error) {
 	lvs.versOnce.Do(lvs.expectVersion)
-	if v, ok := lvs.decodedChunks.Get(h); ok {
-		d.PanicIfTrue(v == nil)
-		nv := v.(Value)
+	cached, key, ok := lvs.decodedChunks.Get(h)
+	if ok {
+		d.PanicIfTrue(cached == nil)
+		nv := cached.(Value)
 		return nv, nil
 	}
 
@@ -215,7 +233,7 @@ func (lvs *ValueStore) ReadValue(ctx context.Context, h hash.Hash) (Value, error
 		}
 	}
 
-	lvs.decodedChunks.Add(h, uint64(len(chunk.Data())), v)
+	lvs.decodedChunks.Put(key, uint64(len(chunk.Data())), v)
 	return v, nil
 }
 
@@ -235,6 +253,8 @@ func (lvs *ValueStore) MustReadValue(ctx context.Context, h hash.Hash) (Value, e
 // represented by nil.
 func (lvs *ValueStore) ReadManyValues(ctx context.Context, hashes hash.HashSlice) (ValueSlice, error) {
 	lvs.versOnce.Do(lvs.expectVersion)
+	// Populated below, before GetMany, and read from |decode|.
+	keys := make(map[hash.Hash]sizecache.Key)
 	decode := func(h hash.Hash, chunk *chunks.Chunk) (Value, error) {
 		if chunk.IsGhost() {
 			return GhostValue{hash: chunk.Hash()}, nil
@@ -255,7 +275,7 @@ func (lvs *ValueStore) ReadManyValues(ctx context.Context, hashes hash.HashSlice
 			}
 		}
 
-		lvs.decodedChunks.Add(h, uint64(len(chunk.Data())), v)
+		lvs.decodedChunks.Put(keys[h], uint64(len(chunk.Data())), v)
 		return v, nil
 	}
 
@@ -265,12 +285,13 @@ func (lvs *ValueStore) ReadManyValues(ctx context.Context, hashes hash.HashSlice
 	// Put the rest into a new HashSet to be requested en masse from the ChunkStore.
 	remaining := hash.HashSet{}
 	for _, h := range hashes {
-		if v, ok := lvs.decodedChunks.Get(h); ok {
+		if v, key, ok := lvs.decodedChunks.Get(h); ok {
 			d.PanicIfTrue(v == nil)
 			nv := v.(Value)
 			foundValues[h] = nv
 		} else {
 			remaining.Insert(h)
+			keys[h] = key
 		}
 	}
 
@@ -343,13 +364,20 @@ func (lvs *ValueStore) WriteValue(ctx context.Context, v Value) (Ref, error) {
 	}
 	defer finalize()
 
+	// Taken before the Put so that a Purge racing with it drops the
+	// caching below.
+	var key sizecache.Key
+	if !lvs.skipWriteCaching {
+		_, key, _ = lvs.decodedChunks.Get(c.Hash())
+	}
+
 	err = lvs.cs.Put(ctx, c, lvs.getAddrs)
 	if err != nil {
 		return Ref{}, err
 	}
 
 	if !lvs.skipWriteCaching {
-		lvs.decodedChunks.Add(c.Hash(), uint64(c.Size()), v)
+		lvs.decodedChunks.Put(key, uint64(c.Size()), v)
 	}
 
 	return r, nil
@@ -397,29 +425,39 @@ func (lvs *ValueStore) waitForNoGC() {
 func (lvs *ValueStore) waitForNotFinalizingGC(ctx context.Context) (func(), error) {
 	lvs.gcMu.Lock()
 	defer lvs.gcMu.Unlock()
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			lvs.gcCond.Broadcast()
-		case <-stop:
+	if lvs.gcState == gcState_Finalizing {
+		defer lvs.broadcastOnCancel(ctx)()
+		for lvs.gcState == gcState_Finalizing && ctx.Err() == nil {
+			lvs.gcCond.Wait()
 		}
-	}()
-	for lvs.gcState == gcState_Finalizing && ctx.Err() == nil {
-		lvs.gcCond.Wait()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// No waiter's predicate is falsified by gcOut going up, so no broadcast.
 	lvs.gcOut += 1
-	lvs.gcCond.Broadcast()
 	return func() {
 		lvs.gcMu.Lock()
 		defer lvs.gcMu.Unlock()
 		lvs.gcOut -= 1
 		lvs.gcCond.Broadcast()
 	}, nil
+}
+
+// broadcastOnCancel broadcasts |lvs.gcCond| when |ctx| is cancelled, so a
+// wait whose predicate includes |ctx.Err()| wakes up to observe it.
+//
+// The broadcast takes |lvs.gcMu| so that it cannot land between a waiter
+// checking its predicate and its call to Wait, where it would be lost.
+//
+// The returned func ends the watch. It does not wait for a broadcast
+// already in progress, so it is safe to call with |lvs.gcMu| held.
+func (lvs *ValueStore) broadcastOnCancel(ctx context.Context) func() bool {
+	return context.AfterFunc(ctx, func() {
+		lvs.gcMu.Lock()
+		defer lvs.gcMu.Unlock()
+		lvs.gcCond.Broadcast()
+	})
 }
 
 // Call without lvs.gcMu held. Puts the ValueStore into its initial GC state,
@@ -540,13 +578,6 @@ func (lvs *ValueStore) Commit(ctx context.Context, current, last hash.Hash) (boo
 	return true, nil
 }
 
-type GCMode int
-
-const (
-	GCModeDefault GCMode = iota
-	GCModeFull
-)
-
 type GCSafepointController interface {
 	BeginGC(ctx context.Context, keeper func(h hash.Hash) bool) error
 	EstablishPreFinalizeSafepoint(context.Context) error
@@ -555,7 +586,7 @@ type GCSafepointController interface {
 }
 
 // GC traverses the ValueStore from the root and removes unreferenced chunks from the ChunkStore
-func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchiveLevel, oldGenRefs, newGenRefs hash.HashSet, safepoint GCSafepointController) error {
+func (lvs *ValueStore) GC(ctx context.Context, gcConfig chunks.GCConfig, oldGenRefs, newGenRefs hash.HashSet, safepoint GCSafepointController) error {
 	lvs.versOnce.Do(lvs.expectVersion)
 
 	lvs.transitionToOldGenGC()
@@ -564,30 +595,26 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 	gcs, gcsOK := lvs.cs.(chunks.GenerationalCS)
 	collector, collectorOK := lvs.cs.(chunks.ChunkStoreGarbageCollector)
 
-	var chksMode chunks.GCMode
-
 	if gcsOK && collectorOK {
 		oldGen := gcs.OldGen()
 		newGen := gcs.NewGen()
 
 		var oldGenHasMany chunks.HasManyFunc
-		switch mode {
-		case GCModeDefault:
+		switch gcConfig.Mode {
+		case chunks.GCMode_Default:
 			oldGenHasMany = gcs.OldGenGCFilter()
-			chksMode = chunks.GCMode_Default
-		case GCModeFull:
+		case chunks.GCMode_Full:
 			oldGenHasMany = unfilteredHashFunc
-			chksMode = chunks.GCMode_Full
 		default:
-			return fmt.Errorf("unsupported GCMode %v", mode)
+			return fmt.Errorf("unsupported GCMode %v", gcConfig.Mode)
 		}
 
 		err := func() error {
-			err := collector.BeginGC(lvs.gcAddChunk, chksMode)
+			err := collector.BeginGC(ctx, lvs.gcAddChunk, gcConfig.Mode)
 			if err != nil {
 				return err
 			}
-			defer collector.EndGC(chksMode)
+			defer collector.EndGC(gcConfig.Mode)
 
 			var callCancelSafepoint bool
 			if safepoint != nil {
@@ -612,12 +639,13 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 			}
 			newGenRefs.Insert(root)
 
+			incrementalUpdateManifest := gcConfig.Mode != chunks.GCMode_Full
 			var oldGenFinalizer, newGenFinalizer chunks.GCFinalizer
-			oldGenFinalizer, err = lvs.gc(ctx, oldGenRefs, oldGenHasMany, chksMode, cmp, collector, oldGen, nil, func() hash.HashSet {
+			oldGenFinalizer, err = lvs.gc(ctx, oldGenRefs, oldGenHasMany, gcConfig, collector, oldGen, nil, func() hash.HashSet {
 				n := lvs.transitionToNewGenGC()
 				newGenRefs.InsertAll(n)
 				return make(hash.HashSet)
-			})
+			}, incrementalUpdateManifest)
 			if err != nil {
 				if errors.Is(err, chunks.ErrNothingToCollect) {
 					// nothing to do. not an error.
@@ -626,6 +654,7 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 
 				return err
 			}
+			defer oldGenFinalizer.Close()
 
 			var newFileHasMany chunks.HasManyFunc
 			newFileHasMany, err = oldGenFinalizer.AddChunksToStore(ctx)
@@ -633,16 +662,17 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 				return err
 			}
 
-			if mode == GCModeDefault {
+			if gcConfig.Mode == chunks.GCMode_Default {
 				oldGenHasMany = gcs.OldGenGCFilter()
 			} else {
 				oldGenHasMany = newFileHasMany
 			}
 
-			newGenFinalizer, err = lvs.gc(ctx, newGenRefs, oldGenHasMany, chksMode, cmp, collector, newGen, safepoint, lvs.transitionToFinalizingGC)
+			newGenFinalizer, err = lvs.gc(ctx, newGenRefs, oldGenHasMany, gcConfig, collector, newGen, safepoint, lvs.transitionToFinalizingGC, false)
 			if err != nil {
 				return err
 			}
+			defer newGenFinalizer.Close()
 			callCancelSafepoint = false
 
 			err = newGenFinalizer.SwapChunksInStore(ctx)
@@ -650,7 +680,7 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 				return err
 			}
 
-			if mode == GCModeFull {
+			if gcConfig.Mode == chunks.GCMode_Full {
 				err = oldGenFinalizer.SwapChunksInStore(ctx)
 				if err != nil {
 					return err
@@ -669,7 +699,7 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 		newGenRefs.InsertAll(oldGenRefs)
 
 		err := func() error {
-			err := collector.BeginGC(lvs.gcAddChunk, chunks.GCMode_Full)
+			err := collector.BeginGC(ctx, lvs.gcAddChunk, chunks.GCMode_Full)
 			if err != nil {
 				return err
 			}
@@ -699,10 +729,11 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 			newGenRefs.Insert(root)
 
 			var finalizer chunks.GCFinalizer
-			finalizer, err = lvs.gc(ctx, newGenRefs, unfilteredHashFunc, chunks.GCMode_Full, cmp, collector, collector, safepoint, lvs.transitionToFinalizingGC)
+			finalizer, err = lvs.gc(ctx, newGenRefs, unfilteredHashFunc, gcConfig, collector, collector, safepoint, lvs.transitionToFinalizingGC, false)
 			if err != nil {
 				return err
 			}
+			defer finalizer.Close()
 			callCancelSafepoint = false
 
 			err = finalizer.SwapChunksInStore(ctx)
@@ -730,28 +761,30 @@ func (lvs *ValueStore) GC(ctx context.Context, mode GCMode, cmp chunks.GCArchive
 func (lvs *ValueStore) gc(ctx context.Context,
 	toVisit hash.HashSet,
 	hashFilter chunks.HasManyFunc,
-	chksMode chunks.GCMode,
-	cmp chunks.GCArchiveLevel,
+	gcConfig chunks.GCConfig,
 	src, dest chunks.ChunkStoreGarbageCollector,
 	safepointController GCSafepointController,
-	finalize func() hash.HashSet) (chunks.GCFinalizer, error) {
-	sweeper, err := src.MarkAndSweepChunks(ctx, lvs.getAddrs, hashFilter, dest, chksMode, cmp)
+	finalize func() hash.HashSet,
+	incrementalUpdateManifest bool,
+) (_ chunks.GCFinalizer, retErr error) {
+	sweeper, err := src.MarkAndSweepChunks(ctx, lvs.walkAddrs, hashFilter, dest, gcConfig, incrementalUpdateManifest)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		retErr = errors.Join(retErr, sweeper.Close(ctx))
+	}()
 
-	err = sweeper.SaveHashes(ctx, toVisit.ToSlice())
+	err = sweeper.SaveHashes(ctx, toVisit)
 	if err != nil {
-		cErr := sweeper.Close(ctx)
-		return nil, errors.Join(fmt.Errorf("Error in SaveHashes call: %w", err), cErr)
+		return nil, fmt.Errorf("Error in SaveHashes call: %w", err)
 	}
 	toVisit = nil
 
 	if safepointController != nil {
 		err = safepointController.EstablishPreFinalizeSafepoint(ctx)
 		if err != nil {
-			cErr := sweeper.Close(ctx)
-			return nil, errors.Join(err, cErr)
+			return nil, err
 		}
 	}
 
@@ -759,33 +792,30 @@ func (lvs *ValueStore) gc(ctx context.Context,
 	// NewGenToVisit. NewGen -> Finalize is going to block writes until
 	// we are done, so its best to keep it as small as possible.
 	next := lvs.readAndResetNewGenToVisit()
-	err = sweeper.SaveHashes(ctx, next.ToSlice())
+	err = sweeper.SaveHashes(ctx, next)
 	if err != nil {
-		cErr := sweeper.Close(ctx)
-		return nil, errors.Join(err, cErr)
+		return nil, err
 	}
 	next = nil
 
 	final := finalize()
-	err = sweeper.SaveHashes(ctx, final.ToSlice())
+	err = sweeper.SaveHashes(ctx, final)
 	if err != nil {
-		cErr := sweeper.Close(ctx)
-		return nil, errors.Join(err, cErr)
+		return nil, err
 	}
 	final = nil
 
 	if safepointController != nil {
 		err = safepointController.EstablishPostFinalizeSafepoint(ctx)
 		if err != nil {
-			cErr := sweeper.Close(ctx)
-			return nil, errors.Join(err, cErr)
+			return nil, err
 		}
 	}
 	finalizer, err := sweeper.Finalize(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return finalizer, sweeper.Close(ctx)
+	return finalizer, nil
 }
 
 func (lvs *ValueStore) PurgeCaches() {

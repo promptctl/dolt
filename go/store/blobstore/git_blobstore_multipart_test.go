@@ -62,8 +62,8 @@ func TestMultiPartReadCloser_ReadConcatenatesAcrossPartsWithOffsets(t *testing.T
 	}
 
 	rc := &multiPartReadCloser{
-		ctx:  ctx,
-		open: streamSlice(api),
+		ctx: ctx,
+		api: api,
 		slices: []chunkPartSlice{
 			{oidHex: oid1, offset: 1, length: 3}, // "ell"
 			{oidHex: oid2, offset: 2, length: 3}, // "rld"
@@ -87,8 +87,8 @@ func TestMultiPartReadCloser_ReadUnexpectedEOFWhenPartShorterThanDeclared(t *tes
 	}
 
 	rc := &multiPartReadCloser{
-		ctx:  ctx,
-		open: streamSlice(api),
+		ctx: ctx,
+		api: api,
 		slices: []chunkPartSlice{
 			{oidHex: oid, offset: 0, length: 3}, // expect 3 bytes, only 2 available
 		},
@@ -113,8 +113,8 @@ func TestMultiPartReadCloser_CloseClosesUnderlyingPartReader(t *testing.T) {
 	}
 
 	rc := &multiPartReadCloser{
-		ctx:  ctx,
-		open: streamSlice(api),
+		ctx: ctx,
+		api: api,
 		slices: []chunkPartSlice{
 			{oidHex: oid, offset: 0, length: 1},
 		},
@@ -157,8 +157,10 @@ func (r *onceEmptyReader) Read(p []byte) (int, error) {
 func TestMultiPartReadCloser_AnEmptyReadReturns(t *testing.T) {
 	part := &onceEmptyReader{data: []byte("bytes")}
 	rc := &multiPartReadCloser{
-		ctx:    context.Background(),
-		open:   func(context.Context, chunkPartSlice) (io.ReadCloser, error) { return io.NopCloser(part), nil },
+		ctx: context.Background(),
+		api: fakeGitAPI{blobReader: func(context.Context, git.OID) (io.ReadCloser, error) {
+			return io.NopCloser(part), nil
+		}},
 		slices: []chunkPartSlice{{oidHex: "part", length: 5}},
 	}
 	n, err := rc.Read(nil)

@@ -16,6 +16,7 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -60,7 +61,7 @@ type PullTableFileWriter struct {
 	newWriterCh chan nbs.GenericTableWriter
 	doneCh      chan struct{}
 
-	getAddrs chunks.GetAddrsCurry
+	getAddrs chunks.InsertAddrsCurry
 
 	bufferedSendBytes uint64
 	finishedSendBytes uint64
@@ -68,7 +69,7 @@ type PullTableFileWriter struct {
 
 type PullTableFileWriterConfig struct {
 	DestStore         DestTableFileStore
-	GetAddrs          chunks.GetAddrsCurry
+	GetAddrs          chunks.InsertAddrsCurry
 	TempDir           string
 	ConcurrentUploads int
 	// The approximate file size at which we will cut a file so
@@ -79,8 +80,8 @@ type PullTableFileWriterConfig struct {
 }
 
 type DestTableFileStore interface {
-	WriteTableFile(ctx context.Context, id string, splitOffset uint64, numChunks int, contentHash []byte, getRd func() (io.ReadCloser, uint64, error)) error
-	AddTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.GetAddrsCurry) error
+	WriteTableFile(ctx context.Context, id string, splitOffset uint64, numChunks int, contentHash []byte, getRd func() (io.ReadCloser, uint64, error)) (io.Closer, error)
+	AddTableFilesToManifest(ctx context.Context, fileIdToNumChunks map[string]int, getAddrs chunks.InsertAddrsCurry) error
 }
 
 type PullTableFileWriterStats struct {
@@ -115,7 +116,23 @@ func (w *PullTableFileWriter) Run(ctx context.Context) error {
 	eg.Go(func() error {
 		return w.addChunkThread(egCtx)
 	})
-	return eg.Wait()
+	err := eg.Wait()
+	// If we are shutting down early, the upload threads stop reading from
+	// newWriterCh and any finished table files still buffered there are
+	// unreachable from anywhere else. Delete their temp files. Every sender and
+	// receiver is done by the time Wait returns, so a non-blocking drain sees
+	// everything that is left, whether or not the channel was closed.
+	for {
+		select {
+		case wr, ok := <-w.newWriterCh:
+			if !ok {
+				return err
+			}
+			_ = wr.Cancel()
+		default:
+			return err
+		}
+	}
 }
 
 func (w *PullTableFileWriter) GetStats() PullTableFileWriterStats {
@@ -142,7 +159,7 @@ func (w *PullTableFileWriter) AddToChunker(ctx context.Context, chk nbs.ToChunke
 	}
 }
 
-func (w *PullTableFileWriter) uploadFilesAndAccumulateUpdates(ctx context.Context) (map[string]int, error) {
+func (w *PullTableFileWriter) uploadFilesAndAccumulateUpdates(ctx context.Context) (map[string]int, []io.Closer, error) {
 	// respCh is where upload threads send responses. These
 	// get built into a manifest update which gets sent to
 	// DestStore.AddTableFilesToManifest.
@@ -167,6 +184,7 @@ func (w *PullTableFileWriter) uploadFilesAndAccumulateUpdates(ctx context.Contex
 	// to always be closed after uploadWg is done and we are going to check
 	// for errors later.
 	manifestUpdates := make(map[string]int)
+	var pendingHandles []io.Closer
 	eg.Go(func() error {
 		for ttf := range respCh {
 			id := ttf.id
@@ -175,11 +193,19 @@ func (w *PullTableFileWriter) uploadFilesAndAccumulateUpdates(ctx context.Contex
 			}
 
 			manifestUpdates[id] = ttf.numChunks
+			pendingHandles = append(pendingHandles, ttf.pending)
 		}
 		return nil
 	})
 
-	return manifestUpdates, eg.Wait()
+	err := eg.Wait()
+	if err != nil {
+		for _, c := range pendingHandles {
+			c.Close()
+		}
+		return nil, nil, err
+	}
+	return manifestUpdates, pendingHandles, nil
 }
 
 // Write all completed table files which arrive from |w.newWriterCh|
@@ -189,7 +215,12 @@ func (w *PullTableFileWriter) uploadFilesAndAccumulateUpdates(ctx context.Contex
 // w.cfg.DestStore.AddTableFilesToManifest to add the uploaded files
 // to the dest store.
 func (w *PullTableFileWriter) uploadAndFinalizeThread(ctx context.Context) error {
-	updates, err := w.uploadFilesAndAccumulateUpdates(ctx)
+	updates, pendingHandles, err := w.uploadFilesAndAccumulateUpdates(ctx)
+	defer func() {
+		for _, c := range pendingHandles {
+			c.Close()
+		}
+	}()
 	if err != nil {
 		return err
 	}
@@ -213,11 +244,9 @@ func (w *PullTableFileWriter) addChunkThread(ctx context.Context) (err error) {
 	defer func() {
 		if curWr != nil {
 			// Cleanup dangling writer, whose contents will never be used.
-			_, _, _ = curWr.Finish()
-			rd, _ := curWr.Reader()
-			if rd != nil {
-				rd.Close()
-			}
+			// Cancel shuts down the writer and deletes its temp file; without
+			// it the file survives for the life of the process.
+			_ = curWr.Cancel()
 		}
 	}()
 
@@ -311,14 +340,16 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 				return nil
 			}
 
+			// Once we have taken a writer off reqCh we are the only owner of
+			// it, so every path out of here has to remove its temp file.
 			_, id, err := wr.Finish()
 			if err != nil {
-				return err
+				return errors.Join(err, wr.Cancel())
 			}
 
 			chunkData, err := wr.ChunkDataLength()
 			if err != nil {
-				return err
+				return errors.Join(err, wr.Cancel())
 			}
 
 			ttf := tempTblFile{
@@ -329,10 +360,10 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 				contentLen:  wr.FullLength(),
 				contentHash: wr.GetMD5(),
 			}
-			err = w.uploadTempTableFile(ctx, ttf)
+			ttf.pending, err = w.uploadTempTableFile(ctx, ttf)
 
 			// Always remove the file...
-			wr.Remove()
+			_ = wr.Cancel()
 
 			if err != nil {
 				return err
@@ -341,6 +372,7 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 			select {
 			case respCh <- ttf:
 			case <-ctx.Done():
+				ttf.pending.Close()
 				return context.Cause(ctx)
 			}
 		case <-ctx.Done():
@@ -349,7 +381,7 @@ func (w *PullTableFileWriter) uploadThread(ctx context.Context, reqCh chan nbs.G
 	}
 }
 
-func (w *PullTableFileWriter) uploadTempTableFile(ctx context.Context, tmpTblFile tempTblFile) error {
+func (w *PullTableFileWriter) uploadTempTableFile(ctx context.Context, tmpTblFile tempTblFile) (io.Closer, error) {
 	fileSize := tmpTblFile.contentLen
 
 	// So far, we've added all the bytes for the compressed chunk data.

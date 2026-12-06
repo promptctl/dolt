@@ -18,8 +18,10 @@ import (
 	"context"
 	"crypto/tls"
 	sql2 "database/sql"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"regexp"
 	"strings"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/gocraft/dbr/v2/dialect"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/cmd/dolt/commands/engine"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/servercfg"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -61,9 +64,20 @@ const (
 	QueryistTLSMode_NoVerify_FallbackToPlaintext
 )
 
-// BuildConnectionStringQueryist returns a Queryist that connects to the server specified by the given server config. Presence in this
-// module isn't ideal, but it's the only way to get the server config into the queryist.
-func BuildConnectionStringQueryist(ctx context.Context, cwdFS filesys.Filesys, creds *cli.UserPassword, apr *argparser.ArgParseResults, host string, port int, tlsMode QueryistTLSMode, dbRev string) (cli.LateBindQueryist, error) {
+// ErrServerConnectionFailed is returned when the late-binding
+// queryist fails to connect to the sql-server.
+var ErrServerConnectionFailed = errors.New("failed to connect to the dolt sql-server")
+
+// BuildConnectionStringQueryist returns a [cli.LateBindQueryist]
+// that opens a connection to the server at |host|:|port| using
+// |creds| and |tlsMode|, and selects |dbRev| as the default
+// database.
+//
+// |configName| and |configEmail| are used as the commit identity
+// when the client connects over a loopback address. Non-loopback
+// connections read the identity from CURRENT_USER() so the grant
+// host matches whatever the server assigned.
+func BuildConnectionStringQueryist(_ context.Context, cwdFS filesys.Filesys, creds *cli.UserPassword, apr *argparser.ArgParseResults, host string, port int, tlsMode QueryistTLSMode, dbRev string, configName, configEmail string) (cli.LateBindQueryist, error) {
 	clientConfig, err := GetClientConfig(cwdFS, creds, apr)
 	if err != nil {
 		return nil, err
@@ -99,8 +113,21 @@ func BuildConnectionStringQueryist(ctx context.Context, cwdFS filesys.Filesys, c
 	queryist := ConnectionQueryist{connection: conn, gatherWarnings: &gatherWarnings}
 
 	var lateBind cli.LateBindQueryist = func(ctx context.Context, opts ...cli.LateBindQueryistOption) (res cli.LateBindQueryistResult, err error) {
+		if err := conn.DB.PingContext(ctx); err != nil {
+			_ = conn.Close()
+			return res, fmt.Errorf("%w at %s:%d: %w", ErrServerConnectionFailed, host, port, err)
+		}
+
 		sqlCtx := sql.NewContext(ctx)
 		sqlCtx.SetCurrentDatabase(dbRev)
+
+		ip := net.ParseIP(host)
+		if host == "localhost" || (ip != nil && ip.IsLoopback()) {
+			if err := engine.InitClientCommitIdentSession(queryist, sqlCtx, configName, configEmail); err != nil {
+				cli.PrintErr(err.Error())
+			}
+		}
+
 		res.Queryist = queryist
 		res.Context = sqlCtx
 		res.Closer = func() {
@@ -120,6 +147,11 @@ type ConnectionQueryist struct {
 }
 
 var _ cli.Queryist = &ConnectionQueryist{}
+
+// SupportsLoadDataLocal reports that statements run on this connection are
+// sent to a SQL server. LOAD DATA LOCAL INFILE reads the named file here and
+// streams it to that server.
+func (ConnectionQueryist) SupportsLoadDataLocal() bool { return true }
 
 func (c ConnectionQueryist) EnableGatherWarnings() {
 	*c.gatherWarnings = true
@@ -164,7 +196,7 @@ func (c ConnectionQueryist) Query(ctx *sql.Context, query string) (sql.Schema, s
 		}
 	}
 
-	return rowIter.Schema(), rowIter, nil, nil
+	return rowIter.Schema(ctx), rowIter, nil, nil
 }
 
 func (c ConnectionQueryist) QueryWithBindings(ctx *sql.Context, query string, _ sqlparser.Statement, _ map[string]sqlparser.Expr, _ *sql.QueryFlags) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
@@ -226,7 +258,7 @@ func NewMysqlRowWrapper(sqlRows *sql2.Rows) (*MysqlRowWrapper, error) {
 	}, nil
 }
 
-func (s *MysqlRowWrapper) Schema() sql.Schema {
+func (s *MysqlRowWrapper) Schema(ctx *sql.Context) sql.Schema {
 	return s.schema
 }
 

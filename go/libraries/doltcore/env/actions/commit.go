@@ -18,31 +18,34 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/hash"
 )
 
 const CommitVerificationFailedPrefix = "commit verification failed:"
 
 var ErrCommitVerificationFailed = goerrors.NewKind(CommitVerificationFailedPrefix + " %s")
 
+// CommitStagedProps contains the parameters for a staged commit operation.
 type CommitStagedProps struct {
 	Message          string
-	Date             time.Time
 	AllowEmpty       bool
 	SkipEmpty        bool
 	Amend            bool
 	Force            bool
-	Name             string
-	Email            string
 	SkipVerification bool
+	// Author is the identity of the person who wrote the change.
+	Author datas.CommitIdent
+	// Committer is the identity of the person who applied the change.
+	Committer datas.CommitIdent
 }
 
 const (
@@ -53,8 +56,8 @@ const (
 // getCommitRunTestGroups returns the test groups to run for commit operations
 // Returns empty slice if no tests should be run, ["*"] if all tests should be run,
 // or specific group names if only those groups should be run
-func getCommitRunTestGroups() []string {
-	_, val, ok := sql.SystemVariables.GetGlobal(DoltCommitVerificationGroups)
+func getCommitRunTestGroups(ctx *sql.Context) []string {
+	_, val, ok := ctx.SystemVariables().GetGlobal(DoltCommitVerificationGroups)
 	if !ok {
 		return nil
 	}
@@ -72,18 +75,41 @@ func getCommitRunTestGroups() []string {
 	return nil
 }
 
-// GetCommitStaged returns a new pending commit with the roots and commit properties given.
+// GetCommitStaged returns a new pending commit with the roots and commit properties given. When props.Amend is
+// set, |amendedCommit| must be the address of the commit being amended.
 func GetCommitStaged(
 	ctx *sql.Context,
 	tableResolver doltdb.TableResolver,
 	roots doltdb.Roots,
 	ws *doltdb.WorkingSet,
 	mergeParents []*doltdb.Commit,
+	amendedCommit hash.Hash,
 	db *doltdb.DoltDB,
 	props CommitStagedProps,
 ) (*doltdb.PendingCommit, error) {
 	if props.Message == "" {
 		return nil, datas.ErrEmptyCommitMessage
+	}
+
+	allowEmpty := ws.MergeActive() || props.AllowEmpty || props.Amend
+
+	// HashOf returns a cached value, so comparing the staged root against HEAD
+	// here avoids the full table delta walk for callers with nothing staged.
+	if !allowEmpty {
+		stagedHash, err := roots.Staged.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		headHash, err := roots.Head.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		if stagedHash == headHash {
+			if props.SkipEmpty {
+				return nil, nil
+			}
+			return nil, NothingStaged{}
+		}
 	}
 
 	stagedTables, notStaged, err := diff.GetStagedUnstagedTableDeltas(ctx, roots)
@@ -106,7 +132,6 @@ func GetCommitStaged(
 	}
 
 	isEmpty := len(stagedTables) == 0 && len(stagedSchemas) == 0
-	allowEmpty := ws.MergeActive() || props.AllowEmpty || props.Amend
 
 	if isEmpty && props.SkipEmpty {
 		return nil, nil
@@ -152,7 +177,7 @@ func GetCommitStaged(
 	}
 
 	if !props.SkipVerification {
-		testGroups := getCommitRunTestGroups()
+		testGroups := getCommitRunTestGroups(ctx)
 		if len(testGroups) > 0 {
 			err := runCommitVerification(ctx, testGroups)
 			if err != nil {
@@ -161,12 +186,12 @@ func GetCommitStaged(
 		}
 	}
 
-	meta, err := datas.NewCommitMetaWithUserTS(props.Name, props.Email, props.Message, props.Date)
+	commitMeta, err := datas.NewCommitMetaWithAuthorCommitter(props.Author, props.Committer, props.Message)
 	if err != nil {
 		return nil, err
 	}
 
-	return db.NewPendingCommit(ctx, roots, mergeParents, props.Amend, meta)
+	return db.NewPendingCommit(ctx, roots, mergeParents, amendedCommit, commitMeta)
 }
 
 // runCommitVerification runs the commit verification tests for the given test groups.
@@ -184,7 +209,12 @@ func runCommitVerification(ctx *sql.Context, testGroups []string) error {
 	}
 
 	provider := session.GenericProvider()
-	engine := gms.NewDefault(provider)
+	vars := ctx.EngineVariables()
+	if vars == nil {
+		return fmt.Errorf("commit verification requires an engine variable owner")
+	}
+	engine := gms.New(analyzer.NewDefault(provider), &gms.Config{EngineVariables: vars})
+	defer engine.Close()
 
 	return runTestsUsingDtablefunctions(ctx, engine, testGroups)
 }

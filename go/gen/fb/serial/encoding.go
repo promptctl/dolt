@@ -58,6 +58,8 @@ const (
 	EncodingStringAdaptive   Encoding = 135
 	EncodingBytesAdaptive    Encoding = 136
 	EncodingExtendedAdaptive Encoding = 137
+	EncodingGeomAdaptive     Encoding = 138
+	EncodingJsonAdaptive     Encoding = 139
 )
 
 var EnumNamesEncoding = map[Encoding]string{
@@ -96,6 +98,8 @@ var EnumNamesEncoding = map[Encoding]string{
 	EncodingStringAdaptive:   "StringAdaptive",
 	EncodingBytesAdaptive:    "BytesAdaptive",
 	EncodingExtendedAdaptive: "ExtendedAdaptive",
+	EncodingGeomAdaptive:     "GeomAdaptive",
+	EncodingJsonAdaptive:     "JsonAdaptive",
 }
 
 var EnumValuesEncoding = map[string]Encoding{
@@ -134,6 +138,8 @@ var EnumValuesEncoding = map[string]Encoding{
 	"StringAdaptive":   EncodingStringAdaptive,
 	"BytesAdaptive":    EncodingBytesAdaptive,
 	"ExtendedAdaptive": EncodingExtendedAdaptive,
+	"GeomAdaptive":     EncodingGeomAdaptive,
+	"JsonAdaptive":     EncodingJsonAdaptive,
 }
 
 func (v Encoding) String() string {

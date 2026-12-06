@@ -23,6 +23,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"golang.org/x/sync/errgroup"
 
@@ -71,7 +72,7 @@ func (ds *DiffStatTableFunction) NewInstance(ctx *sql.Context, db sql.Database, 
 		database: db,
 	}
 
-	node, err := newInstance.WithExpressions(expressions...)
+	node, err := newInstance.WithExpressions(ctx, expressions...)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +81,7 @@ func (ds *DiffStatTableFunction) NewInstance(ctx *sql.Context, db sql.Database, 
 }
 
 func (ds *DiffStatTableFunction) DataLength(ctx *sql.Context) (uint64, error) {
-	numBytesPerRow := schema.SchemaAvgLength(ds.Schema())
+	numBytesPerRow := schema.SchemaAvgLength(ds.Schema(ctx))
 	numRows, _, err := ds.RowCount(ctx)
 	if err != nil {
 		return 0, err
@@ -143,7 +144,7 @@ func (ds *DiffStatTableFunction) String() string {
 }
 
 // Schema implements the sql.Node interface.
-func (ds *DiffStatTableFunction) Schema() sql.Schema {
+func (ds *DiffStatTableFunction) Schema(ctx *sql.Context) sql.Schema {
 	return diffStatTableSchema
 }
 
@@ -153,7 +154,7 @@ func (ds *DiffStatTableFunction) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (ds *DiffStatTableFunction) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (ds *DiffStatTableFunction) WithChildren(ctx *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) != 0 {
 		return nil, fmt.Errorf("unexpected children")
 	}
@@ -162,9 +163,10 @@ func (ds *DiffStatTableFunction) WithChildren(children ...sql.Node) (sql.Node, e
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (ds *DiffStatTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
+	baseDB := plan.CheckPrivilegeNameForDatabase(ds.database)
 	if ds.tableNameExpr != nil {
-		if !types.IsText(ds.tableNameExpr.Type()) {
-			return ExpressionIsDeferred(ds.tableNameExpr)
+		if !types.IsText(ds.tableNameExpr.Type(ctx)) {
+			return ExpressionIsDeferred(ctx, ds.tableNameExpr)
 		}
 
 		tableNameVal, err := ds.tableNameExpr.Eval(ds.ctx, nil)
@@ -176,7 +178,7 @@ func (ds *DiffStatTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.Privi
 			return false
 		}
 
-		subject := sql.PrivilegeCheckSubject{Database: ds.database.Name(), Table: tableName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tableName}
 		return opChecker.UserHasPrivileges(ctx, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
 
@@ -187,7 +189,7 @@ func (ds *DiffStatTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.Privi
 
 	operations := make([]sql.PrivilegedOperation, 0, len(tblNames))
 	for _, tblName := range tblNames {
-		subject := sql.PrivilegeCheckSubject{Database: ds.database.Name(), Table: tblName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tblName}
 		operations = append(operations, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
 
@@ -209,7 +211,7 @@ func (ds *DiffStatTableFunction) Expressions() []sql.Expression {
 }
 
 // WithExpressions implements the sql.Expressioner interface.
-func (ds *DiffStatTableFunction) WithExpressions(exprs ...sql.Expression) (sql.Node, error) {
+func (ds *DiffStatTableFunction) WithExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
 	if len(exprs) < 1 {
 		return nil, sql.ErrInvalidArgumentNumber.New(ds.Name(), "1 to 3", len(exprs))
 	}
@@ -220,6 +222,9 @@ func (ds *DiffStatTableFunction) WithExpressions(exprs ...sql.Expression) (sql.N
 		}
 		// prepared statements resolve functions beforehand, so above check fails
 		if _, ok := expr.(sql.FunctionExpression); ok {
+			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
+		}
+		if containsUnsupportedExpression(ctx, expr) {
 			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
 		}
 	}
@@ -246,20 +251,20 @@ func (ds *DiffStatTableFunction) WithExpressions(exprs ...sql.Expression) (sql.N
 
 	// validate the expressions
 	if newDstf.dotCommitExpr != nil {
-		if !types.IsText(newDstf.dotCommitExpr.Type()) && !expression.IsBindVar(newDstf.dotCommitExpr) {
+		if !types.IsText(newDstf.dotCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.dotCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.dotCommitExpr.String())
 		}
 	} else {
-		if !types.IsText(newDstf.fromCommitExpr.Type()) && !expression.IsBindVar(newDstf.fromCommitExpr) {
+		if !types.IsText(newDstf.fromCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.fromCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.fromCommitExpr.String())
 		}
-		if !types.IsText(newDstf.toCommitExpr.Type()) && !expression.IsBindVar(newDstf.toCommitExpr) {
+		if !types.IsText(newDstf.toCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.toCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.toCommitExpr.String())
 		}
 	}
 
 	if newDstf.tableNameExpr != nil {
-		if !types.IsText(newDstf.tableNameExpr.Type()) && !expression.IsBindVar(newDstf.tableNameExpr) {
+		if !types.IsText(newDstf.tableNameExpr.Type(ctx)) && !expression.IsBindVar(newDstf.tableNameExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.tableNameExpr.String())
 		}
 	}
@@ -291,12 +296,18 @@ func (ds *DiffStatTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.Row
 
 	// If tableNameExpr defined, return a single table diff stat result
 	if ds.tableNameExpr != nil {
-		delta := findMatchingDelta(deltas, tableName)
-		schemaName := delta.FromName.Schema
-		if schemaName == "" {
-			schemaName = delta.ToName.Schema
+		resolvedName, err := resolveDeltaTableName(ctx, fromRefDetails.root, toRefDetails.root, tableName)
+		if err != nil {
+			return nil, err
 		}
-		diffStat, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, doltdb.TableName{Name: tableName, Schema: schemaName})
+		delta := findMatchingDelta(deltas, resolvedName)
+		if resolvedName.Schema == "" {
+			resolvedName.Schema = delta.FromName.Schema
+		}
+		if resolvedName.Schema == "" {
+			resolvedName.Schema = delta.ToName.Schema
+		}
+		diffStat, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, resolvedName)
 		if err != nil {
 			return nil, err
 		}

@@ -361,7 +361,7 @@ DELIM
     [[ "$output" =~ "A bad row was encountered" ]] || false
     [[ "$output" =~ "pk: 1" ]] || false
     [[ "$output" =~ "c: 123456" ]] || false
-    [[ "$output" =~ 'too large for column' ]] || false
+    [[ "$output" =~ "Data too long for column 'c' at row 1" ]] || false
 }
 
 @test "import-update-tables: update table with repeat pk in csv does not throw an error" {
@@ -1409,6 +1409,7 @@ DELIM
 
     run dolt sql -r csv -q "select * from t;"
     [ $status -eq 0 ]
+    # TIME is currently treated as TIME(6) (https://github.com/dolthub/dolt/issues/10661)
     [[ "$output" =~ '1,0,0,0,0,0,0,0,0,0,0,0000-00-00,00:00:00,0000-00-00 00:00:00,0000-00-00 00:00:00,0,"",""' ]] || false
 }
 
@@ -1660,4 +1661,47 @@ DELIM
     [ "${#lines[@]}" -eq 3 ]
     [ "${lines[1]}" = "1,6" ]
     [ "${lines[2]}" = "2,2" ]
+}
+
+@test "import-update-tables: import csv with invalid utf8" {
+    # See https://github.com/dolthub/dolt/issues/10924
+    # With --continue, invalid UTF-8 bytes are truncated at the first bad byte matching MySQL behavior.
+    dolt sql -q "CREATE TABLE item (id VARCHAR(10) NOT NULL, name VARCHAR(255), PRIMARY KEY (id));"
+    cat > data.csv <<EOF
+id,name
+ITEM1,"Cable 10m"
+ITEM2,"SSD 1TB 2.5$(printf '\x85') NVMe"
+EOF
+    run dolt table import -u item data.csv
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "Incorrect string value" ]] || false
+    run dolt table import -u --continue item data.csv
+    [ "$status" -eq 0 ]
+    run dolt sql -r csv -q "SELECT name FROM item WHERE id = 'ITEM2'"
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "SSD 1TB 2.5" ]
+}
+
+@test "import-update-tables: import migrates a legacy file manifest" {
+    # Opening a journaled store rewrites the manifest, so only a store without a journal reaches this migration.
+    export DOLT_DISABLE_CHUNK_JOURNAL=1
+    mkdir legacy && cd legacy
+    dolt init
+    dolt sql -q "CREATE TABLE t (pk int PRIMARY KEY, v int);"
+    dolt commit -Am "create t"
+
+    # A v4 manifest is a v5 manifest without the GC generation field.
+    sed -i.bak -E 's/^5:([^:]*):([^:]*):([^:]*):[^:]*/4:\1:\2:\3/' .dolt/noms/manifest
+    [[ "$(cat .dolt/noms/manifest)" =~ ^4: ]] || false
+    printf 'pk,v\n1,10\n2,20\n' > data.csv
+
+    # The tripwire catches the migration reopening a store that is still open.
+    run env DOLT_TEST_PANIC_ON_SINGLETON_HIT=1 dolt table import -u t data.csv
+    [ "$status" -eq 0 ]
+    [[ "$(cat .dolt/noms/manifest)" =~ ^5: ]] || false
+
+    run dolt sql -r csv -q "SELECT pk, v FROM t ORDER BY pk"
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "1,10" ]
+    [ "${lines[2]}" = "2,20" ]
 }

@@ -2,7 +2,7 @@ name: sql-server Integration Tests
 
 on:
   pull_request:
-    branches: [main]
+    branches: [ main ]
     paths:
       - "go/**"
       - "integration-tests/go-sql-server-driver/**"
@@ -19,25 +19,19 @@ jobs:
         shell: bash
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
+        os: [ ubuntu-22.04, macos-latest ]
     steps:
-      - uses: actions/checkout@v4
-      - name: Setup Go 1.x
-        uses: actions/setup-go@v5
+      - name: Check deferred CI
+        uses: $/.github/actions/check-deferred-ci
         with:
-          go-version-file: go/go.mod
-        id: go
-      - name: Create CI Bin
-        run: |
-          mkdir -p ./.ci_bin
-      - name: Install Dolt
-        working-directory: ./go
-        run: |
-          go build -mod=readonly -o ../.ci_bin/dolt ./cmd/dolt/
+          timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
+      - uses: actions/checkout@v6
+      - name: Set up Go toolchain
+        uses: ./.github/actions/setup-go-toolchain
+      - name: Build dolt
+        uses: ./.github/actions/build-dolt
       - name: Test all
-        run: |
-          export DOLT_BIN_PATH="$(pwd)/../../.ci_bin/dolt"
-          go test . -v
+        run: go test --timeout=30m .
         working-directory: ./integration-tests/go-sql-server-driver

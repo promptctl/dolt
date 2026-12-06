@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"time"
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/blobstore"
@@ -39,27 +38,7 @@ var _ tablePersister = &singleBlobBSPersister{}
 var _ tableFilePersister = &singleBlobBSPersister{}
 
 func (bsp *singleBlobBSPersister) Persist(ctx context.Context, behavior dherrors.FatalBehavior, mt *memTable, haver chunkReader, keeper keeperF, stats *Stats) (chunkSource, gcBehavior, error) {
-	address, data, _, chunkCount, gcb, err := mt.write(haver, keeper, stats)
-	if err != nil {
-		return emptyChunkSource{}, gcBehavior_Continue, err
-	} else if gcb != gcBehavior_Continue {
-		return emptyChunkSource{}, gcb, nil
-	} else if chunkCount == 0 {
-		return emptyChunkSource{}, gcBehavior_Continue, nil
-	}
-	name := address.String()
-
-	_, err = bsp.bs.Put(ctx, name, int64(len(data)), bytes.NewBuffer(data))
-	if err != nil {
-		return nil, gcBehavior_Continue, err
-	}
-
-	rdr := &bsTableReaderAt{key: name, bs: bsp.bs}
-	src, err := newReaderFromIndexData(ctx, bsp.q, data, address, rdr, bsp.blockSize)
-	if err != nil {
-		return nil, gcBehavior_Continue, err
-	}
-	return src, gcBehavior_Continue, nil
+	return persistBSArchive(ctx, bsp.bs, bsp.q, mt, haver, keeper, stats)
 }
 
 func (bsp *singleBlobBSPersister) ConjoinAll(ctx context.Context, behavior dherrors.FatalBehavior, sources chunkSources, stats *Stats) (chunkSource, cleanupFunc, error) {
@@ -75,17 +54,15 @@ func (bsp *singleBlobBSPersister) ConjoinAll(ctx context.Context, behavior dherr
 
 	name := plan.name.String() + plan.suffix
 
-	// Read chunk records from each source via range reads and stream them
+	// Read chunk records through each source so existing spools are reused, and stream them
 	// together with the merged index into a single blob. No intermediate
 	// .records or .tail blobs are created.
 	readers := make([]io.Reader, 0, len(plan.sources.sws)+1)
 	closers := make([]io.Closer, 0, len(plan.sources.sws))
 
 	for _, sws := range plan.sources.sws {
-		srcName := sws.source.hash().String() + sws.source.suffix()
 		dataLen := int64(sws.dataLen)
-		rng := blobstore.NewBlobRange(0, dataLen)
-		rdr, _, _, err := bsp.bs.Get(ctx, srcName, rng)
+		rdr, _, err := sws.source.reader(ctx, behavior)
 		if err != nil {
 			for _, c := range closers {
 				c.Close()
@@ -109,32 +86,30 @@ func (bsp *singleBlobBSPersister) ConjoinAll(ctx context.Context, behavior dherr
 
 	var cs chunkSource
 	if plan.suffix == ArchiveFileSuffix {
-		cs, err = newBSArchiveChunkSource(ctx, bsp.bs, plan.name, bsp.q, stats)
+		cs, err = newBSArchiveChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, openOpts{deepValidate: true}, stats)
 	} else {
-		cs, err = newBSTableChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, stats)
+		cs, err = newBSTableChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, openOpts{deepValidate: true}, stats)
 	}
 
 	return cs, func() {}, err
 }
 
-func (bsp *singleBlobBSPersister) Open(ctx context.Context, name hash.Hash, chunkCount uint32, stats *Stats) (chunkSource, error) {
-	cs, err := newBSTableChunkSource(ctx, bsp.bs, name, chunkCount, bsp.q, stats)
-	if err == nil {
-		return cs, nil
-	}
-
-	if blobstore.IsNotFoundError(err) {
-		return newBSArchiveChunkSource(ctx, bsp.bs, name, bsp.q, stats)
-	}
-
-	return nil, err
+func (bsp *singleBlobBSPersister) Open(ctx context.Context, name hash.Hash, chunkCount uint32, opts openOpts, stats *Stats) (chunkSource, error) {
+	return openBSArchiveFirst(ctx, bsp.bs, name, chunkCount, bsp.q, opts, stats)
 }
 
-func (bsp *singleBlobBSPersister) Exists(ctx context.Context, name string, _ uint32, _ *Stats) (bool, error) {
-	return bsp.bs.Exists(ctx, name)
+func (bsp *singleBlobBSPersister) Exists(ctx context.Context, name string, _ uint32, _ *Stats) (bool, io.Closer, error) {
+	exists, err := bsp.bs.Exists(ctx, name)
+	if err != nil {
+		return false, nil, err
+	}
+	if exists {
+		return true, noopPendingHandle{}, nil
+	}
+	return false, nil, nil
 }
 
-func (bsp *singleBlobBSPersister) PruneTableFiles(ctx context.Context, keeper func() []hash.Hash, t time.Time) error {
+func (bsp *singleBlobBSPersister) PruneTableFiles(ctx context.Context) error {
 	return nil
 }
 
@@ -145,6 +120,10 @@ func (bsp *singleBlobBSPersister) Close() error {
 	return nil
 }
 
+func (bsp *singleBlobBSPersister) Teardown(ctx context.Context) error {
+	return bsp.bs.Teardown(ctx)
+}
+
 func (bsp *singleBlobBSPersister) AccessMode() chunks.ExclusiveAccessMode {
 	return chunks.ExclusiveAccessMode_Shared
 }
@@ -153,7 +132,7 @@ func (bsp *singleBlobBSPersister) Path() string {
 	return ""
 }
 
-func (bsp *singleBlobBSPersister) CopyTableFile(ctx context.Context, r io.Reader, name string, fileSz uint64, _ uint64) error {
+func (bsp *singleBlobBSPersister) CopyTableFile(ctx context.Context, r io.Reader, name string, fileSz uint64, _ uint64) (io.Closer, error) {
 	_, err := bsp.bs.Put(ctx, name, int64(fileSz), r)
-	return err
+	return noopPendingHandle{}, err
 }

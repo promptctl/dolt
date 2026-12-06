@@ -21,9 +21,9 @@ import (
 	"io"
 	"sync/atomic"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
-
 	"github.com/dolthub/dolt/go/gen/fb/serial"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/prolly/message"
 	"github.com/dolthub/dolt/go/store/types"
@@ -38,6 +38,9 @@ type subtreeCounts []uint64
 // Elements in a Node are generic Items. Interpreting Item
 // contents is deferred to higher layers (see prolly.Map).
 type Node struct {
+	// nodeHash contains the calculated hash.Hash
+	// for this node
+	nodeHash atomic.Value
 	// subtrees contains the key cardinality
 	// of each child tree of a non-leaf Node.
 	// this field is lazily decoded from msg
@@ -59,22 +62,24 @@ type Node struct {
 type AddressCb func(ctx context.Context, addr hash.Hash) error
 
 func WalkAddresses(ctx context.Context, nd *Node, ns NodeStore, cb AddressCb) error {
-	return walkAddresses(ctx, nd, func(ctx context.Context, addr hash.Hash) error {
-		if err := cb(ctx, addr); err != nil {
-			return err
-		}
-
-		if nd.IsLeaf() {
-			return nil
-		}
-
-		child, err := ns.Read(ctx, addr)
-		if err != nil {
-			return err
-		}
-
+	if err := walkAddresses(ctx, nd, cb); err != nil {
+		return err
+	}
+	if nd.IsLeaf() {
+		return nil
+	}
+	return walkChildNodes(ctx, nd, ns, func(ctx context.Context, child *Node) error {
 		return WalkAddresses(ctx, child, ns, cb)
 	})
+}
+
+// WalkNodeAddresses calls |cb| on each address |nd| references directly. These are the addresses GC records for
+// |nd|'s chunk, and don't include |nd|'s own address.
+func WalkNodeAddresses(ctx context.Context, nd *Node, cb AddressCb) error {
+	if nd.empty() {
+		return nil
+	}
+	return walkAddresses(ctx, nd, cb)
 }
 
 type NodeCb func(ctx context.Context, nd *Node) error
@@ -91,14 +96,24 @@ func WalkNodes(ctx context.Context, nd *Node, ns NodeStore, cb NodeCb) error {
 	if nd.IsLeaf() {
 		return nil
 	}
+	return walkChildNodes(ctx, nd, ns, func(ctx context.Context, child *Node) error {
+		return WalkNodes(ctx, child, ns, cb)
+	})
+}
 
-	return walkAddresses(ctx, nd, func(ctx context.Context, addr hash.Hash) error {
-		child, err := ns.Read(ctx, addr)
+// walkChildNodes reads each child of the internal node |nd| and calls |cb| on it.
+// Addresses embedded in the keys of |nd|, such as commit addresses, are not children.
+func walkChildNodes(ctx context.Context, nd *Node, ns NodeStore, cb NodeCb) error {
+	for i := 0; i < nd.Count(); i++ {
+		child, err := ns.Read(ctx, nd.getAddress(i))
 		if err != nil {
 			return err
 		}
-		return WalkNodes(ctx, child, ns, cb)
-	})
+		if err := cb(ctx, child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // walkOpaqueNodes runs a callback function on every node found in the DFS of |nd|
@@ -128,8 +143,39 @@ func NodeFromBytes(msg []byte) (node *Node, fileId string, err error) {
 	}, fileId, err
 }
 
+func NodeFromBytesWithHash(msg []byte, hash hash.Hash) (node *Node, fileId string, err error) {
+	fileId, keys, values, level, count, err := message.UnpackFields(msg)
+	node = &Node{
+		keys:   keys,
+		values: values,
+		count:  count,
+		level:  level,
+		msg:    msg,
+	}
+	node.nodeHash.Store(hash)
+	return node, fileId, err
+}
+
+func NodeFromChunk(chunk *chunks.Chunk) (node *Node, fieldId string, err error) {
+	fieldId, keys, values, level, count, err := message.UnpackFields(chunk.Data())
+	node = &Node{
+		keys:   keys,
+		values: values,
+		count:  count,
+		level:  level,
+		msg:    chunk.Data(),
+	}
+	node.nodeHash.Store(chunk.Hash())
+	return node, fieldId, err
+}
+
 func (nd *Node) HashOf() hash.Hash {
-	return hash.Of(nd.bytes())
+	h := nd.nodeHash.Load()
+	if h == nil {
+		h = hash.Of(nd.bytes())
+		nd.nodeHash.Store(h)
+	}
+	return h.(hash.Hash)
 }
 
 func (nd *Node) Count() int {

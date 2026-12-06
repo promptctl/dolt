@@ -34,13 +34,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	filelocks "github.com/dolthub/file-locks"
 	"github.com/google/uuid"
-	fslock "github.com/promptctl/primitives/filelock"
 
 	git "github.com/dolthub/dolt/go/store/blobstore/internal/git"
+	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
 const gitblobstorePartNameWidth = 4 // "0001"
@@ -73,15 +75,15 @@ func (p putPlan) entries() []git.TreeEntry {
 }
 
 // pendingWrite holds a deferred non-manifest write that will be flushed
-// in a single commit+push when CheckAndPut("manifest") is called.
+// in a single commit+push when CheckAndPutManifest is called.
 type pendingWrite struct {
 	key  string
 	plan putPlan
 }
 
 type multiPartReadCloser struct {
-	ctx  context.Context
-	open openSlice
+	ctx context.Context
+	api git.GitAPI
 
 	slices []chunkPartSlice
 	curIdx int
@@ -120,51 +122,17 @@ func (m *multiPartReadCloser) ensureCurrent() error {
 		return nil
 	}
 	s := m.slices[m.curIdx]
-	rc, err := m.open(m.ctx, s)
+	rc, err := m.api.BlobReader(m.ctx, git.OID(s.oidHex))
 	if err != nil {
+		return err
+	}
+	if err := skipN(rc, s.offset); err != nil {
+		_ = rc.Close()
 		return err
 	}
 	m.curRC = rc
 	m.rem = s.length
 	return nil
-}
-
-// openSlice returns a reader positioned at a part slice's offset.
-type openSlice func(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error)
-
-// streamSlice opens a slice by streaming its part through git and discarding
-// the bytes before the slice's offset: right for one sequential pass.
-func streamSlice(api git.GitAPI) openSlice {
-	return func(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error) {
-		rc, err := api.BlobReader(ctx, git.OID(s.oidHex))
-		if err != nil {
-			return nil, err
-		}
-		if err := skipN(rc, s.offset); err != nil {
-			_ = rc.Close()
-			return nil, err
-		}
-		return rc, nil
-	}
-}
-
-// openMaterializedSlice opens a slice from its part's materialized copy, so
-// the many ranged reads of one part stream it through git once and each
-// reaches its offset with a seek.
-func (gbs *GitBlobstore) openMaterializedSlice(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error) {
-	mb, err := gbs.materializeBlob(ctx, git.OID(s.oidHex))
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.Open(mb.path)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.Seek(s.offset, io.SeekStart); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
 }
 
 func (m *multiPartReadCloser) closeCurrentAndAdvance() error {
@@ -299,12 +267,13 @@ func (c *concatReadCloser) Close() error {
 //   - A commit this instance pushed also forgets what it removed from its
 //     parent and replaces what it wrote.
 type GitBlobstore struct {
-	// closeCtx is the opener's context without its cancellation. Close has
-	// none of its own, and runs its git on this one: the opener's values,
-	// such as the observer a cancelled git is reported to, reach Close's git,
-	// and a cancel that ended the opener's work does not stop Close's.
+	// closeCtx is the opener's context without its cancellation. The git this
+	// store runs on no caller's context of its own (Teardown's, and the
+	// read-path fetch readers share) runs with its values, such as the
+	// observer a cancelled git is reported to; a cancel that ended the
+	// opener's work does not stop it.
 	closeCtx context.Context
-	// gcTimeout bounds the periodic gc Close runs.
+	// gcTimeout bounds the periodic gc Teardown runs.
 	gcTimeout         time.Duration
 	gitDir            string
 	remoteRef         string
@@ -313,38 +282,59 @@ type GitBlobstore struct {
 	api               git.GitAPI
 	remoteName        string
 	remoteTrackingRef string
-	// lastKnownRef is the one ref this instance leaves behind when it closes:
-	// the remote state it last knew, shared by every instance on this remote.
-	lastKnownRef string
+	// anchorVersion is the persistent negotiation ref observed before this
+	// instance fetches. Teardown uses CAS so an older session cannot overwrite
+	// an anchor published by another session. Protected by writeMu after open.
+	anchorVersion git.OID
 	// writeMu serializes operations that mutate shared git refs and/or perform
 	// remote-managed write workflows (commit + push + cache update). Reads
 	// never take it: a read does not wait for a push.
 	writeMu sync.Mutex
+	// writeInProgress avoids fetch contention on slow remotes: syncForRead
+	// checks this flag instead of competing with an in-progress push.
+	writeInProgress atomic.Bool
 	// pendingMu guards pendingWrites, which may be appended to by non-manifest Put/Concatenate
-	// while being flushed by CheckAndPut("manifest").
+	// while being flushed by CheckAndPutManifest.
 	pendingMu sync.Mutex
 	// identity, when non-nil, is used as the author/committer identity for new commits.
 	// When nil, we prefer whatever identity git derives from env/config, falling back
 	// to a deterministic default only if git reports the identity is missing.
 	identity *git.Identity
 	// maxPartSize, when non-zero, enables the chunked-object representation for objects
-	// written by Put/CheckAndPut/Concatenate. When enabled, no single part blob created
+	// written by Put/CheckAndPutManifest/Concatenate. When enabled, no single part blob created
 	// by this blobstore should exceed maxPartSize bytes.
 	//
 	// A zero value means "disabled" (store values inline as a single git blob).
-	maxPartSize uint64
+	maxPartSize       uint64
+	maxHistoryCommits int
+	resetOnPrune      bool
 
 	// pendingWrites accumulates non-manifest writes that will be flushed in a single
-	// commit+push when CheckAndPut("manifest") is called. This avoids per-key
+	// commit+push when CheckAndPutManifest is called. This avoids per-key
 	// fetch/commit/push cycles for content-addressed (immutable) table file blobs.
 	// Guarded by gbs.pendingMu.
 	pendingWrites []pendingWrite
 
+	// syncMu guards the read-path fetch fields below.
+	syncMu sync.Mutex
+	// inFlightSync is the read-path fetch currently running, which readers
+	// arriving during it wait on instead of starting their own. Nil when none
+	// is running, so the zero value of GitBlobstore needs no initialization.
+	inFlightSync *inFlightSync
+	// drainingSync is a fetch that every waiter gave up on, now canceled. Its
+	// git process may still be exiting, so the next fetch waits for it rather
+	// than run a second one against the same remote-tracking ref.
+	drainingSync *inFlightSync
+	// syncsDisabled is non-zero while no read-path fetch may start: the store is
+	// closed, or a Teardown holds the repository. Reads are answered from
+	// whatever the cache already holds.
+	syncsDisabled int
+
 	// cacheMu guards all cache fields below.
 	cacheMu sync.RWMutex
 	// cacheHead is the remote head whose tree the cache last took, fetched or
-	// pushed by this instance: the remote state it last knew, which Close
-	// publishes. Empty until the first sync, and after a pushed commit the
+	// pushed by this instance: the remote state it last knew, which Teardown
+	// anchors. Empty until the first sync, and after a pushed commit the
 	// cache could not take in order.
 	cacheHead git.OID
 	// cacheEpoch counts the changes to cacheHead. A sync notes it before it
@@ -366,34 +356,16 @@ type GitBlobstore struct {
 	// syncForRead will skip the fetch if the last sync completed within this duration.
 	// Defaults to defaultSyncForReadTTL. Set to 0 to disable dedup (useful in tests).
 	syncForReadTTL time.Duration
+	// now is the clock lastSyncedAt and the dedup window are read on.
+	now func() time.Time
 
-	// materializeMu guards materializedBlobs, materializeDir and materializeClosed.
-	materializeMu sync.Mutex
-	// materializeDir is a lazily-created temp directory holding the local copies
-	// of git blobs materialized for ranged reads. Removed wholesale on Close.
-	materializeDir string
-	// materializeClosed says Close removed materializeDir: a copy made after it
-	// would outlive the blobstore.
-	materializeClosed bool
-	// materializedBlobs maps an immutable blob OID to its local materialized copy.
-	// Git blobs are content-addressed, so the mapping never goes stale: a partial
-	// (ranged) read streams the whole blob to a seekable file exactly once, and
-	// every subsequent range is served from that file instead of re-streaming —
-	// and re-inflating — the entire blob from byte 0.
-	materializedBlobs map[git.OID]*materializedBlob
-}
+	// infoBranch, when non-empty, is the short branch name (e.g. "__dolt_remote_info__")
+	// for a visible info branch pushed after each successful data write. The branch
+	// contains a single DOLT_REMOTE.md file with remote metadata. Empty means disabled.
+	infoBranch string
 
-// materializedBlob is a git blob copied once to a local seekable file so that
-// repeated ranged reads (e.g. NBS table-file footer/index/chunk reads) serve
-// from the file rather than re-streaming the blob through `git cat-file`. ready
-// is closed once path/err are populated; concurrent readers of the same OID
-// wait on it so the blob is streamed only once. abandoned says the copy failed
-// because the context of the reader that started it ended.
-type materializedBlob struct {
-	ready     chan struct{}
-	path      string
-	err       error
-	abandoned bool
+	// spoolDir holds local copies of this store's blobs.
+	spoolDir *tempfiles.LockedDir
 }
 
 var _ Blobstore = (*GitBlobstore)(nil)
@@ -431,6 +403,12 @@ func NewGitBlobstoreWithIdentity(ctx context.Context, gitDir, ref string, identi
 
 // GitBlobstoreOptions configures optional behaviors of GitBlobstore.
 type GitBlobstoreOptions struct {
+	// MaxHistoryCommits limits reachable Git commits. Nil defaults to 64;
+	// zero means unlimited. Negative values are invalid.
+	MaxHistoryCommits *int
+	// ResetHistoryOnPrune creates a parentless commit when obsolete tables
+	// are removed. Nil defaults to true. False retains parents up to the limit.
+	ResetHistoryOnPrune *bool
 	// Identity, when non-nil, forces the author/committer identity for commits created by write paths.
 	Identity *git.Identity
 	// MaxPartSize enables chunked-object writes when non-zero.
@@ -439,16 +417,42 @@ type GitBlobstoreOptions struct {
 	// RemoteName is the git remote name to use for remote-managed mode (e.g. "origin").
 	// If empty, it defaults to "origin".
 	RemoteName string
+	// InfoBranch, when non-empty, enables pushing a visible branch containing a
+	// DOLT_REMOTE.md file after each successful data push. The value is the short
+	// branch name (e.g. "__dolt_remote_info__"). Overridden by DOLT_REMOTE_INFO_BRANCH env var.
+	InfoBranch string
+	// SyncForReadTTL overrides the read-side fetch dedup window. Zero means
+	// use defaultSyncForReadTTL.
+	SyncForReadTTL time.Duration
+	// Now is the clock the read-side dedup window is measured on. Nil means
+	// time.Now.
+	Now func() time.Time
+	// SpoolDir holds local copies of this store's blobs. Opening a table file through a
+	// store with no SpoolDir fails.
+	SpoolDir *tempfiles.LockedDir
 }
 
-// NewGitBlobstoreWithOptions creates a GitBlobstore rooted at |gitDir| and |ref|.
 // defaultSyncForReadTTL is the default dedup window for syncForRead. Back-to-back
 // reads within this window reuse the cached state instead of re-fetching from remote.
-// The write path (fetchAlignAndMergeForWrite) always does its own unconditional fetch,
+// The write path (fetchParentForWrite) always does its own unconditional fetch,
 // so this only affects read-path callers (Get/Exists).
 const defaultSyncForReadTTL = 1 * time.Second
 
+// NewGitBlobstoreWithOptions creates a GitBlobstore rooted at |gitDir| and |ref|.
+// |ctx| is the opener's: its values reach the git this store runs on its own
+// (see closeCtx), and it bounds the git the constructor runs.
 func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts GitBlobstoreOptions) (*GitBlobstore, error) {
+	maxHistoryCommits := maxParentedCommits
+	if opts.MaxHistoryCommits != nil {
+		maxHistoryCommits = *opts.MaxHistoryCommits
+		if maxHistoryCommits < 0 {
+			return nil, fmt.Errorf("gitblobstore: max history commits must be non-negative")
+		}
+	}
+	resetHistoryOnPrune := true
+	if opts.ResetHistoryOnPrune != nil {
+		resetHistoryOnPrune = *opts.ResetHistoryOnPrune
+	}
 	r, err := git.NewRunner(gitDir)
 	if err != nil {
 		return nil, err
@@ -462,6 +466,22 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 	instanceID := uuid.NewString()
 	remoteTrackingRef := RemoteTrackingRef(remoteName, remoteRef, instanceID)
 	localRef := OwnedLocalRef(remoteName, remoteRef, instanceID)
+	api := git.NewGitAPIImpl(r)
+	anchorVersion, _, err := api.TryResolveRefCommit(ctx, RemoteTrackingRef(remoteName, remoteRef, "last"))
+	if err != nil {
+		return nil, err
+	}
+
+	syncForReadTTL := opts.SyncForReadTTL
+	if syncForReadTTL == 0 {
+		syncForReadTTL = defaultSyncForReadTTL
+	}
+	// [LAW:no-ambient-temporal-coupling] the dedup window reads an injected clock, so a test
+	// moves time instead of sleeping through it.
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
 
 	return &GitBlobstore{
 		closeCtx:          context.WithoutCancel(ctx),
@@ -470,16 +490,20 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 		remoteRef:         remoteRef,
 		localRef:          localRef,
 		runner:            r,
-		api:               git.NewGitAPIImpl(r),
+		api:               api,
 		remoteName:        remoteName,
 		remoteTrackingRef: remoteTrackingRef,
-		lastKnownRef:      LastKnownRemoteRef(remoteName, remoteRef),
+		anchorVersion:     anchorVersion,
 		identity:          opts.Identity,
 		maxPartSize:       opts.MaxPartSize,
+		maxHistoryCommits: maxHistoryCommits,
+		resetOnPrune:      resetHistoryOnPrune,
 		cacheObjects:      make(map[string]git.TreeEntry),
 		cacheChildren:     make(map[string][]git.TreeEntry),
-		syncForReadTTL:    defaultSyncForReadTTL,
-		materializedBlobs: make(map[git.OID]*materializedBlob),
+		syncForReadTTL:    syncForReadTTL,
+		now:               now,
+		infoBranch:        ResolveInfoBranch(opts.InfoBranch),
+		spoolDir:          opts.SpoolDir,
 	}, nil
 }
 
@@ -629,10 +653,10 @@ func (gbs *GitBlobstore) observeCache() uint64 {
 // |epoch|, listing it only when the cache has not already taken it, and
 // reports whether the cache now holds |head|.
 func (gbs *GitBlobstore) mergeCacheFromHead(ctx context.Context, epoch uint64, head git.OID) (bool, error) {
-	gbs.cacheMu.RLock()
-	taken := gbs.cacheHead == head
-	gbs.cacheMu.RUnlock()
-	if taken {
+	// An unchanged head still means the cache is up to date as of now. Say so,
+	// or the dedup window never renews against a quiet remote and every
+	// cache-missing read fetches again.
+	if gbs.markSyncedIfHeadUnchanged(head) {
 		return true, nil
 	}
 	entries, err := gbs.api.ListTreeRecursive(ctx, head)
@@ -650,11 +674,15 @@ func (gbs *GitBlobstore) mergeCacheFromHead(ctx context.Context, epoch uint64, h
 func (gbs *GitBlobstore) takeListing(epoch uint64, head git.OID, entries []git.TreeEntry) bool {
 	gbs.cacheMu.Lock()
 	defer gbs.cacheMu.Unlock()
+	if gbs.cacheHead == head {
+		gbs.lastSyncedAt = gbs.now()
+		return true
+	}
 	if gbs.cacheEpoch != epoch {
-		return gbs.cacheHead == head
+		return false
 	}
 	gbs.mergeCacheEntriesLocked(entries, func(path string) bool { return path == gitblobstoreManifestKey })
-	gbs.setCacheHeadLocked(head, time.Now())
+	gbs.setCacheHeadLocked(head, gbs.now())
 	return true
 }
 
@@ -685,7 +713,7 @@ func (gbs *GitBlobstore) takeCommit(epoch uint64, parent []git.TreeEntry, built 
 	gbs.mergeCacheEntriesLocked(parent, func(path string) bool { return path == gitblobstoreManifestKey })
 	gbs.evictCacheLocked(built.removed)
 	gbs.mergeCacheEntriesLocked(built.written, func(string) bool { return true })
-	gbs.setCacheHeadLocked(built.commit, time.Now())
+	gbs.setCacheHeadLocked(built.commit, gbs.now())
 }
 
 // setCacheHeadLocked records that the cache holds |head|'s tree, as of
@@ -694,6 +722,37 @@ func (gbs *GitBlobstore) setCacheHeadLocked(head git.OID, syncedAt time.Time) {
 	gbs.cacheHead = head
 	gbs.lastSyncedAt = syncedAt
 	gbs.cacheEpoch++
+}
+
+// markSyncedIfHeadUnchanged refreshes the sync timestamp if the cache was
+// already merged from |head|, and reports whether it was.
+func (gbs *GitBlobstore) markSyncedIfHeadUnchanged(head git.OID) bool {
+	gbs.cacheMu.Lock()
+	defer gbs.cacheMu.Unlock()
+	if gbs.cacheHead != head {
+		return false
+	}
+	gbs.lastSyncedAt = gbs.now()
+	return true
+}
+
+// syncedWithinTTL reports whether a sync completed recently enough that another
+// one would not tell us anything new.
+func (gbs *GitBlobstore) syncedWithinTTL() bool {
+	ttl := gbs.syncForReadTTL
+	if ttl <= 0 {
+		return false
+	}
+	gbs.cacheMu.RLock()
+	defer gbs.cacheMu.RUnlock()
+	return !gbs.lastSyncedAt.IsZero() && gbs.now().Sub(gbs.lastSyncedAt) < ttl
+}
+
+// hasSyncedHead reports whether the cache has ever been merged from a commit.
+func (gbs *GitBlobstore) hasSyncedHead() bool {
+	gbs.cacheMu.RLock()
+	defer gbs.cacheMu.RUnlock()
+	return gbs.cacheHead != ""
 }
 
 func (gbs *GitBlobstore) Path() string {
@@ -726,28 +785,57 @@ func (gbs *GitBlobstore) CleanupOwnedLocalRef(ctx context.Context) error {
 	return err
 }
 
-// Close publishes the remote state this instance last knew to the shared
-// last-known ref, best-effort deletes this instance's UUID-owned refs, and
-// periodically runs git gc to repack the cache repository.
+// Teardown preserves one persistent fetch-negotiation anchor, deletes this
+// instance's UUID-owned refs, and periodically repacks the cache repository.
 //
-// The publish is what makes deleting the UUID refs affordable. They are the
-// only refs this repository holds, so without a durable one the next instance
-// negotiates its fetch with no haves and downloads the whole remote snapshot
-// again, and git gc is free to prune every object the cache ever fetched. With
-// it, the cache keeps exactly one snapshot per remote: the one the last instance
-// to close saw (LastKnownRemoteRef says what that costs).
-func (gbs *GitBlobstore) Close() error {
-	ctx := gbs.closeCtx
+// The anchor is what makes deleting the UUID refs affordable. Besides the info
+// branch's refs/dolt/info/<branch>, a one-file commit that pins no table data,
+// they are the only other refs this repository holds, so without a durable one the next
+// instance negotiates its fetch with no haves and downloads the whole remote
+// snapshot again, and git gc is free to prune every object the cache ever
+// fetched.
+//
+// Its git runs with the opener's values (see closeCtx), so a gc that fails
+// reaches the opener's GCFailure observer, and ends when |ctx| does.
+func (gbs *GitBlobstore) Teardown(ctx context.Context) error {
+	// The gc below repacks the object store a fetch writes into, and the ref
+	// deletions remove the remote-tracking ref it writes, so no read-path fetch
+	// may be in flight for the rest of this call.
+	gbs.quiesceSyncs(errGitStoreTornDown)
+	defer gbs.resumeSyncs()
+
+	ctx, stop := gbs.withOpenerValues(ctx)
+	defer stop()
 
 	// Best-effort periodic GC to repack the cache repo. Runs outside the
 	// write lock so a slow gc cannot serialize other writers. maybeRunGC
 	// has its own file-based lock for cross-process coordination.
-	gbs.maybeRunGC()
-
-	gbs.removeMaterializeDir()
+	gbs.maybeRunGC(ctx)
 
 	gbs.writeMu.Lock()
 	defer gbs.writeMu.Unlock()
+
+	// Anchored before the deletes: cacheHead includes successful pushes as well
+	// as fetches, so it may be a commit only this instance's own refs hold,
+	// and the anchor must hold it before they let go of it.
+	gbs.cacheMu.RLock()
+	head := gbs.cacheHead
+	gbs.cacheMu.RUnlock()
+	var anchorErr error
+	if head != "" {
+		anchor := RemoteTrackingRef(gbs.remoteName, gbs.remoteRef, "last")
+		if err := gbs.api.UpdateRefCAS(ctx, anchor, head, gbs.anchorVersion, "gitblobstore: retain fetch anchor"); err != nil {
+			current, ok, resolveErr := gbs.api.TryResolveRefCommit(ctx, anchor)
+			// If another session changed the anchor, leave that anchor untouched
+			// and ignore the CAS failure. Otherwise report the failure, but still
+			// clean up our private refs since teardown may never be retried.
+			if resolveErr != nil || !ok || current == gbs.anchorVersion {
+				anchorErr = errors.Join(err, resolveErr)
+			}
+		} else {
+			gbs.anchorVersion = head
+		}
+	}
 
 	deleteIfExists := func(ref string) error {
 		if ref == "" {
@@ -764,30 +852,39 @@ func (gbs *GitBlobstore) Close() error {
 		return err
 	}
 
-	// Published before the deletes: cacheHead may be a commit only this
-	// instance's own refs hold, and the published ref must hold it before
-	// they let go of it.
-	publishErr := gbs.publishLastKnownLocked(ctx)
 	return errors.Join(
-		publishErr,
+		anchorErr,
 		deleteIfExists(gbs.localRef),
 		deleteIfExists(gbs.remoteTrackingRef),
+		// [LAW:one-source-of-truth] exception: before the anchor above, this fork kept its
+		// anchor at refs/dolt/last-known/<remote>/<ref>; a cache that one wrote still pins
+		// an old snapshot through it. Delete this line once lit's caches have all been
+		// torn down by a build that has it.
+		deleteIfExists(fmt.Sprintf("refs/dolt/last-known/%s/%s", gbs.remoteName, trimRefsPrefix(gbs.remoteRef))),
 	)
 }
 
-// publishLastKnownLocked points the shared last-known ref at cacheHead, the
-// remote state this instance last knew: what it last fetched, or what it last
-// pushed. An instance that never synced has nothing to publish, so the
-// last-known ref keeps whatever an earlier instance left. The caller holds
-// writeMu.
-func (gbs *GitBlobstore) publishLastKnownLocked(ctx context.Context) error {
-	gbs.cacheMu.RLock()
-	head := gbs.cacheHead
-	gbs.cacheMu.RUnlock()
-	if head == "" {
-		return nil
+// withOpenerValues returns a context carrying the opener's values (closeCtx's)
+// that ends when |ctx| does, and the func that releases it. [LAW:one-source-of-truth]
+// The observers a store reports to are the opener's, whoever's call runs the git.
+func (gbs *GitBlobstore) withOpenerValues(ctx context.Context) (context.Context, func()) {
+	merged, cancel := context.WithCancelCause(gbs.closeCtx)
+	stopAfter := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
+	return merged, func() {
+		stopAfter()
+		cancel(nil)
 	}
-	return gbs.api.UpdateRef(ctx, gbs.lastKnownRef, head, "gitblobstore: publish last-known remote state")
+}
+
+func (gbs *GitBlobstore) Close() error {
+	// Deliberately not paired with a resumeSyncs: a closed store never fetches
+	// again, and answers reads from what it has already cached. The exception
+	// is a table with no spool yet, which can no longer make one.
+	gbs.quiesceSyncs(errGitStoreClosed)
+	if gbs.spoolDir != nil {
+		return gbs.spoolDir.Close()
+	}
+	return nil
 }
 
 const gcInterval = 24 * time.Hour
@@ -798,11 +895,11 @@ const gcInterval = 24 * time.Hour
 // git push enough parents for efficient incremental delta computation.
 const maxParentedCommits = 64
 
-// GCFailure is a gc Close ran that failed: Mirror is the git dir it ran in,
+// GCFailure is a gc Teardown ran that failed: Mirror is the git dir it ran in,
 // ExitCode and Output are git's exit status and its captured output, capped
 // as a CmdError prints it, and Err is why the run ended. A gc its timeout
 // ended is one, which gitcmd also reports to its own observer as a cancel. A
-// gc lock Close could not take for a reason other than its being held, and a
+// gc lock Teardown could not take for a reason other than its being held, and a
 // gc marker it could not write, are each one with only Mirror and Err.
 type GCFailure struct {
 	Mirror   string
@@ -834,8 +931,8 @@ func reportGCFailure(ctx context.Context, mirror string, err error) {
 }
 
 // gcRetryInterval is how long a gc that failed, other than by its timeout,
-// waits before a Close tries it again. A gc its timeout ended waits the full
-// gcInterval: each try costs a Close gcTimeout, and one that ran out of time
+// waits before a Teardown tries it again. A gc its timeout ended waits the full
+// gcInterval: each try costs a Teardown gcTimeout, and one that ran out of time
 // once is no likelier to finish an hour later.
 const gcRetryInterval = time.Hour
 
@@ -846,52 +943,74 @@ func gcDue(gitDir string) bool {
 	return err != nil || time.Since(info.ModTime()) >= gcInterval
 }
 
-// maybeRunGC runs git gc --prune=now when gcDue says it is owed, under a file
-// lock so only one process GCs at a time, and sets .dolt-gc-last for when the
-// next is owed: a day after a gc that completed or that its timeout ended
-// (closeCtx carries no cancellation, so only gcTimeout ends it early), and
-// gcRetryInterval after one that failed otherwise. A failed gc, and a lock or
-// marker it could not take or set, go to the opener's GCFailure observer
-// rather than to Close's error: gc is an optimization, not a correctness
-// requirement, and the close it runs in has still done its work.
-func (gbs *GitBlobstore) maybeRunGC() {
+// maybeRunGC runs git gc --prune=now on |ctx| when gcDue says it is owed,
+// under a file lock so only one process GCs at a time, and sets .dolt-gc-last
+// for when the next is owed: a day after a gc that completed or that its own
+// gcTimeout ended, and gcRetryInterval after one that failed otherwise,
+// including one |ctx| ended: the caller's cancel says nothing about how long
+// the next gc would take. A failed gc, and a lock or marker it could not take or set, go to
+// the GCFailure observer on |ctx| rather than to Teardown's error: gc is an
+// optimization, not a correctness requirement, and the teardown it runs in
+// has still done its work.
+func (gbs *GitBlobstore) maybeRunGC(ctx context.Context) {
 	if !gcDue(gbs.gitDir) {
 		return
 	}
 
 	lockPath := filepath.Join(gbs.gitDir, ".dolt-gc.lock")
-	lck := fslock.New(lockPath)
+	lck, err := filelocks.New(lockPath)
+	if err != nil {
+		reportGCFailure(ctx, gbs.gitDir, fmt.Errorf("take gc lock: %w", err))
+		return
+	}
+	// Close releases the lock and the lock file's handle.
+	defer func() {
+		if err := lck.Close(); err != nil {
+			reportGCFailure(ctx, gbs.gitDir, fmt.Errorf("release gc lock: %w", err))
+		}
+	}()
 	if err := lck.TryLock(); err != nil {
-		if !errors.Is(err, fslock.ErrLocked) {
-			reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("take gc lock: %w", err))
+		if !errors.Is(err, filelocks.ErrLocked) {
+			reportGCFailure(ctx, gbs.gitDir, fmt.Errorf("take gc lock: %w", err))
 		}
 		return // another process holds the lock, skip
 	}
-	defer lck.Unlock()
 
 	// Re-check after acquiring lock — another instance may have GC'd.
 	if !gcDue(gbs.gitDir) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(gbs.closeCtx, gbs.gcTimeout)
+	gcCtx, cancel := context.WithTimeout(ctx, gbs.gcTimeout)
 	defer cancel()
 	next := time.Now()
-	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", "--prune=now"); err != nil {
-		reportGCFailure(gbs.closeCtx, gbs.gitDir, err)
-		if ctx.Err() == nil {
+	if _, err := gbs.runner.Run(gcCtx, git.RunOptions{}, "gc", "--prune=now"); err != nil {
+		reportGCFailure(ctx, gbs.gitDir, err)
+		ranOutOfTime := gcCtx.Err() != nil && ctx.Err() == nil
+		if !ranOutOfTime {
 			next = next.Add(gcRetryInterval - gcInterval)
 		}
 	}
 	marker := filepath.Join(gbs.gitDir, ".dolt-gc-last")
-	err := os.WriteFile(marker, nil, 0644)
+	err = os.WriteFile(marker, nil, 0644)
 	if err == nil {
 		err = os.Chtimes(marker, next, next)
 	}
 	if err != nil {
-		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("set gc marker: %w", err))
+		reportGCFailure(ctx, gbs.gitDir, fmt.Errorf("set gc marker: %w", err))
 	}
 }
+
+// errGitSyncAbandoned cancels a read-path fetch that every waiting reader has
+// given up on.
+var errGitSyncAbandoned = errors.New("gitblobstore: read fetch abandoned, no readers waiting")
+
+// errGitStoreClosed cancels a read-path fetch when the store is closed under it.
+var errGitStoreClosed = errors.New("gitblobstore: store closed")
+
+// errGitStoreTornDown cancels a read-path fetch when the store is torn down
+// under it.
+var errGitStoreTornDown = errors.New("gitblobstore: store torn down")
 
 func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
 	if err := gbs.validateRemoteManaged(); err != nil {
@@ -901,15 +1020,178 @@ func (gbs *GitBlobstore) syncForRead(ctx context.Context) error {
 	// Dedup guard: skip the fetch if we synced recently. The write path
 	// (fetchParentForWrite) always does its own unconditional fetch,
 	// so this only affects read-path callers (Get/Exists).
-	if ttl := gbs.syncForReadTTL; ttl > 0 {
-		gbs.cacheMu.RLock()
-		sinceLast := time.Since(gbs.lastSyncedAt)
-		gbs.cacheMu.RUnlock()
-		if sinceLast < ttl {
-			return nil
-		}
+	if gbs.syncedWithinTTL() {
+		return nil
 	}
 
+	// Concurrent fetches contend with an in-progress push on slow remotes.
+	if gbs.writeInProgress.Load() {
+		return nil
+	}
+
+	// Dedup concurrent readers.
+	sync, ok, err := gbs.beginSync(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// Fetching is off for now: the store is closed or being torn down.
+		// Reads can still be served from the cache.
+		return nil
+	}
+	defer gbs.doneWaiting(sync)
+
+	select {
+	case <-sync.done:
+		return sync.err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// inFlightSync is a read-path fetch that readers wait on together.
+//
+// It runs on a context of its own rather than on the context of the waiter which
+// spawned it. No single reader's deadline decides the fate of the fetch for the
+// rest. It is canceled once no reader is waiting for it any more.
+type inFlightSync struct {
+	done chan struct{}
+	// err is the result of the fetch, written before |done| is closed.
+	err error
+	// cancel cancels the fetch's own context.
+	cancel context.CancelCauseFunc
+	// waiters is the count of readers waiting on this result.
+	// Guarded by GitBlobstore.syncMu.
+	waiters int
+}
+
+// beginSync registers the caller as a waiter on a read-path fetch, starting one
+// if none is running. It returns the fetch to wait on. It reports ok=false when
+// no fetch may run at all, which leaves the caller to answer from the cache.
+func (gbs *GitBlobstore) beginSync(ctx context.Context) (sync *inFlightSync, ok bool, err error) {
+	for {
+		gbs.syncMu.Lock()
+		if gbs.syncsDisabled > 0 {
+			gbs.syncMu.Unlock()
+			return nil, false, nil
+		}
+		if gbs.inFlightSync != nil {
+			// A fetch is already running. We add ourself as a waiter.
+			sync = gbs.inFlightSync
+			sync.waiters++
+			gbs.syncMu.Unlock()
+			return sync, true, nil
+		}
+		draining := gbs.drainingSync
+		if draining == nil {
+			// No fetch currently running and nothing to drain.
+			// Start a new sync and return that as what we block on.
+			sync = gbs.startSyncLocked()
+			gbs.syncMu.Unlock()
+			return sync, true, nil
+		}
+		gbs.syncMu.Unlock()
+
+		// An abandoned fetch is still winding down.
+		// Block on that canceled sync finishing before we start a new sync.
+		select {
+		case <-draining.done:
+		case <-ctx.Done():
+			return nil, false, context.Cause(ctx)
+		}
+	}
+}
+
+// startSyncLocked starts a fetch whose sole waiter is the caller. Called with
+// syncMu held. The fetch runs with the opener's values (see closeCtx): it is
+// no one reader's, and a cancelled git it runs is reported to the opener's
+// observer.
+func (gbs *GitBlobstore) startSyncLocked() *inFlightSync {
+	ctx, cancel := context.WithCancelCause(gbs.closeCtx)
+	sync := &inFlightSync{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	gbs.inFlightSync = sync
+	// The fetch gets a goroutine of its own because it outlives the reader that
+	// started it whenever another reader is still waiting on it.
+	go func() {
+		defer cancel(nil)
+		defer gbs.finishSync(sync)
+		sync.err = gbs.fetchAndMergeForRead(ctx)
+	}()
+	return sync
+}
+
+// finishSync publishes the result of a finished fetch to its waiters and retires
+// it, which lets the next fetch start.
+func (gbs *GitBlobstore) finishSync(sync *inFlightSync) {
+	gbs.syncMu.Lock()
+	if gbs.inFlightSync == sync {
+		gbs.inFlightSync = nil
+	}
+	if gbs.drainingSync == sync {
+		gbs.drainingSync = nil
+	}
+	gbs.syncMu.Unlock()
+	close(sync.done)
+}
+
+// doneWaiting takes the caller out of |sync|'s waiters and cancels the fetch if
+// it was still inflight when the last waiter was removed.
+//
+// Cancellation is asynchronous: waiting for the git process to die is not
+// work a canceled waiter needs to do. GitBlobstore tracks the draining fetch
+// in |drainingSync| and whoever wants the next fetch has to wait for it before
+// starting their own.
+func (gbs *GitBlobstore) doneWaiting(sync *inFlightSync) {
+	gbs.syncMu.Lock()
+	sync.waiters--
+	abandoned := sync.waiters == 0 && gbs.inFlightSync == sync
+	if abandoned {
+		gbs.inFlightSync = nil
+		gbs.drainingSync = sync
+	}
+	gbs.syncMu.Unlock()
+
+	if abandoned {
+		sync.cancel(errGitSyncAbandoned)
+	}
+}
+
+// quiesceSyncs keeps new read-path fetches from starting and waits out any fetch
+// already running. Readers still waiting on a canceled fetch will get |cause|.
+// Pair every call with resumeSyncs, except from Close.
+func (gbs *GitBlobstore) quiesceSyncs(cause error) {
+	gbs.syncMu.Lock()
+	gbs.syncsDisabled++
+	sync, draining := gbs.inFlightSync, gbs.drainingSync
+	if sync != nil {
+		gbs.inFlightSync = nil
+		gbs.drainingSync = sync
+	}
+	gbs.syncMu.Unlock()
+
+	if sync != nil {
+		sync.cancel(cause)
+		<-sync.done
+	}
+	if draining != nil {
+		<-draining.done
+	}
+}
+
+// resumeSyncs undoes one quiesceSyncs, letting read-path fetches start again.
+func (gbs *GitBlobstore) resumeSyncs() {
+	gbs.syncMu.Lock()
+	gbs.syncsDisabled--
+	gbs.syncMu.Unlock()
+}
+
+// fetchAndMergeForRead fetches the remote ref and brings the cache up to date
+// with it. Only syncForRead may call it: it is what keeps one running at a time.
+func (gbs *GitBlobstore) fetchAndMergeForRead(ctx context.Context) error {
 	// A sync whose take another, possibly older, take beat looks again; the
 	// next look starts after that take, so it applies unless yet another
 	// lands while it looks.
@@ -977,7 +1259,7 @@ type parentCommit struct {
 
 // fetchParentForWrite fetches the remote head a write builds on, points the
 // owned local ref at it, and lists its tree, once: the listing builds the
-// commit, answers CheckAndPut's version check, and is taken into the cache.
+// commit, answers CheckAndPutManifest's version check, and is taken into the cache.
 // [LAW:one-source-of-truth] A write's fetch is a sync like a read's, taken in
 // the same order and looked at again when another head's take beats it, so a
 // write that loses its race leaves the cache where its CheckAndPutError says
@@ -1016,13 +1298,64 @@ func (gbs *GitBlobstore) fetchParentOnce(ctx context.Context) (parentCommit, boo
 	return parentCommit{head: head, tree: tree}, gbs.takeListing(epoch, head, tree), nil
 }
 
+const infoBranchFileName = "DOLT_REMOTE.md"
+
+func formatDoltRemoteInfo(remoteRef string, headOID git.OID, ts time.Time) []byte {
+	return []byte(fmt.Sprintf(
+		"This repository is being used as a Dolt remote.\n\nref=%s\n\nhead=%s\n\ntimestamp=%s\n",
+		remoteRef, headOID, ts.UTC().Format(time.RFC3339),
+	))
+}
+
+// pushInfoBranch creates and force-pushes a visible branch containing a single
+// DOLT_REMOTE.md file with metadata about the Dolt remote. This is best-effort:
+// failures are silently ignored and never affect the data write path.
+func (gbs *GitBlobstore) pushInfoBranch(ctx context.Context, headOID git.OID) {
+	if gbs.infoBranch == "" {
+		return
+	}
+
+	infoRef := "refs/heads/" + gbs.infoBranch
+	localInfoRef := "refs/dolt/info/" + gbs.infoBranch
+
+	content := formatDoltRemoteInfo(gbs.remoteRef, headOID, time.Now())
+
+	blobOID, err := gbs.api.HashObject(ctx, bytes.NewReader(content))
+	if err != nil {
+		return
+	}
+
+	treeOID, err := gbs.api.WriteTree(ctx, []git.TreeEntry{blobWrite(infoBranchFileName, blobOID, int64(len(content)))})
+	if err != nil {
+		return
+	}
+
+	commitOID, err := gbs.api.CommitTree(ctx, treeOID, nil, "dolt remote info", gbs.identity)
+	if err != nil && gbs.identity == nil && isMissingGitIdentityErr(err) {
+		commitOID, err = gbs.api.CommitTree(ctx, treeOID, nil, "dolt remote info", defaultGitBlobstoreIdentity())
+	}
+	if err != nil {
+		return
+	}
+
+	if err := gbs.api.UpdateRef(ctx, localInfoRef, commitOID, "dolt remote info"); err != nil {
+		return
+	}
+
+	_ = gbs.api.ForcePushRef(ctx, gbs.remoteName, localInfoRef, infoRef)
+}
+
 func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, msg string, build func(parent parentCommit) (builtCommit, error)) (string, error) {
 	if err := gbs.validateRemoteManaged(); err != nil {
 		return "", err
 	}
 
 	gbs.writeMu.Lock()
-	defer gbs.writeMu.Unlock()
+	gbs.writeInProgress.Store(true)
+	defer func() {
+		gbs.writeInProgress.Store(false)
+		gbs.writeMu.Unlock()
+	}()
 
 	policy := gbs.casRetryPolicy(ctx)
 
@@ -1056,10 +1389,13 @@ func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, msg string, bui
 
 		// [LAW:no-silent-failure] The push landed, so nothing after it can
 		// fail: an error now would tell the caller a landed write failed, and
-		// CheckAndPut would queue its flushed writes again. The version was
+		// CheckAndPutManifest would queue its flushed writes again. The version was
 		// known before the push and the cache update needs no git.
 		gbs.takeCommit(epoch, parent.tree, built)
 		ver = built.version
+
+		// Best-effort: update the visible info branch with current remote metadata.
+		gbs.pushInfoBranch(ctx, built.commit)
 		return nil
 	}
 
@@ -1121,6 +1457,9 @@ func (gbs *GitBlobstore) Exists(ctx context.Context, key string) (bool, error) {
 		if _, ok := gbs.cacheGetObject(key); ok {
 			return true, nil
 		}
+		if gbs.syncedAbsent(key) {
+			return false, nil
+		}
 	}
 
 	if err := gbs.syncForRead(ctx); err != nil {
@@ -1143,12 +1482,76 @@ func (gbs *GitBlobstore) Get(ctx context.Context, key string, br BlobRange) (io.
 		if _, ok := gbs.cacheGetObject(key); ok {
 			return gbs.getFromCache(ctx, key, br)
 		}
+		if gbs.syncedAbsent(key) {
+			return nil, 0, "", NotFound{Key: key}
+		}
 	}
 
 	if err := gbs.syncForRead(ctx); err != nil {
 		return nil, 0, "", err
 	}
 	return gbs.getFromCache(ctx, key, br)
+}
+
+// RangeReadsWholeBlob reports that a ranged Get streams the whole blob, because git
+// cat-file has no server-side range and must read from byte zero.
+func (gbs *GitBlobstore) RangeReadsWholeBlob() bool {
+	return true
+}
+
+var _ interface{ RangeReadsWholeBlob() bool } = (*GitBlobstore)(nil)
+
+// SpoolDir returns the directory holding local copies of this store's blobs.
+func (gbs *GitBlobstore) SpoolDir() *tempfiles.LockedDir {
+	return gbs.spoolDir
+}
+
+var _ interface{ SpoolDir() *tempfiles.LockedDir } = (*GitBlobstore)(nil)
+
+// PinBlob returns a function which reads the whole of |key| as it is now. It keeps working
+// after a manifest update removes |key|, because it reads the git objects directly and they
+// outlive the key. Only a git gc which finds them unreachable can remove them.
+func (gbs *GitBlobstore) PinBlob(key string) (func(context.Context) (io.ReadCloser, error), error) {
+	key, err := normalizeGitTreePath(key)
+	if err != nil {
+		return nil, err
+	}
+	_, parts, totalSize, err := gbs.cachedParts(key)
+	if err != nil {
+		return nil, err
+	}
+	slices, err := sliceChunkParts(parts, 0, int64(totalSize))
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (io.ReadCloser, error) {
+		return &multiPartReadCloser{ctx: ctx, api: gbs.api, slices: slices}, nil
+	}, nil
+}
+
+// syncedAbsent reports that |key| does not exist, on the authority of the cache
+// alone, so the caller can skip fetching to find that out.
+//
+// The cache holds the complete recursive listing of the commit it was merged
+// from, plus this blobstore's own pending writes, so a key missing from it does
+// not exist as of that commit. Answering from the cache puts an absent key on
+// the same footing as a present one, which is already served as of that commit
+// rather than re-checked against the remote.
+//
+// A non-manifest key is content-addressed, so the only thing a fetch could add
+// is a key another writer has since pushed. Callers reach such a key by way of
+// the manifest naming it, and the manifest always fetches because it is never
+// served from the cache, so the sync that delivers a new manifest also delivers
+// the keys it names.
+func (gbs *GitBlobstore) syncedAbsent(key string) bool {
+	if key == gitblobstoreManifestKey {
+		return false
+	}
+	if !gbs.hasSyncedHead() {
+		return false
+	}
+	_, ok := gbs.cacheGetObject(key)
+	return !ok
 }
 
 func (gbs *GitBlobstore) getFromCache(ctx context.Context, key string, br BlobRange) (io.ReadCloser, uint64, string, error) {
@@ -1164,18 +1567,11 @@ func (gbs *GitBlobstore) getFromCache(ctx context.Context, key string, br BlobRa
 	if err != nil {
 		return nil, totalSize, "", err
 	}
-	// [LAW:single-enforcer] The one choice of how a read reaches its bytes,
-	// for an inline blob and a chunked object alike. A full read is a single
-	// sequential pass, so it streams each part once. A ranged read is the NBS
-	// footer/index/chunk access pattern that hits the same blob many times;
-	// streaming the part and discarding the prefix for each is
-	// O(reads * blobsize), so ranges are served from a materialized copy.
-	open := streamSlice(gbs.api)
-	if !br.isAllRange() {
-		open = gbs.openMaterializedSlice
-	}
-	// Per-key version: the object id at this key, a blob's or a tree's.
-	return &multiPartReadCloser{ctx: ctx, open: open, slices: slices}, totalSize, obj.OID.String(), nil
+	// Per-key version: the object id at this key, a blob's or a tree's. A
+	// ranged read streams each part it touches from byte zero
+	// (RangeReadsWholeBlob), which is why NBS spools a git-backed table file
+	// once rather than reading it range by range.
+	return &multiPartReadCloser{ctx: ctx, api: gbs.api, slices: slices}, totalSize, obj.OID.String(), nil
 }
 
 // cachedParts returns the cached object at |key|, the blobs that hold its
@@ -1260,7 +1656,7 @@ func (gbs *GitBlobstore) Put(ctx context.Context, key string, totalSize int64, r
 	}
 
 	// A deferrable key skips remote sync entirely: check cache, hash locally,
-	// and defer the write to be flushed in the next CheckAndPut("manifest").
+	// and defer the write to be flushed in the next CheckAndPutManifest.
 	if deferrable(key) {
 		if obj, ok := gbs.cacheGetObject(key); ok {
 			return obj.OID.String(), nil
@@ -1405,19 +1801,11 @@ func (gbs *GitBlobstore) buildCommit(ctx context.Context, parent parentCommit, w
 	}
 
 	// Use parent commit when available so git push can compute incremental deltas
-	// instead of enumerating the full tree. After maxParentedCommits in the
-	// existing chain, create a parentless commit to sever history so git gc can
-	// prune old objects. Also force an orphan commit when entries were pruned so
-	// the old bloated tree becomes immediately unreachable from the new tip.
-	var parentPtr *git.OID
-	if parent.head != "" && len(pruned) == 0 {
-		depth, err := gbs.api.RevListCount(ctx, parent.head, maxParentedCommits+1)
-		if err != nil {
-			return builtCommit{}, err
-		}
-		if depth < maxParentedCommits {
-			parentPtr = &parent.head
-		}
+	// instead of enumerating the full tree. Sever history at the configured
+	// limit, or on pruning when enabled, so git gc can reclaim obsolete objects.
+	parentPtr, err := gbs.historyParent(ctx, parent.head, len(pruned))
+	if err != nil {
+		return builtCommit{}, err
 	}
 	commitOID, err := gbs.api.CommitTree(ctx, treeOID, parentPtr, msg, gbs.identity)
 	if err != nil && gbs.identity == nil && isMissingGitIdentityErr(err) {
@@ -1431,6 +1819,28 @@ func (gbs *GitBlobstore) buildCommit(ctx context.Context, parent parentCommit, w
 		written = append(written, w.plan.entries()...)
 	}
 	return builtCommit{commit: commitOID, version: write.plan.key.OID.String(), written: written, removed: append(pruned, replaced...)}, nil
+}
+
+// historyParent decides whether the next commit over |parent|, "" for an empty
+// remote, retains the existing history.
+func (gbs *GitBlobstore) historyParent(ctx context.Context, parent git.OID, prunedEntries int) (*git.OID, error) {
+	if parent == "" {
+		return nil, nil
+	}
+	if gbs.resetOnPrune && prunedEntries > 0 {
+		return nil, nil
+	}
+	if gbs.maxHistoryCommits == 0 {
+		return &parent, nil
+	}
+	depth, err := gbs.api.RevListCount(ctx, parent, gbs.maxHistoryCommits)
+	if err != nil {
+		return nil, fmt.Errorf("gitblobstore: counting history commits: %w", err)
+	}
+	if depth >= gbs.maxHistoryCommits {
+		return nil, nil
+	}
+	return &parent, nil
 }
 
 // commitTree returns the listing of the tree a commit of |writes| over
@@ -1496,39 +1906,43 @@ func keepManifestTables(manifest []byte) keepPath {
 	return func(path string) bool { return isPathReferencedByManifest(path, allowed) }
 }
 
-func (gbs *GitBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key string, totalSize int64, reader io.Reader) (string, error) {
-	key, err := normalizeGitTreePath(key)
-	if err != nil {
-		return "", err
-	}
-
+func (gbs *GitBlobstore) CheckAndPutManifest(ctx context.Context, expectedVersion string, contents []byte) (string, error) {
+	key := gitblobstoreManifestKey
 	msg := fmt.Sprintf("gitblobstore: checkandput %s", key)
 
-	// For the manifest key, flush all pending writes in a single commit+push.
-	if key == gitblobstoreManifestKey {
-		// Buffer manifest content so we can parse table names for pruning
-		// and still pass the data to HashObject via a bytes.Reader.
-		manifestData, err := io.ReadAll(reader)
-		if err != nil {
-			return "", fmt.Errorf("gitblobstore: reading manifest content: %w", err)
-		}
-		keep := keepManifestTables(manifestData)
-		bufferedReader := bytes.NewReader(manifestData)
+	// Writing the manifest flushes the pending writes it references in a single
+	// commit+push, and prunes every other path. A pending write the manifest
+	// does not reference stays queued: committed now, a later flush would prune
+	// it while still live. A manifest the parser cannot read keeps every path,
+	// so it flushes everything.
+	keep := keepManifestTables(contents)
 
-		gbs.pendingMu.Lock()
-		pending := gbs.pendingWrites
-		gbs.pendingWrites = nil
-		gbs.pendingMu.Unlock()
-		ver, err := gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, int64(len(manifestData)), bufferedReader, msg, pending, keep)
-		if err != nil && len(pending) > 0 {
-			gbs.pendingMu.Lock()
-			gbs.pendingWrites = append(pending, gbs.pendingWrites...)
-			gbs.pendingMu.Unlock()
+	gbs.pendingMu.Lock()
+	pending := gbs.pendingWrites
+	gbs.pendingWrites = nil
+	gbs.pendingMu.Unlock()
+
+	var toFlush, deferred []pendingWrite
+	for _, pw := range pending {
+		if keep(pw.key) {
+			toFlush = append(toFlush, pw)
+		} else {
+			deferred = append(deferred, pw)
 		}
-		return ver, err
 	}
 
-	return gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, totalSize, reader, msg, nil, keepEveryPath)
+	ver, err := gbs.checkAndPutWithRemoteSync(ctx, expectedVersion, key, int64(len(contents)), bytes.NewReader(contents), msg, toFlush, keep)
+
+	// On failure, re-queue everything we drained; on success, keep the
+	// deferred (unreferenced) writes pending.
+	requeue := deferred
+	if err != nil {
+		requeue = pending
+	}
+	gbs.pendingMu.Lock()
+	gbs.pendingWrites = append(requeue, gbs.pendingWrites...)
+	gbs.pendingMu.Unlock()
+	return ver, err
 }
 
 func (gbs *GitBlobstore) Concatenate(ctx context.Context, key string, sources []string) (string, error) {
@@ -1633,115 +2047,6 @@ func (gbs *GitBlobstore) totalSize(sources []string) (int64, error) {
 	return int64(total), nil
 }
 
-// materializeBlob returns the local materialized copy of |oid|, streaming the
-// blob to a temp file on first request and caching the result by OID. Blobs are
-// content-addressed, so a cached copy is always valid. The streaming I/O runs
-// outside materializeMu so reads of distinct blobs are not serialized; a single
-// in-flight entry per OID guarantees the blob is streamed only once.
-func (gbs *GitBlobstore) materializeBlob(ctx context.Context, oid git.OID) (*materializedBlob, error) {
-	for {
-		gbs.materializeMu.Lock()
-		mb, inFlight := gbs.materializedBlobs[oid]
-		if !inFlight {
-			mb = &materializedBlob{ready: make(chan struct{})}
-			gbs.materializedBlobs[oid] = mb
-		}
-		gbs.materializeMu.Unlock()
-
-		if !inFlight {
-			gbs.copyBlob(ctx, oid, mb)
-			return mb, mb.err
-		}
-		select {
-		case <-mb.ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		// [LAW:no-ambient-temporal-coupling] The copy belongs to whichever
-		// reader is still waiting for it: one its starter's ended context
-		// abandoned is started again by this reader, on its own context.
-		if !mb.abandoned {
-			return mb, mb.err
-		}
-	}
-}
-
-// copyBlob materializes |oid| into |mb| on |ctx| and releases its waiters.
-func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, mb *materializedBlob) {
-	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, oid)
-	if mb.err != nil {
-		mb.abandoned = ctx.Err() != nil
-		// Drop the failed entry so a later read can retry rather than caching the error.
-		gbs.materializeMu.Lock()
-		delete(gbs.materializedBlobs, oid)
-		gbs.materializeMu.Unlock()
-	}
-	close(mb.ready)
-}
-
-// writeBlobToTempFile streams |oid| to a new file under the materialize dir and
-// returns its path.
-func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, oid git.OID) (string, error) {
-	dir, err := gbs.ensureMaterializeDir()
-	if err != nil {
-		return "", err
-	}
-	rc, err := gbs.api.BlobReader(ctx, oid)
-	if err != nil {
-		return "", err
-	}
-	f, err := os.CreateTemp(dir, oid.String()+"-")
-	if err != nil {
-		return "", errors.Join(err, rc.Close())
-	}
-	_, err = io.Copy(f, rc)
-	// [LAW:no-silent-failure] A git that failed reads as an empty blob; its
-	// exit status arrives with Close.
-	err = errors.Join(err, rc.Close(), f.Close())
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return "", err
-	}
-	return f.Name(), nil
-}
-
-// ensureMaterializeDir lazily creates the per-blobstore temp directory that
-// holds materialized blob copies. It is removed wholesale by Close, after which
-// there is none to give.
-// [LAW:single-enforcer] Every copy is made in the directory this returns, so
-// this is the one place that refuses a copy after Close.
-func (gbs *GitBlobstore) ensureMaterializeDir() (string, error) {
-	gbs.materializeMu.Lock()
-	defer gbs.materializeMu.Unlock()
-	if gbs.materializeClosed {
-		return "", fmt.Errorf("gitblobstore: materializing a blob after Close")
-	}
-	if gbs.materializeDir != "" {
-		return gbs.materializeDir, nil
-	}
-	dir, err := os.MkdirTemp("", "dolt-gitblobstore-materialized-")
-	if err != nil {
-		return "", err
-	}
-	gbs.materializeDir = dir
-	return dir, nil
-}
-
-// removeMaterializeDir deletes the materialized-blob temp directory and forgets
-// the cached copies. Best-effort: a removal error here would only mask Close's
-// ref cleanup, and the OS reclaims the temp dir regardless.
-func (gbs *GitBlobstore) removeMaterializeDir() {
-	gbs.materializeMu.Lock()
-	dir := gbs.materializeDir
-	gbs.materializeDir = ""
-	gbs.materializeClosed = true
-	clear(gbs.materializedBlobs)
-	gbs.materializeMu.Unlock()
-	if dir != "" {
-		_ = os.RemoveAll(dir)
-	}
-}
-
 func skipN(r io.Reader, n int64) error {
 	if n <= 0 {
 		return nil
@@ -1759,9 +2064,9 @@ func normalizeRange(total int64, offset int64, length int64) (start, end int64, 
 	}
 	start = offset
 	if start < 0 {
-		start = total + start
+		start = max(total+start, 0)
 	}
-	if start < 0 || start > total {
+	if start > total {
 		return 0, 0, fmt.Errorf("invalid offset %d for total size %d", offset, total)
 	}
 	if length == 0 {

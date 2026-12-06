@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -78,7 +79,7 @@ type archiveWriter struct {
 	indexLen        uint64
 	chunkDataLength uint64
 	metadataLen     uint32
-	suffixCheckSum  sha512Sum
+	nameCheckSum    hash.Hash
 	fullMD5         md5Sum
 }
 
@@ -120,7 +121,7 @@ func newArchiveWriter(tmpDir string) (*archiveWriter, error) {
 	}, nil
 }
 
-// newArchiveWriter - Create an *archiveWriter with the given output ByteSync.
+// newArchiveWriterWithSink creates an *archiveWriter with the given output ByteSink.
 func newArchiveWriterWithSink(bs ByteSink) *archiveWriter {
 	hbMd5 := NewMD5HashingByteSink(bs)
 	hbSha := NewSHA512HashingByteSink(hbMd5)
@@ -204,18 +205,30 @@ func (aw *archiveWriter) stageSnappyChunk(hash hash.Hash, dataId uint32) error {
 	return nil
 }
 
-func (aw *archiveWriter) indexFinalize(originTableFile hash.Hash) error {
+func (aw *archiveWriter) indexFinalize(origin archiveOrigin) error {
 	err := aw.writeIndex()
 	if err != nil {
 		return err
 	}
 
 	meta := map[string]string{
-		amdkDoltVersion:    doltversion.Version,
-		amdkConversionTime: time.Now().UTC().Format(time.RFC3339),
+		amdkDoltVersion: doltversion.Version,
 	}
-	if !originTableFile.IsEmpty() {
-		meta[amdkOriginTableFile] = originTableFile.String()
+	if !origin.ConversionTime.IsZero() {
+		meta[amdkConversionTime] = origin.ConversionTime.UTC().Format(time.RFC3339)
+	}
+	if !origin.ConvertedTableFileName.IsEmpty() {
+		meta[amdkOriginTableFile] = origin.ConvertedTableFileName.String()
+	}
+	if len(origin.ConjoinedFileNames) > 0 {
+		// Encode the slice as a JSON string value rather than a JSON array so that
+		// the metadata payload stays map[string]string. Older Dolt clients unmarshal
+		// metadata into map[string]string and would fail on a raw JSON array value.
+		joined, err := json.Marshal(origin.ConjoinedFileNames)
+		if err != nil {
+			return err
+		}
+		meta[amdkConjoinedFileNames] = string(joined)
 	}
 
 	jsonData, err := json.Marshal(meta)
@@ -312,8 +325,7 @@ func (aw *archiveWriter) writeIndex() error {
 		}
 	}
 
-	// Suffixes output. This data is used to create the name for this archive.
-	aw.output.ResetHasher()
+	// Suffixes output.
 	for _, scr := range aw.stagedChunks {
 		_, err := aw.output.Write(scr.hash.Suffix())
 		if err != nil {
@@ -323,16 +335,14 @@ func (aw *archiveWriter) writeIndex() error {
 	dataWritten := uint64(len(aw.stagedChunks)) * hash.SuffixLen
 	aw.bytesWritten += dataWritten
 	aw.indexLen = aw.bytesWritten - indexStart
-	aw.suffixCheckSum = sha512Sum(aw.output.GetSum())
 
-	aw.output.ResetHasher()
 	aw.workflowStage = stageMetadata
 
 	return nil
 }
 
-// writeMetadata writes the metadataSpan to the archive. Expects the hasher to be reset before be called, and will reset it.
-// It sets the metadataLen and metadataCheckSum fields on the archiveWriter, and updates the bytesWritten field.
+// writeMetadata writes the metadataSpan to the archive.
+// It sets the metadataLen field on the archiveWriter, and updates the bytesWritten field.
 //
 // Empty input is allowed.
 func (aw *archiveWriter) writeMetadata(data []byte) error {
@@ -406,6 +416,8 @@ func (aw *archiveWriter) writeFooter() error {
 	aw.bytesWritten += archiveFileSigSize
 	aw.workflowStage = stageFlush
 
+	checksum := sha512Sum(aw.output.GetSum())
+	aw.nameCheckSum = hash.New(checksum[:hash.ByteLen])
 	aw.fullMD5 = md5Sum(aw.md5Summer.GetSum())
 
 	return nil
@@ -454,13 +466,8 @@ func (aw *archiveWriter) flushToFile(fullPath string) error {
 		return fmt.Errorf("Runtime error: flushToFile called out of order")
 	}
 
-	if bs, ok := aw.output.backingSink.(*BufferedFileByteSink); ok {
-		err := bs.finish()
-		if err != nil {
-			return err
-		}
-	}
-
+	// No need to shut the sink down here: FlushToFile below does that itself,
+	// forwarding through the hashing sinks to the backing sink.
 	aw.finalPath = fullPath
 	err := aw.output.FlushToFile(fullPath)
 	if err != nil {
@@ -477,7 +484,7 @@ func (aw *archiveWriter) getName() (hash.Hash, error) {
 		return hash.Hash{}, fmt.Errorf("Runtime error: getName called out of order")
 	}
 
-	return hash.New(aw.suffixCheckSum[:hash.ByteLen]), nil
+	return aw.nameCheckSum, nil
 }
 
 // genFileName generates the file name for the archive. The path argument is the directory where the file should be written.
@@ -505,7 +512,7 @@ func (aw *archiveWriter) getChunkDataLength() (uint64, error) {
 
 type ArchiveStreamWriter struct {
 	writer  *archiveWriter
-	dictMap map[*DecompBundle]uint32
+	dictMap map[hash.Hash]uint32
 	// snappyQueue is a queue of CompressedChunk that have been written, but not flushed to the archive.
 	// These are kept in memory until we have enough to create a compression dictionary for them (and subsequent
 	// snappy chunks). When this value is nil, the snappyDict must be set (they are exclusive)
@@ -514,6 +521,8 @@ type ArchiveStreamWriter struct {
 	chunkCount  int32
 }
 
+// NewArchiveStreamWriter returns a writer that builds an archive table file
+// backed by a temporary file in |tmpDir|.
 func NewArchiveStreamWriter(tmpDir string) (*ArchiveStreamWriter, error) {
 	writer, err := newArchiveWriter(tmpDir)
 	if err != nil {
@@ -524,7 +533,7 @@ func NewArchiveStreamWriter(tmpDir string) (*ArchiveStreamWriter, error) {
 
 	return &ArchiveStreamWriter{
 		writer:      writer,
-		dictMap:     map[*DecompBundle]uint32{},
+		dictMap:     map[hash.Hash]uint32{},
 		chunkCount:  0,
 		snappyQueue: &sq,
 		snappyDict:  nil,
@@ -562,7 +571,7 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	err = asw.writer.indexFinalize(hash.Hash{})
+	err = asw.writer.indexFinalize(archiveOrigin{})
 	if err != nil {
 		return 0, "", err
 	}
@@ -589,7 +598,7 @@ func (asw *ArchiveStreamWriter) AddChunk(chunker ToChunker) (uint32, error) {
 	if cc, ok := chunker.(CompressedChunk); ok {
 		return asw.writeCompressedChunk(cc)
 	}
-	if ac, ok := chunker.(ArchiveToChunker); ok {
+	if ac, ok := chunker.(*ArchiveToChunker); ok {
 		return asw.writeArchiveToChunker(ac)
 	}
 	return 0, fmt.Errorf("Unknown chunk type: %T", chunker)
@@ -603,32 +612,46 @@ func (asw *ArchiveStreamWriter) GetMD5() []byte {
 	return asw.writer.fullMD5[:]
 }
 
+// Cancel the inprogress write and remove the temp file backing it.
+//
+// The temp file is always removed, even if shutting down the sink fails. The
+// sink records the first error its background writer saw and returns it from
+// every subsequent call, so bailing out early here would leak the temp file
+// forever once any write had failed --- exactly when we can least afford it.
 func (asw *ArchiveStreamWriter) Cancel() error {
-	rdr, err := asw.writer.output.Reader()
-	if err != nil {
-		return err
-	}
-	err = rdr.Close()
-	if err != nil {
-		return err
-	}
-	return asw.Remove()
+	return errors.Join(asw.writer.output.finish(), asw.Remove())
 }
 
+// Remove deletes the temp file backing this writer. It is not an error to call
+// Remove after the temp file has already been renamed away by FlushToFile, or
+// to call it more than once.
 func (asw *ArchiveStreamWriter) Remove() error {
 	if asw.writer.path == "" {
 		return nil
 	}
-	return os.Remove(asw.writer.path)
+	err := os.Remove(asw.writer.path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
-func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker ArchiveToChunker) (uint32, error) {
+// FlushToFile writes the archive to disk. The input is the directory where the file should be written, the file name
+// will be the footer hash + ".darc" as a suffix.
+func (asw *ArchiveStreamWriter) FlushToFile(fullPath string) error {
+	return asw.writer.flushToFile(fullPath)
+}
+
+// writeArchiveToChunker writes a chunk from an existing archive, reusing
+// previously written dictionaries to avoid storing them twice.
+func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker) (uint32, error) {
 	dict := chunker.dict
 
 	bytesWritten := uint32(0)
 
 	var err error
-	dictId, ok := asw.dictMap[dict]
+	dictHash := dict.contentKey
+	dictId, ok := asw.dictMap[dictHash]
 	if !ok {
 		// compress the raw bytes of the dictionary before persisting it.
 		compressedDict := gozstd.Compress(nil, *dict.rawDictionary)
@@ -639,7 +662,7 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker ArchiveToChunker) 
 			return 0, err
 		}
 		bytesWritten += uint32(len(compressedDict))
-		asw.dictMap[dict] = dictId
+		asw.dictMap[dictHash] = dictId
 	}
 
 	dataId, err := asw.writer.writeByteSpan(chunker.chunkData)
@@ -651,6 +674,8 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker ArchiveToChunker) 
 	return bytesWritten, asw.writer.stageZStdChunk(chunker.Hash(), dictId, dataId)
 }
 
+// writeCompressedChunk converts a snappy-compressed chunk to zstd and stages
+// it, batching chunks until a shared dictionary can be built.
 func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (bytesWritten uint32, err error) {
 	if asw.snappyQueue != nil {
 		// We have a queue of compressed chunks that we are waiting to flush.
@@ -686,7 +711,7 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 		if err != nil {
 			return 0, err
 		}
-		asw.dictMap[asw.snappyDict] = dictId
+		asw.dictMap[asw.snappyDict.contentKey] = dictId
 
 		// Now stage all the
 		for _, cc := range *asw.snappyQueue {
@@ -714,7 +739,7 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 // It returns the number of bytes written and an error if any occurred during the process. This method
 // assumes that the snappyDict is already created and available in the ArchiveStreamWriter.
 func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint32, error) {
-	dictId, ok := asw.dictMap[asw.snappyDict]
+	dictId, ok := asw.dictMap[asw.snappyDict.contentKey]
 	if !ok {
 		return 0, errors.New("runtime error: snappyDict not found in dictMap")
 	}
@@ -734,6 +759,11 @@ func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint3
 	bytesWritten := uint32(len(compressedData))
 
 	return bytesWritten, asw.writer.stageZStdChunk(h, dictId, dataId)
+}
+
+// SeenChunk returns whether this writer has already written a certain chunk.
+func (asw *ArchiveStreamWriter) SeenChunk(h hash.Hash) bool {
+	return asw.writer.seenChunks.Has(h)
 }
 
 // conjoinAll combines two or more archiveReader instances into a single archive.
@@ -768,7 +798,7 @@ func (aw *archiveWriter) conjoinAll(ctx context.Context, sources []chunkSource, 
 
 	// Now that we have the plan, we slam all datablocks into the output stream then write the index last.
 	for _, src := range thePlan.sources.sws {
-		aSrc, ok := src.source.(archiveChunkSource)
+		aSrc, ok := src.source.(*archiveChunkSource)
 		if !ok {
 			return fmt.Errorf("runtime error: source %T is not an archiveChunkSource", src)
 		}
@@ -826,7 +856,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	numChunks := 0
 	for _, src := range orderedSrcs.sws {
 		reader := src.source
-		arcSrc, ok := reader.(archiveChunkSource)
+		arcSrc, ok := reader.(*archiveChunkSource)
 		if !ok {
 			index, err := reader.index()
 			if err != nil {
@@ -866,7 +896,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 
 	for _, src := range orderedSrcs.sws {
 		reader := src.source
-		arcSrc, ok := reader.(archiveChunkSource)
+		arcSrc, ok := reader.(*archiveChunkSource)
 		if !ok {
 			// When it's not an archive, we want to use the table index to extract chunk records one at a time.
 			index, err := reader.index()
@@ -956,6 +986,12 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 		aw.bytesWritten += src.dataLen
 	}
 
+	// Collect the names of the conjoined source files.
+	conjoinedNames := make([]string, 0, len(orderedSrcs.sws))
+	for _, src := range orderedSrcs.sws {
+		conjoinedNames = append(conjoinedNames, src.source.hash().String())
+	}
+
 	// Preserve this for stat reporting as aw.bytesWritten will be updated as we write the index.
 	dataBlocksLen := aw.bytesWritten
 
@@ -966,7 +1002,7 @@ func planArchiveConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQ
 	// So we set the workflow stage to stageIndex because we skipped the byte span insertion stage.
 	aw.workflowStage = stageIndex
 
-	err = aw.indexFinalize(hash.Hash{})
+	err = aw.indexFinalize(archiveOrigin{ConjoinedFileNames: conjoinedNames})
 	if err != nil {
 		return compactionPlan{}, fmt.Errorf("failed to finalize archive: %w", err)
 	}

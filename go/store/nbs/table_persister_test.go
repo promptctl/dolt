@@ -22,6 +22,7 @@
 package nbs
 
 import (
+	"math"
 	"strconv"
 	"testing"
 
@@ -56,7 +57,7 @@ func TestPlanCompaction(t *testing.T) {
 		require.NoError(t, err)
 		src := chunkSourceAdapter{tr, name}
 		t.Cleanup(func() { src.close() })
-		dataLens = append(dataLens, uint64(len(data))-indexSize(mustUint32(src.count()))-footerSize)
+		dataLens = append(dataLens, uint64(len(data))-indexSize(src.count())-footerSize)
 		sources = append(sources, src)
 	}
 
@@ -67,7 +68,7 @@ func TestPlanCompaction(t *testing.T) {
 	var totalChunks uint32
 	for i, src := range sources {
 		assert.Equal(dataLens[i], plan.sources.sws[i].dataLen)
-		totalChunks += mustUint32(src.count())
+		totalChunks += src.count()
 	}
 
 	idx, err := parseTableIndexByCopy(ctx, plan.mergedIndex, q)
@@ -122,7 +123,9 @@ func TestPlanRangeCopyConjoin(t *testing.T) {
 				t.Run("Failure", func(t *testing.T) {
 					for i := beforesize + 1024; i < successsize; i += 1024 {
 						t.Run(strconv.Itoa(int(i)), func(t *testing.T) {
-							q := &errorQuota{NewUnlimitedMemQuotaProvider(), int(i)}
+							// Opening the sources briefly holds their raw indexes on top of
+							// |beforesize|, so the limit applies only to the plan.
+							q := &errorQuota{NewUnlimitedMemQuotaProvider(), math.MaxInt}
 							ctx := t.Context()
 							persister := &blobstorePersister{
 								bs:        blobstore.NewInMemoryBlobstore(""),
@@ -130,6 +133,7 @@ func TestPlanRangeCopyConjoin(t *testing.T) {
 								q:         q,
 							}
 							srcs := makeTestSrcs(t, []uint32{1024, 1024, 1024, 1024}, persister, tc.mode)
+							q.after = int(i)
 							_, err := planRangeCopyConjoin(ctx, srcs, q, &Stats{})
 							require.Error(t, err)
 							require.Equal(t, beforesize, q.Usage())
