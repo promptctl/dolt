@@ -2376,7 +2376,7 @@ func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdate(ctx context.Context
 	}, nil
 }
 
-// ReplaceStoreTableFiles points |store|'s manifest at exactly |tableFiles|,
+// ReplaceTableFiles points the store's manifest at exactly |tableFiles|,
 // keeping its root and starting a new GC generation, in one manifest write.
 // It is the swap at the end of a GC with the sweep done somewhere else: a
 // caller that built the set reachable from the store's root in another store
@@ -2392,7 +2392,7 @@ func (nbs *NomsBlockStore) openChunkSourcesForManifestUpdate(ctx context.Context
 // It refuses, before writing, a view the manifest has moved past, chunks the
 // manifest does not name yet, and files that do not hold the root: the first
 // two would be dropped, and the third leaves the store unreadable.
-func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFiles map[hash.Hash]uint32) (err error) {
+func (store *NomsBlockStore) ReplaceTableFiles(ctx context.Context, tableFiles map[hash.Hash]uint32) (err error) {
 	if err := store.ensureLoad(ctx); err != nil {
 		return err
 	}
@@ -2401,14 +2401,14 @@ func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFil
 	defer store.mu.Unlock()
 
 	if store.memtable != nil || len(store.tables.novel) > 0 {
-		return errors.New("ReplaceStoreTableFiles: the store holds chunks its manifest does not name yet")
+		return errors.New("ReplaceTableFiles: the store holds chunks its manifest does not name yet")
 	}
 
 	// These files are about to become the whole store, so they are
 	// deep-validated, as swapTables does, before the manifest points at them.
 	sources, err := store.tables.openForAdd(ctx, tableFiles, nil, openOpts{deepValidate: true}, store.stats)
 	if err != nil {
-		return fmt.Errorf("ReplaceStoreTableFiles: open the table files: %w", err)
+		return fmt.Errorf("ReplaceTableFiles: open the table files: %w", err)
 	}
 	defer sources.close()
 	root := store.upstream.root
@@ -2417,7 +2417,7 @@ func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFil
 		recs := []hasRecord{{a: &root, prefix: root.Prefix()}}
 		remaining, _, err := source.hasMany(recs, nil)
 		if err != nil {
-			return fmt.Errorf("ReplaceStoreTableFiles: look for the root %s: %w", root, err)
+			return fmt.Errorf("ReplaceTableFiles: look for the root %s: %w", root, err)
 		}
 		if !remaining {
 			held = true
@@ -2425,7 +2425,7 @@ func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFil
 		}
 	}
 	if !held {
-		return fmt.Errorf("ReplaceStoreTableFiles: %w: no table file holds the root %s", ErrTableFileNotFound, root)
+		return fmt.Errorf("ReplaceTableFiles: %w: no table file holds the root %s", ErrTableFileNotFound, root)
 	}
 
 	specs := make([]tableSpec, 0, len(tableFiles))
@@ -2450,9 +2450,9 @@ func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFil
 		// before the lock is compared. The lock covers the root and the table
 		// set, so whichever refusal came first, a moved lock is the cause.
 		if _, current, fetchErr := store.manifest.ParseIfExists(ctx, store.stats, nil); fetchErr == nil && current.lock != store.upstream.lock {
-			return fmt.Errorf("ReplaceStoreTableFiles: %w: the manifest changed since this store last read it (%v)", ErrConcurrentManifestWriteDuringOverwrite, err)
+			return fmt.Errorf("ReplaceTableFiles: %w: the manifest changed since this store last read it (%v)", ErrConcurrentManifestWriteDuringOverwrite, err)
 		}
-		return fmt.Errorf("ReplaceStoreTableFiles: %w", err)
+		return fmt.Errorf("ReplaceTableFiles: %w", err)
 	}
 
 	// As swapTables does: the files this dropped may have held chunks a
@@ -2460,7 +2460,7 @@ func ReplaceStoreTableFiles(ctx context.Context, store *NomsBlockStore, tableFil
 	store.hasCache.Purge()
 	newTables, err := store.tables.rebase(ctx, upstream.specs, sources, store.stats)
 	if err != nil {
-		return fmt.Errorf("ReplaceStoreTableFiles: rebase onto the new table files: %w", err)
+		return fmt.Errorf("ReplaceTableFiles: rebase onto the new table files: %w", err)
 	}
 	oldTables := store.tables
 	store.tables, store.upstream = newTables, upstream
