@@ -28,6 +28,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -136,13 +137,17 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 		return "", err
 	}
 	// [LAW:no-silent-failure] A directory that outlives the write is this
-	// write's error too.
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	// write's error too, and a write that failed names no tree.
+	defer func() {
+		if err = errors.Join(err, os.RemoveAll(dir)); err != nil {
+			oid = ""
+		}
+	}()
 	indexFile := filepath.Join(dir, "index")
 
 	// -z takes every path byte for byte; without it git splits on newline and
 	// C-unquotes a path that starts with a quote.
-	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info, Env: protectDotGit}, "update-index", "-z", "--index-info")
+	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, slices.Concat(protectDotGit, []string{"update-index", "-z", "--index-info"})...)
 	if err != nil {
 		return "", err
 	}
@@ -165,12 +170,9 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 
 // protectDotGit turns on git's refusal of every name a filesystem would read as
 // ".git", whatever the host's git config says, so the trees WriteTree writes
-// are the same on every machine.
-var protectDotGit = []string{
-	"GIT_CONFIG_COUNT=2",
-	"GIT_CONFIG_KEY_0=core.protectNTFS", "GIT_CONFIG_VALUE_0=true",
-	"GIT_CONFIG_KEY_1=core.protectHFS", "GIT_CONFIG_VALUE_1=true",
-}
+// are the same on every machine. As -c options they add to any config the
+// environment passes, rather than replacing it.
+var protectDotGit = []string{"-c", "core.protectNTFS=true", "-c", "core.protectHFS=true"}
 
 // ignoredIndexPaths returns the paths `git update-index --index-info` reports
 // it left out of the index, from its output.
@@ -381,7 +383,8 @@ func parseLsTreeEntry(rec string) (TreeEntry, error) {
 		}
 		return e, nil
 	}
-	size, err := strconv.ParseUint(fields[3], 10, 64)
+	// 63 bits: a size is read as an int64 wherever a range is cut from it.
+	size, err := strconv.ParseUint(fields[3], 10, 63)
 	if err != nil {
 		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry without a size: %q", rec)
 	}

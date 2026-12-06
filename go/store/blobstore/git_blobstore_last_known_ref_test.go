@@ -119,6 +119,46 @@ func TestGitBlobstore_Close_PublishesAPushTheCacheCouldNotTakeInOrder(t *testing
 	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(pushed)}, cacheRefs(t, ctx, localRunner))
 }
 
+// A read that takes a commit another instance pushed on top of this one's,
+// between this one's push and its own take, leaves Close publishing that later
+// commit: the newest remote state this instance saw.
+func TestGitBlobstore_Close_PublishesALaterCommitAReadTookOverThePush(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
+	_, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	other, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+	require.NoError(t, err)
+	defer other.Close()
+	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+	require.NoError(t, err)
+	bs.syncForReadTTL = 0
+	var hookErr error
+	bs.api = &hookPushGitAPI{GitAPI: bs.api, afterFirstPush: func(context.Context) {
+		later := []byte("pushed on top by another instance\n")
+		if _, err := other.Put(ctx, "manifest", int64(len(later)), bytes.NewReader(later)); err != nil {
+			hookErr = err
+			return
+		}
+		_, _, hookErr = GetBytes(ctx, bs, "manifest", AllRange)
+	}}
+	payload := []byte("written by this instance\n")
+	_, err = bs.Put(ctx, "manifest", int64(len(payload)), bytes.NewReader(payload))
+	require.NoError(t, err)
+	require.NoError(t, hookErr)
+	require.NoError(t, bs.Close())
+
+	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
+	require.NoError(t, err)
+	later, err := git.NewGitAPIImpl(remoteRunner).ResolveRefCommit(ctx, DoltDataRef)
+	require.NoError(t, err)
+	published, err := git.NewGitAPIImpl(localRunner).ResolveRefCommit(ctx, LastKnownRemoteRef("origin", DoltDataRef))
+	require.NoError(t, err)
+	require.Equal(t, later, published)
+}
+
 // An instance that never synced has no view of the remote, so closing it
 // leaves an earlier instance's published state where it was.
 func TestGitBlobstore_Close_WithoutSyncKeepsAnEarlierLastKnownRef(t *testing.T) {

@@ -344,10 +344,11 @@ type GitBlobstore struct {
 	// pushed by this instance. Empty until the first sync, and after a pushed
 	// commit the cache could not take in order.
 	cacheHead git.OID
-	// lastKnownHead is the remote commit this instance last took or pushed,
+	// lastKnownHead is the newest remote commit this instance took or pushed,
 	// which Close publishes. It is cacheHead, except after a pushed commit the
 	// cache could not take in order: the cache then holds no head, and the
-	// commit, which the remote did hold, is still one this repository has.
+	// head of the take that beat it, this commit or a later one, is still one
+	// this repository has.
 	lastKnownHead git.OID
 	// cacheEpoch counts the changes to cacheHead. A sync notes it before it
 	// looks at the remote, and its take applies only if no other take applied
@@ -382,6 +383,9 @@ type GitBlobstore struct {
 	// and re-inflating — the entire blob from byte 0. Close sets it to nil:
 	// there is then nowhere a copy could go that anything would remove.
 	materializedBlobs map[git.OID]*materializedBlob
+	// copies counts the copies in flight, which Close waits for before it
+	// removes the directory they are written in.
+	copies sync.WaitGroup
 }
 
 // materializedBlob is a git blob copied once to a local seekable file so that
@@ -663,13 +667,14 @@ func (gbs *GitBlobstore) takeListing(epoch uint64, head git.OID, entries []git.T
 // needs no git, and it happens under one lock, so no reader sees the cache
 // between forgetting a key and learning it again.
 //
-// The cache holds the parent already: the write's fetch took it, and any take
-// that applied between that and |epoch| looked at a remote still at the
-// parent, or the push's lease would have failed. A take that applied since
-// |epoch| may have looked at the remote before the push or after it, so the
-// commit cannot be placed in order. Then the cache forgets every path the
-// commit touched and its head, and the next read looks again: what it learns
-// there is the remote's, in order.
+// The cache holds the parent already: the write's fetch took it, and the
+// push's lease held the remote at the parent until the push landed, so a take
+// of anything else did not happen before the push. A take of the parent
+// changes nothing, so a take that applied since |epoch| took this commit or
+// one pushed after it: the remote state this instance knows, newer than its
+// own commit. Its listing only added to the cache, so the cache forgets every
+// path the commit touched and its head, and the next read lists the remote
+// again.
 // [LAW:no-ambient-temporal-coupling] The epoch, not the order the takes
 // happen to land in, decides which one the cache keeps.
 func (gbs *GitBlobstore) takeCommit(epoch uint64, built builtCommit) {
@@ -681,7 +686,7 @@ func (gbs *GitBlobstore) takeCommit(epoch uint64, built builtCommit) {
 			touched = append(touched, e.Name)
 		}
 		gbs.evictCacheLocked(touched)
-		gbs.setCacheHeadLocked("", built.commit, time.Time{})
+		gbs.setCacheHeadLocked("", gbs.cacheHead, time.Time{})
 		return
 	}
 	gbs.evictCacheLocked(built.removed)
@@ -1698,6 +1703,7 @@ func (gbs *GitBlobstore) registerCopy(oid git.OID) (mb *materializedBlob, dir st
 	}
 	mb = &materializedBlob{ready: make(chan struct{})}
 	gbs.materializedBlobs[oid] = mb
+	gbs.copies.Add(1)
 	return mb, gbs.materializeDir, true, nil
 }
 
@@ -1711,6 +1717,7 @@ func (e abandonedCopy) Unwrap() error { return e.err }
 // copyBlob materializes |oid| into |mb|, in |dir|, on |ctx|, and releases its
 // waiters.
 func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, dir string, mb *materializedBlob) {
+	defer gbs.copies.Done()
 	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, dir, oid)
 	if mb.err != nil {
 		if ctx.Err() != nil {
@@ -1745,14 +1752,19 @@ func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, dir string, oi
 	return f.Name(), nil
 }
 
-// removeMaterializeDir deletes the materialized-blob temp directory, forgets
-// the cached copies, and refuses any later copy. A blobstore that never made a
-// copy has no directory: RemoveAll of "" removes nothing.
+// removeMaterializeDir refuses any later copy, waits for the copies in flight,
+// then deletes the materialized-blob temp directory and the copies in it. A
+// blobstore that never made a copy has no directory: RemoveAll of "" removes
+// nothing.
+// [LAW:no-ambient-temporal-coupling] No copy is left writing into the
+// directory as it goes: none registers after the map is gone, and the ones
+// registered before are waited for.
 func (gbs *GitBlobstore) removeMaterializeDir() error {
 	gbs.materializeMu.Lock()
 	dir := gbs.materializeDir
 	gbs.materializedBlobs = nil
 	gbs.materializeMu.Unlock()
+	gbs.copies.Wait()
 	return os.RemoveAll(dir)
 }
 

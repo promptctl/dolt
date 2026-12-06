@@ -136,7 +136,7 @@ func spawnLog(t *testing.T) gitSpawnLog {
 	require.NoError(t, err)
 	dir := t.TempDir()
 	log := filepath.Join(dir, "spawns.log")
-	shim := fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s %%s %%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> %q\nexec %q \"$@\"\n", log, realGit)
+	shim := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec %q \"$@\"\n", log, realGit)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(shim), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return gitSpawnLog(log)
@@ -151,13 +151,17 @@ func (l gitSpawnLog) besidesBlobBytes(t *testing.T) map[string]int {
 	counts := map[string]int{}
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		args := strings.Fields(line)
-		// gitcmd starts every git as `git -c core.longpaths=true <subcommand> ...`.
-		require.GreaterOrEqual(t, len(args), 3, "logged git invocation %q", line)
+		// Every git starts with config options, `-c core.longpaths=true` from
+		// gitcmd and any its caller adds, then the subcommand.
+		for len(args) >= 2 && args[0] == "-c" {
+			args = args[2:]
+		}
+		require.NotEmpty(t, args, "logged git invocation %q", line)
 		// The subcommand and its first argument when that is a flag: object
 		// ids and paths differ between runs, the shape of the call does not.
-		sub := args[2]
-		if len(args) > 3 && (strings.HasPrefix(args[3], "-") || sub == "cat-file") {
-			sub += " " + args[3]
+		sub := args[0]
+		if len(args) > 1 && (strings.HasPrefix(args[1], "-") || sub == "cat-file") {
+			sub += " " + args[1]
 		}
 		if sub == "cat-file blob" || sub == "hash-object -w" {
 			continue

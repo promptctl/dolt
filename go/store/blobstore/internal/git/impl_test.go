@@ -317,6 +317,10 @@ func TestParseLsTree_RefusesOutputThatIsNotAListing(t *testing.T) {
 			t.Errorf("%s: parsed %v, want an error", name, entries)
 		}
 	}
+	tooBig := "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 9223372036854775808\tbig"
+	if entries, err := parseLsTree([]byte(tooBig + "\x00")); err == nil {
+		t.Errorf("a size past MaxInt64: parsed %v, want an error", entries)
+	}
 	entries, err := parseLsTree([]byte(entry + "\x00" + entry + "\x00"))
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("a whole listing: got %v, %v; want two entries", entries, err)
