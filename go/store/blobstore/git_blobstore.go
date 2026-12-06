@@ -761,18 +761,21 @@ func (gbs *GitBlobstore) CleanupOwnedLocalRef(ctx context.Context) error {
 func (gbs *GitBlobstore) Close() error {
 	ctx := gbs.closeCtx
 
-	// Released before the gc, which it would otherwise defer.
+	// [LAW:no-ambient-temporal-coupling] A write in flight finishes first:
+	// until it commits, what it hashed is unreachable, and only this
+	// instance's hold on the writers lock keeps a gc from pruning it.
+	gbs.writeMu.Lock()
+	defer gbs.writeMu.Unlock()
+
+	// Released before the gc, which would otherwise keep every unreachable
+	// object; any later write is refused.
 	holdErr := gbs.releaseWriterHold()
 
-	// Best-effort periodic GC to repack the cache repo. Runs outside the
-	// write lock so a slow gc cannot serialize other writers. maybeRunGC
-	// has its own file-based lock for cross-process coordination.
+	// Best-effort periodic GC to repack the cache repo. maybeRunGC has its
+	// own file-based lock for cross-process coordination.
 	gbs.maybeRunGC()
 
 	materializeErr := gbs.removeMaterializeDir()
-
-	gbs.writeMu.Lock()
-	defer gbs.writeMu.Unlock()
 
 	deleteIfExists := func(ref string) error {
 		if ref == "" {
@@ -873,12 +876,12 @@ func gcDue(gitDir string) bool {
 	return err != nil || time.Since(info.ModTime()) >= gcInterval
 }
 
-// maybeRunGC runs git gc when gcDue says it is owed and no writer anywhere
-// holds objects it hashed that no ref reaches yet, under a file lock so only
+// maybeRunGC runs git gc when gcDue says it is owed, under a file lock so only
 // one process GCs at a time, and sets .dolt-gc-last for when the next is owed:
 // a day after a gc that completed or that its timeout ended (closeCtx carries
 // no cancellation, so only gcTimeout ends it early), and gcRetryInterval after
-// one that failed otherwise. A gc a writer's hold defers stays owed. A failed
+// one that failed otherwise. The gc repacks always, and prunes only when no
+// writer anywhere holds the writers lock (holdForWrite). A failed
 // gc, and a lock or marker it could not take or set, go to the opener's
 // GCFailure observer rather than to Close's error: gc is an optimization, not
 // a correctness requirement, and the close it runs in has still done its work.
@@ -907,26 +910,28 @@ func (gbs *GitBlobstore) maybeRunGC() {
 	// holds it shared from before its first hash until it closes, so taking it
 	// exclusively proves no writer holds an object hashed before the probe, and
 	// a writer that comes after hashes only objects newer than it.
+	// git prunes an object whose mtime is at or before the date, in whole
+	// seconds: one second before the probe keeps everything from its second
+	// on. With a writer holding the lock, the gc repacks and prunes nothing.
 	probe := time.Now()
 	releaseProbe, noWriters, err := fslock.Acquire(gbs.closeCtx, gbs.writersLockPath(), true, 1, 0)
 	if err != nil {
 		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("probe writers lock: %w", err))
 		return
 	}
-	if !noWriters {
-		return // a writer holds objects no ref reaches yet: gc stays owed
-	}
-	if err := releaseProbe(); err != nil {
-		reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("release writers lock: %w", err))
-		return
+	prune := "--prune=never"
+	if noWriters {
+		if err := releaseProbe(); err != nil {
+			reportGCFailure(gbs.closeCtx, gbs.gitDir, fmt.Errorf("release writers lock: %w", err))
+			return
+		}
+		prune = fmt.Sprintf("--prune=@%d", probe.Unix()-1)
 	}
 
 	ctx, cancel := context.WithTimeout(gbs.closeCtx, gbs.gcTimeout)
 	defer cancel()
 	next := time.Now()
-	// git prunes an object whose mtime is at or before the date, in whole
-	// seconds: one second before the probe keeps everything from its second on.
-	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", fmt.Sprintf("--prune=@%d", probe.Unix()-1)); err != nil {
+	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", prune); err != nil {
 		reportGCFailure(gbs.closeCtx, gbs.gitDir, err)
 		if ctx.Err() == nil {
 			next = next.Add(gcRetryInterval - gcInterval)

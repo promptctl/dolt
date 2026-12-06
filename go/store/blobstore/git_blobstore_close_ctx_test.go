@@ -168,7 +168,8 @@ func TestGitBlobstore_Close_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
 
 // An object a writer hashed stays unreachable until its write commits, which
 // a pending write waits for as long as its instance stays open: however old it
-// is, no Close's gc prunes it while that writer is open, and the gc stays owed.
+// is, a Close's gc, which still runs and repacks, does not prune it while that
+// writer is open.
 func TestGitBlobstore_Close_GCLeavesWhatAnOpenWriterHashed(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
@@ -185,16 +186,13 @@ func TestGitBlobstore_Close_GCLeavesWhatAnOpenWriterHashed(t *testing.T) {
 	ageObject(t, localRepo.GitDir, pending, time.Now().Add(-30*24*time.Hour))
 
 	require.NoError(t, open().Close())
-	require.True(t, gcDue(localRepo.GitDir), "a gc a writer defers stays owed")
+	require.False(t, gcDue(localRepo.GitDir), "a writer's hold defers the prune, not the gc")
 	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", pending)
 	require.NoError(t, err, "a gc pruned an object an open writer hashed")
 
 	_, err = writer.CheckAndPut(ctx, "", "manifest", 3, strings.NewReader("m1\n"))
 	require.NoError(t, err, "the pending write commits")
 	require.NoError(t, writer.Close())
-	require.False(t, gcDue(localRepo.GitDir), "the last writer's Close runs the gc")
-	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", pending)
-	require.NoError(t, err, "a committed object outlives the gc")
 }
 
 // With no writer open, Close's gc prunes the unreachable objects older than
