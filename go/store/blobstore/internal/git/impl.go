@@ -25,6 +25,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -70,130 +73,28 @@ func (a *GitAPIImpl) ResolveRefCommit(ctx context.Context, ref string) (OID, err
 	return oid, nil
 }
 
-func (a *GitAPIImpl) ResolvePathBlob(ctx context.Context, commit OID, path string) (OID, error) {
-	spec := commit.String() + ":" + path
-	out, err := a.r.Run(ctx, RunOptions{}, "rev-parse", "--verify", spec)
-	if err != nil {
-		if isPathNotFoundErr(err) {
-			return "", &PathNotFoundError{Commit: commit.String(), Path: path}
-		}
-		return "", err
-	}
-	oid := strings.TrimSpace(string(out))
-	if oid == "" {
-		return "", fmt.Errorf("git rev-parse returned empty oid for %q", spec)
-	}
-
-	typ, err := a.CatFileType(ctx, OID(oid))
-	if err != nil {
-		return "", err
-	}
-	if typ != "blob" {
-		return "", &NotBlobError{Commit: commit.String(), Path: path, Type: typ}
-	}
-	return OID(oid), nil
-}
-
-func (a *GitAPIImpl) ResolvePathObject(ctx context.Context, commit OID, path string) (oid OID, typ ObjectType, err error) {
-	spec := commit.String() + ":" + path
-	out, err := a.r.Run(ctx, RunOptions{}, "rev-parse", "--verify", spec)
-	if err != nil {
-		if isPathNotFoundErr(err) {
-			return "", ObjectTypeUnknown, &PathNotFoundError{Commit: commit.String(), Path: path}
-		}
-		return "", ObjectTypeUnknown, err
-	}
-	oidStr := strings.TrimSpace(string(out))
-	if oidStr == "" {
-		return "", ObjectTypeUnknown, fmt.Errorf("git rev-parse returned empty oid for %q", spec)
-	}
-
-	typStr, err := a.CatFileType(ctx, OID(oidStr))
-	if err != nil {
-		return "", ObjectTypeUnknown, err
-	}
-	return OID(oidStr), ObjectType(typStr), nil
-}
-
-func (a *GitAPIImpl) ListTree(ctx context.Context, commit OID, treePath string) ([]TreeEntry, error) {
-	// Note: `git ls-tree <tree-ish>` accepts a tree-ish of the form "<commit>:<path>".
-	// Use that to list children of a tree path without needing to pre-resolve the tree OID.
-	spec := commit.String()
-	if treePath != "" {
-		spec = spec + ":" + treePath
-	} else {
-		spec = spec + "^{tree}"
-	}
-
-	out, err := a.r.Run(ctx, RunOptions{}, "ls-tree", spec)
-	if err != nil {
-		if isPathNotFoundErr(err) && treePath != "" {
-			return nil, &PathNotFoundError{Commit: commit.String(), Path: treePath}
-		}
-		return nil, err
-	}
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-	if len(lines) == 1 && strings.TrimSpace(lines[0]) == "" {
-		return nil, nil
-	}
-	entries := make([]TreeEntry, 0, len(lines))
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		e, err := parseLsTreeLine(line)
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, e)
-	}
-	return entries, nil
-}
-
 func (a *GitAPIImpl) ListTreeRecursive(ctx context.Context, commit OID) ([]TreeEntry, error) {
 	// Include trees (-t) so callers can resolve directory paths as tree objects.
-	// Recurse (-r) so we get a full snapshot in one invocation.
-	out, err := a.r.Run(ctx, RunOptions{}, "ls-tree", "-r", "-t", commit.String()+"^{tree}")
+	// Recurse (-r) so we get a full snapshot in one invocation, carry each
+	// blob's size (-l) so no caller has to ask git for it one object at a time,
+	// and NUL-terminate entries (-z) so names arrive unquoted.
+	out, err := a.r.Run(ctx, RunOptions{}, "ls-tree", "-r", "-t", "-l", "-z", commit.String()+"^{tree}")
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-	if len(lines) == 1 && strings.TrimSpace(lines[0]) == "" {
+	records := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	if len(records) == 1 && records[0] == "" {
 		return nil, nil
 	}
-	entries := make([]TreeEntry, 0, len(lines))
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		e, err := parseLsTreeLine(line)
+	entries := make([]TreeEntry, 0, len(records))
+	for _, rec := range records {
+		e, err := parseLsTreeEntry(rec)
 		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, e)
 	}
 	return entries, nil
-}
-
-func (a *GitAPIImpl) CatFileType(ctx context.Context, oid OID) (string, error) {
-	out, err := a.r.Run(ctx, RunOptions{}, "cat-file", "-t", oid.String())
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-func (a *GitAPIImpl) BlobSize(ctx context.Context, oid OID) (int64, error) {
-	out, err := a.r.Run(ctx, RunOptions{}, "cat-file", "-s", oid.String())
-	if err != nil {
-		return 0, err
-	}
-	s := strings.TrimSpace(string(out))
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("git cat-file -s parse error (%q): %w", s, err)
-	}
-	return n, nil
 }
 
 func (a *GitAPIImpl) BlobReader(ctx context.Context, oid OID) (io.ReadCloser, error) {
@@ -213,42 +114,25 @@ func (a *GitAPIImpl) HashObject(ctx context.Context, contents io.Reader) (OID, e
 	return OID(fields[0]), nil
 }
 
-func (a *GitAPIImpl) ReadTree(ctx context.Context, commit OID, indexFile string) error {
-	_, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "read-tree", commit.String()+"^{tree}")
-	return err
-}
-
-func (a *GitAPIImpl) ReadTreeEmpty(ctx context.Context, indexFile string) error {
-	_, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "read-tree", "--empty")
-	return err
-}
-
-func (a *GitAPIImpl) UpdateIndexCacheInfo(ctx context.Context, indexFile string, mode string, oid OID, path string) error {
-	_, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "update-index", "--add", "--cacheinfo", mode, oid.String(), path)
-	return err
-}
-
-func (a *GitAPIImpl) RemoveIndexPaths(ctx context.Context, indexFile string, paths []string) error {
-	if len(paths) == 0 {
-		return nil
+func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (OID, error) {
+	info, err := indexInfo(entries)
+	if err != nil {
+		return "", err
 	}
-	var buf bytes.Buffer
-	// `git update-index --remove` is about removing *missing worktree files*, and requires a worktree.
-	// For bare repos / index-only workflows, use `--index-info` to remove paths by writing mode "0".
-	//
-	// Format:
-	//   <mode> <object> <stage>\t<path>\n
-	// To remove:
-	//   0 0000000000000000000000000000000000000000 0\t<path>\n
-	const zeroOID = "0000000000000000000000000000000000000000"
-	for _, p := range paths {
-		fmt.Fprintf(&buf, "0 %s 0\t%s\n", zeroOID, p)
+	// A fresh index outside any GIT_DIR, so a read-only repository or a crash
+	// leaves nothing behind in it. git reads a missing index file as empty.
+	dir, err := os.MkdirTemp("", "dolt-git-index-")
+	if err != nil {
+		return "", err
 	}
-	_, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: &buf}, "update-index", "--index-info")
-	return err
-}
+	defer os.RemoveAll(dir)
+	indexFile := filepath.Join(dir, "index")
 
-func (a *GitAPIImpl) WriteTree(ctx context.Context, indexFile string) (OID, error) {
+	// [LAW:parse-dont-validate] -z takes every path byte for byte; without it
+	// git splits on newline and C-unquotes a path that starts with a quote.
+	if _, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, "update-index", "-z", "--index-info"); err != nil {
+		return "", err
+	}
 	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "write-tree")
 	if err != nil {
 		return "", err
@@ -258,6 +142,51 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, indexFile string) (OID, erro
 		return "", fmt.Errorf("git write-tree returned empty oid")
 	}
 	return OID(oid), nil
+}
+
+// indexInfo encodes |entries| as `git update-index -z --index-info` reads
+// them. update-index settles a path conflict by silently dropping one side,
+// so this refuses a listing no tree can hold.
+// [LAW:single-enforcer] The one place a written tree's shape is checked.
+func indexInfo(entries []TreeEntry) (*bytes.Buffer, error) {
+	paths := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if !isTreePath(e.Name) {
+			return nil, fmt.Errorf("git write-tree: %q is not a path a tree can hold", e.Name)
+		}
+		if e.Type == ObjectTypeTree {
+			return nil, fmt.Errorf("git write-tree: %q is a tree; a listing names only what trees hold", e.Name)
+		}
+		if paths[e.Name] {
+			return nil, fmt.Errorf("git write-tree: %q listed twice", e.Name)
+		}
+		paths[e.Name] = true
+	}
+	var buf bytes.Buffer
+	for _, e := range entries {
+		for dir := path.Dir(e.Name); dir != "."; dir = path.Dir(dir) {
+			if paths[dir] {
+				return nil, fmt.Errorf("git write-tree: %q lies beneath the file %q", e.Name, dir)
+			}
+		}
+		fmt.Fprintf(&buf, "%s %s %s\t%s\x00", e.Mode, e.Type, e.OID, e.Name)
+	}
+	return &buf, nil
+}
+
+// isTreePath reports whether |name| is a path a tree can hold: relative, its
+// "/"-separated segments none empty, ".", or "..", and no NUL byte. Walking
+// such a path's parents with path.Dir ends at ".".
+func isTreePath(name string) bool {
+	if strings.ContainsRune(name, '\x00') {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *GitAPIImpl) CommitTree(ctx context.Context, tree OID, parent *OID, message string, author *Identity) (OID, error) {
@@ -396,45 +325,36 @@ func isRemoteRefNotFoundErr(err error) bool {
 		strings.Contains(msg, "remote ref does not exist")
 }
 
-func isPathNotFoundErr(err error) bool {
-	ce, ok := err.(*CmdError)
-	if !ok {
-		return false
+// parseLsTreeEntry parses one entry of `git ls-tree -l -z`:
+//
+//	<mode> SP <type> SP <oid> SP+ <size> TAB <name>
+//
+// where <size> is a blob's size in bytes, right-aligned, and "-" for anything
+// else. For example:
+//
+//	100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0	file.txt
+func parseLsTreeEntry(rec string) (TreeEntry, error) {
+	meta, name, ok := strings.Cut(rec, "\t")
+	fields := strings.Fields(meta)
+	if !ok || len(fields) != 4 {
+		return TreeEntry{}, fmt.Errorf("git ls-tree: malformed entry %q", rec)
 	}
-	if ce.ExitCode == 128 || ce.ExitCode == 1 {
-		msg := strings.ToLower(string(ce.Output))
-		// Common patterns:
-		// - "fatal: Path 'x' does not exist in 'HEAD'"
-		// - "fatal: invalid object name 'HEAD:x'"
-		// - "fatal: Needed a single revision"
-		// - "fatal: ambiguous argument '...': unknown revision or path not in the working tree."
-		if strings.Contains(msg, "does not exist in") ||
-			strings.Contains(msg, "invalid object name") ||
-			strings.Contains(msg, "needed a single revision") ||
-			strings.Contains(msg, "unknown revision or path not in the working tree") {
-			return true
+	e := TreeEntry{Mode: fields[0], Type: ObjectType(fields[1]), OID: OID(fields[2]), Name: name}
+	switch e.Type {
+	case ObjectTypeBlob, ObjectTypeTree, ObjectTypeCommit:
+	default:
+		return TreeEntry{}, fmt.Errorf("git ls-tree: entry of unknown type: %q", rec)
+	}
+	if e.Type != ObjectTypeBlob {
+		if fields[3] != "-" {
+			return TreeEntry{}, fmt.Errorf("git ls-tree: %s entry with a size: %q", e.Type, rec)
 		}
+		return e, nil
 	}
-	return false
-}
-
-func parseLsTreeLine(line string) (TreeEntry, error) {
-	// Format (one entry):
-	//   <mode> SP <type> SP <oid>\t<name>
-	// Example:
-	//   100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tfile.txt
-	parts := strings.SplitN(line, "\t", 2)
-	if len(parts) != 2 {
-		return TreeEntry{}, fmt.Errorf("git ls-tree: malformed line %q", line)
+	size, err := strconv.ParseInt(fields[3], 10, 64)
+	if err != nil || size < 0 {
+		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry without a size: %q", rec)
 	}
-	left := strings.Fields(parts[0])
-	if len(left) != 3 {
-		return TreeEntry{}, fmt.Errorf("git ls-tree: malformed line %q", line)
-	}
-	return TreeEntry{
-		Mode: left[0],
-		Type: ObjectType(left[1]),
-		OID:  OID(left[2]),
-		Name: parts[1],
-	}, nil
+	e.Size = size
+	return e, nil
 }

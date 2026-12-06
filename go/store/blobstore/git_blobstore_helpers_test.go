@@ -12,13 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package blobstore
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,11 +34,7 @@ import (
 
 type fakeGitAPI struct {
 	tryResolveRefCommit func(ctx context.Context, ref string) (git.OID, bool, error)
-	resolvePathBlob     func(ctx context.Context, commit git.OID, path string) (git.OID, error)
-	resolvePathObject   func(ctx context.Context, commit git.OID, path string) (git.OID, git.ObjectType, error)
-	listTree            func(ctx context.Context, commit git.OID, treePath string) ([]git.TreeEntry, error)
 	listTreeRecursive   func(ctx context.Context, commit git.OID) ([]git.TreeEntry, error)
-	blobSize            func(ctx context.Context, oid git.OID) (int64, error)
 	blobReader          func(ctx context.Context, oid git.OID) (io.ReadCloser, error)
 	fetchRef            func(ctx context.Context, remote string, srcRef string, dstRef string) error
 	pushRefWithLease    func(ctx context.Context, remote string, srcRef string, dstRef string, expectedDstOID git.OID) error
@@ -44,26 +46,11 @@ func (f fakeGitAPI) TryResolveRefCommit(ctx context.Context, ref string) (git.OI
 func (f fakeGitAPI) ResolveRefCommit(ctx context.Context, ref string) (git.OID, error) {
 	panic("unexpected call")
 }
-func (f fakeGitAPI) ResolvePathBlob(ctx context.Context, commit git.OID, path string) (git.OID, error) {
-	return f.resolvePathBlob(ctx, commit, path)
-}
-func (f fakeGitAPI) ResolvePathObject(ctx context.Context, commit git.OID, path string) (git.OID, git.ObjectType, error) {
-	return f.resolvePathObject(ctx, commit, path)
-}
-func (f fakeGitAPI) ListTree(ctx context.Context, commit git.OID, treePath string) ([]git.TreeEntry, error) {
-	return f.listTree(ctx, commit, treePath)
-}
 func (f fakeGitAPI) ListTreeRecursive(ctx context.Context, commit git.OID) ([]git.TreeEntry, error) {
 	if f.listTreeRecursive == nil {
 		panic("unexpected call")
 	}
 	return f.listTreeRecursive(ctx, commit)
-}
-func (f fakeGitAPI) CatFileType(ctx context.Context, oid git.OID) (string, error) {
-	panic("unexpected call")
-}
-func (f fakeGitAPI) BlobSize(ctx context.Context, oid git.OID) (int64, error) {
-	return f.blobSize(ctx, oid)
 }
 func (f fakeGitAPI) BlobReader(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
 	return f.blobReader(ctx, oid)
@@ -71,19 +58,7 @@ func (f fakeGitAPI) BlobReader(ctx context.Context, oid git.OID) (io.ReadCloser,
 func (f fakeGitAPI) HashObject(ctx context.Context, contents io.Reader) (git.OID, error) {
 	panic("unexpected call")
 }
-func (f fakeGitAPI) ReadTree(ctx context.Context, commit git.OID, indexFile string) error {
-	panic("unexpected call")
-}
-func (f fakeGitAPI) ReadTreeEmpty(ctx context.Context, indexFile string) error {
-	panic("unexpected call")
-}
-func (f fakeGitAPI) UpdateIndexCacheInfo(ctx context.Context, indexFile string, mode string, oid git.OID, path string) error {
-	panic("unexpected call")
-}
-func (f fakeGitAPI) RemoveIndexPaths(ctx context.Context, indexFile string, paths []string) error {
-	panic("unexpected call")
-}
-func (f fakeGitAPI) WriteTree(ctx context.Context, indexFile string) (git.OID, error) {
+func (f fakeGitAPI) WriteTree(ctx context.Context, entries []git.TreeEntry) (git.OID, error) {
 	panic("unexpected call")
 }
 func (f fakeGitAPI) CommitTree(ctx context.Context, tree git.OID, parent *git.OID, message string, author *git.Identity) (git.OID, error) {
@@ -112,25 +87,9 @@ func (f fakeGitAPI) PushRefWithLease(ctx context.Context, remote string, srcRef 
 }
 
 func TestGitBlobstoreHelpers_validateAndSizeChunkedParts(t *testing.T) {
-	ctx := context.Background()
-
-	api := fakeGitAPI{
-		blobSize: func(ctx context.Context, oid git.OID) (int64, error) {
-			switch oid {
-			case "0123456789abcdef0123456789abcdef01234567":
-				return 3, nil
-			case "89abcdef0123456789abcdef0123456789abcdef":
-				return 5, nil
-			default:
-				return 0, errors.New("unexpected oid")
-			}
-		},
-	}
-	gbs := &GitBlobstore{api: api}
-
-	parts, total, err := gbs.validateAndSizeChunkedParts(ctx, []git.TreeEntry{
-		{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"},
-		{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef"},
+	parts, total, err := validateAndSizeChunkedParts([]git.TreeEntry{
+		{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: 3},
+		{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 5},
 	})
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), total)
@@ -138,96 +97,57 @@ func TestGitBlobstoreHelpers_validateAndSizeChunkedParts(t *testing.T) {
 	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", parts[0].oidHex)
 	require.Equal(t, uint64(3), parts[0].size)
 
-	_, _, err = gbs.validateAndSizeChunkedParts(ctx, []git.TreeEntry{{Name: "1", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"}})
+	_, _, err = validateAndSizeChunkedParts([]git.TreeEntry{{Name: "1", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"}})
 	require.Error(t, err)
 }
 
-func TestGitBlobstoreHelpers_sizeAtCommit(t *testing.T) {
-	ctx := context.Background()
-	commit := git.OID("0123456789abcdef0123456789abcdef01234567")
-
+func TestGitBlobstoreHelpers_cachedParts(t *testing.T) {
 	t.Run("blob", func(t *testing.T) {
-		api := fakeGitAPI{
-			blobSize: func(ctx context.Context, gotOID git.OID) (int64, error) {
-				require.Equal(t, git.OID("89abcdef0123456789abcdef0123456789abcdef"), gotOID)
-				return 123, nil
-			},
-		}
 		gbs := &GitBlobstore{
-			api:          api,
-			cacheHead:    commit,
-			cacheObjects: map[string]cachedGitObject{"k": {oid: git.OID("89abcdef0123456789abcdef0123456789abcdef"), typ: git.ObjectTypeBlob}},
+			cacheObjects: map[string]git.TreeEntry{"k": {OID: "89abcdef0123456789abcdef0123456789abcdef", Type: git.ObjectTypeBlob, Size: 123}},
 		}
-		sz, err := gbs.sizeAtCommit(ctx, commit, "k")
+		_, parts, sz, err := gbs.cachedParts("k")
 		require.NoError(t, err)
 		require.Equal(t, uint64(123), sz)
+		require.Equal(t, []chunkPartRef{{oidHex: "89abcdef0123456789abcdef0123456789abcdef", size: 123}}, parts)
 	})
 
 	t.Run("chunkedTree", func(t *testing.T) {
-		api := fakeGitAPI{
-			blobSize: func(ctx context.Context, oid git.OID) (int64, error) {
-				switch oid {
-				case "0123456789abcdef0123456789abcdef01234567":
-					return 3, nil
-				case "89abcdef0123456789abcdef0123456789abcdef":
-					return 5, nil
-				default:
-					return 0, errors.New("unexpected oid")
-				}
-			},
-		}
 		gbs := &GitBlobstore{
-			api:       api,
-			cacheHead: commit,
-			cacheObjects: map[string]cachedGitObject{
-				"k": {oid: git.OID("treeoid"), typ: git.ObjectTypeTree},
+			cacheObjects: map[string]git.TreeEntry{
+				"k": {OID: "treeoid", Type: git.ObjectTypeTree},
 			},
 			cacheChildren: map[string][]git.TreeEntry{
 				"k": {
-					{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"},
-					{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef"},
+					{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: 3},
+					{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 5},
 				},
 			},
 		}
-		sz, err := gbs.sizeAtCommit(ctx, commit, "k")
+		_, parts, sz, err := gbs.cachedParts("k")
 		require.NoError(t, err)
 		require.Equal(t, uint64(8), sz)
+		require.Len(t, parts, 2)
 	})
 
 	t.Run("notFound", func(t *testing.T) {
-		gbs := &GitBlobstore{
-			cacheHead:    commit,
-			cacheObjects: map[string]cachedGitObject{},
-		}
-		_, err := gbs.sizeAtCommit(ctx, commit, "missing")
+		gbs := &GitBlobstore{cacheObjects: map[string]git.TreeEntry{}}
+		_, _, _, err := gbs.cachedParts("missing")
 		var nf NotFound
 		require.ErrorAs(t, err, &nf)
 		require.Equal(t, "missing", nf.Key)
 	})
 }
 
-func TestGitBlobstoreHelpers_totalSizeAtCommit_overflowInt64(t *testing.T) {
-	ctx := context.Background()
-	commit := git.OID("0123456789abcdef0123456789abcdef01234567")
-
-	api := fakeGitAPI{
-		blobSize: func(ctx context.Context, gotOID git.OID) (int64, error) {
-			// Make the total exceed int64 max with two sources.
-			if gotOID == "a_oid" {
-				return int64(^uint64(0) >> 1), nil // math.MaxInt64 without importing math
-			}
-			return 1, nil
-		},
-	}
+func TestGitBlobstoreHelpers_totalSize_overflowInt64(t *testing.T) {
 	gbs := &GitBlobstore{
-		api:       api,
-		cacheHead: commit,
-		cacheObjects: map[string]cachedGitObject{
-			"a": {oid: git.OID("a_oid"), typ: git.ObjectTypeBlob},
-			"b": {oid: git.OID("b_oid"), typ: git.ObjectTypeBlob},
+		cacheObjects: map[string]git.TreeEntry{
+			// Together they exceed int64 max.
+			"a": {OID: "a_oid", Type: git.ObjectTypeBlob, Size: math.MaxInt64},
+			"b": {OID: "b_oid", Type: git.ObjectTypeBlob, Size: 1},
 		},
 	}
-	_, err := gbs.totalSizeAtCommit(ctx, commit, []string{"a", "b"})
+	_, err := gbs.totalSize([]string{"a", "b"})
 	require.Error(t, err)
 }
 

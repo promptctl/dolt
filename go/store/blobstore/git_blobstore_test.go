@@ -25,9 +25,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +43,41 @@ func requireGitOnPath(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found on PATH")
 	}
+}
+
+// treeEntries lists |commit|'s tree recursively, by full path.
+func treeEntries(t *testing.T, ctx context.Context, api git.GitAPI, commit git.OID) map[string]git.TreeEntry {
+	t.Helper()
+	entries, err := api.ListTreeRecursive(ctx, commit)
+	require.NoError(t, err)
+	byPath := make(map[string]git.TreeEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.Name] = e
+	}
+	return byPath
+}
+
+// entryAt is the entry at |path| in |commit|'s tree, which must hold one.
+func entryAt(t *testing.T, ctx context.Context, api git.GitAPI, commit git.OID, path string) git.TreeEntry {
+	t.Helper()
+	e, ok := treeEntries(t, ctx, api, commit)[path]
+	require.True(t, ok, "no entry %q in %s", path, commit)
+	return e
+}
+
+// treeChildNames lists the names directly under |dir| in |commit|'s tree, in
+// tree order.
+func treeChildNames(t *testing.T, ctx context.Context, api git.GitAPI, commit git.OID, dir string) []string {
+	t.Helper()
+	entries, err := api.ListTreeRecursive(ctx, commit)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		if rest, ok := strings.CutPrefix(e.Name, dir+"/"); ok && !strings.Contains(rest, "/") {
+			names = append(names, rest)
+		}
+	}
+	return names
 }
 
 func testIdentity() *git.Identity {
@@ -109,8 +142,7 @@ func TestGitBlobstore_ExistsAndGet_AllRange(t *testing.T) {
 	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
 	require.NoError(t, err)
 	remoteAPI := git.NewGitAPIImpl(remoteRunner)
-	manifestOID, _, err := remoteAPI.ResolvePathObject(ctx, git.OID(commit), "manifest")
-	require.NoError(t, err)
+	manifestOID := entryAt(t, ctx, remoteAPI, git.OID(commit), "manifest").OID
 
 	ok, err := bs.Exists(ctx, "manifest")
 	require.NoError(t, err)
@@ -377,8 +409,8 @@ func TestGitBlobstore_RemoteManaged_PutPushesToRemote(t *testing.T) {
 
 	remoteHead, err := remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
-	oid, typ, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "k")
-	require.NoError(t, err)
+	entry := entryAt(t, ctx, remoteAPI, remoteHead, "k")
+	oid, typ := entry.OID, entry.Type
 	require.Equal(t, git.ObjectTypeBlob, typ)
 
 	rc, err := remoteAPI.BlobReader(ctx, oid)
@@ -417,8 +449,8 @@ func TestGitBlobstore_RemoteManaged_PutBootstrapsEmptyRemote(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, remoteHead)
 
-	oid, typ, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "k")
-	require.NoError(t, err)
+	entry := entryAt(t, ctx, remoteAPI, remoteHead, "k")
+	oid, typ := entry.OID, entry.Type
 	require.Equal(t, git.ObjectTypeBlob, typ)
 
 	rc, err := remoteAPI.BlobReader(ctx, oid)
@@ -502,8 +534,8 @@ func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {
 		require.Contains(t, string(out), "\nparent ")
 	}
 
-	oid, typ, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "k")
-	require.NoError(t, err)
+	entry := entryAt(t, ctx, remoteAPI, remoteHead, "k")
+	oid, typ := entry.OID, entry.Type
 	require.Equal(t, git.ObjectTypeBlob, typ)
 
 	rc, err := remoteAPI.BlobReader(ctx, oid)
@@ -596,8 +628,8 @@ func TestGitBlobstore_RemoteManaged_ManifestReadsDoNotBlockDuringPush(t *testing
 	remoteAPI2 := git.NewGitAPIImpl(remoteRunner)
 	newHead, err := remoteAPI2.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
-	oid, typ, err := remoteAPI2.ResolvePathObject(ctx, newHead, "k")
-	require.NoError(t, err)
+	entry := entryAt(t, ctx, remoteAPI2, newHead, "k")
+	oid, typ := entry.OID, entry.Type
 	require.Equal(t, git.ObjectTypeBlob, typ)
 	rrc, err := remoteAPI2.BlobReader(ctx, oid)
 	require.NoError(t, err)
@@ -648,8 +680,7 @@ func TestGitBlobstore_RemoteManaged_CheckAndPut_RemoteHeadTruth(t *testing.T) {
 
 	remoteHead, err := remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
-	remoteManifestOID, _, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "manifest")
-	require.NoError(t, err)
+	remoteManifestOID := entryAt(t, ctx, remoteAPI, remoteHead, "manifest").OID
 
 	// Remote is truth: CheckAndPut validates against remoteHead and applies changes on top of it.
 	newBytes := []byte("replayed\n")
@@ -659,8 +690,7 @@ func TestGitBlobstore_RemoteManaged_CheckAndPut_RemoteHeadTruth(t *testing.T) {
 
 	remoteHead, err = remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
-	oid, _, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "manifest")
-	require.NoError(t, err)
+	oid := entryAt(t, ctx, remoteAPI, remoteHead, "manifest").OID
 	rc, err := remoteAPI.BlobReader(ctx, oid)
 	require.NoError(t, err)
 	got, err := io.ReadAll(rc)
@@ -705,16 +735,14 @@ func TestGitBlobstore_RemoteManaged_CheckAndPut_ExpectedMatchesLocalButNotRemote
 	require.NoError(t, err)
 	localHead, err := localAPI.ResolveRefCommit(ctx, bs.localRef)
 	require.NoError(t, err)
-	localManifestOID, _, err := localAPI.ResolvePathObject(ctx, localHead, "manifest")
-	require.NoError(t, err)
+	localManifestOID := entryAt(t, ctx, localAPI, localHead, "manifest").OID
 
 	// Advance remote independently.
 	_, err = writeKeyToRef(ctx, remoteAPI, DoltDataRef, "manifest", []byte("remote\n"), testIdentity())
 	require.NoError(t, err)
 	remoteHead, err := remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
-	remoteManifestOID, _, err := remoteAPI.ResolvePathObject(ctx, remoteHead, "manifest")
-	require.NoError(t, err)
+	remoteManifestOID := entryAt(t, ctx, remoteAPI, remoteHead, "manifest").OID
 
 	// Expected version matches local, but remote is truth, so this should fail.
 	_, err = bs.CheckAndPut(ctx, localManifestOID.String(), "manifest", int64(len("new\n")), bytes.NewReader([]byte("new\n")))
@@ -780,8 +808,7 @@ func TestGitBlobstore_RemoteManaged_PutOverwritesDivergedLocalRef_NoMergeCommit(
 	require.Contains(t, string(out), "\nparent ")
 
 	// Local-only divergence should not be present on remote.
-	_, _, err = remoteAPI.ResolvePathObject(ctx, remoteHeadAfter, "local")
-	require.Error(t, err)
+	require.NotContains(t, treeEntries(t, ctx, remoteAPI, remoteHeadAfter), "local")
 }
 
 func TestGitBlobstore_Get_NotFoundMissingKey(t *testing.T) {
@@ -822,8 +849,7 @@ func TestGitBlobstore_BlobRangeSemantics(t *testing.T) {
 	runner, err := git.NewRunner(remoteRepo.GitDir)
 	require.NoError(t, err)
 	api := git.NewGitAPIImpl(runner)
-	rangeOID, _, err := api.ResolvePathObject(ctx, git.OID(commit), "range")
-	require.NoError(t, err)
+	rangeOID := entryAt(t, ctx, api, git.OID(commit), "range").OID
 
 	// full range
 	got, ver, err := GetBytes(ctx, bs, "range", AllRange)
@@ -984,14 +1010,12 @@ func TestGitBlobstore_Concatenate_ChunkedResult(t *testing.T) {
 	head, ok, err := remoteAPI.TryResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
 	require.True(t, ok)
-	_, typ, err := remoteAPI.ResolvePathObject(ctx, head, "c")
-	require.NoError(t, err)
+	typ := entryAt(t, ctx, remoteAPI, head, "c").Type
 	require.Equal(t, git.ObjectTypeTree, typ)
 
-	parts, err := remoteAPI.ListTree(ctx, head, "c")
-	require.NoError(t, err)
+	parts := treeChildNames(t, ctx, remoteAPI, head, "c")
 	require.GreaterOrEqual(t, len(parts), 2)
-	require.Equal(t, "0001", parts[0].Name)
+	require.Equal(t, "0001", parts[0])
 
 	got, _, err := GetBytes(ctx, bs, "c", AllRange)
 	require.NoError(t, err)
@@ -1104,32 +1128,25 @@ func writeKeyToRef(ctx context.Context, api git.GitAPI, ref string, key string, 
 		return "", err
 	}
 
-	indexDir, err := os.MkdirTemp("", "gitblobstore-test-index-")
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = os.RemoveAll(indexDir) }()
-	indexFile := filepath.Join(indexDir, "index")
-
+	// The parent's files, with |key| written over whatever was there.
+	var tree []git.TreeEntry
 	if ok {
-		if err := api.ReadTree(ctx, parent, indexFile); err != nil {
+		entries, err := api.ListTreeRecursive(ctx, parent)
+		if err != nil {
 			return "", err
 		}
-	} else {
-		if err := api.ReadTreeEmpty(ctx, indexFile); err != nil {
-			return "", err
+		for _, e := range entries {
+			if e.Type != git.ObjectTypeTree && e.Name != key {
+				tree = append(tree, e)
+			}
 		}
 	}
-
 	blobOID, err := api.HashObject(ctx, bytes.NewReader(data))
 	if err != nil {
 		return "", err
 	}
-	if err := api.UpdateIndexCacheInfo(ctx, indexFile, "100644", blobOID, key); err != nil {
-		return "", err
-	}
-
-	treeOID, err := api.WriteTree(ctx, indexFile)
+	tree = append(tree, git.TreeEntry{Mode: "100644", Type: git.ObjectTypeBlob, OID: blobOID, Name: key})
+	treeOID, err := api.WriteTree(ctx, tree)
 	if err != nil {
 		return "", err
 	}
@@ -1200,8 +1217,7 @@ func TestGitBlobstore_CheckAndPut_MismatchDoesNotRead(t *testing.T) {
 	runner, err := git.NewRunner(remoteRepo.GitDir)
 	require.NoError(t, err)
 	api := git.NewGitAPIImpl(runner)
-	keyOID, _, err := api.ResolvePathObject(ctx, git.OID(commit), "k")
-	require.NoError(t, err)
+	keyOID := entryAt(t, ctx, api, git.OID(commit), "k").OID
 
 	r := &failReader{}
 	_, err = bs.CheckAndPut(ctx, keyOID.String()+"-wrong", "k", 1, r)
@@ -1228,8 +1244,7 @@ func TestGitBlobstore_CheckAndPut_UpdateSuccess(t *testing.T) {
 	runner, err := git.NewRunner(remoteRepo.GitDir)
 	require.NoError(t, err)
 	api := git.NewGitAPIImpl(runner)
-	keyOID, _, err := api.ResolvePathObject(ctx, git.OID(commit), "k")
-	require.NoError(t, err)
+	keyOID := entryAt(t, ctx, api, git.OID(commit), "k").OID
 
 	want := []byte("updated\n")
 	ver2, err := bs.CheckAndPut(ctx, keyOID.String(), "k", int64(len(want)), bytes.NewReader(want))
