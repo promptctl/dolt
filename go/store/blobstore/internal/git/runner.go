@@ -24,12 +24,14 @@ package git
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
@@ -69,8 +71,8 @@ type RunOptions struct {
 	IndexFile string
 	// Stdin provides stdin to the git process. Optional.
 	Stdin io.Reader
-	// Stdout and Stderr override output destinations. If both are nil, output is captured and returned.
-	Stdout io.Writer
+	// Stderr also receives the command's stderr, for a caller that reads
+	// what git reports there on success. Optional.
 	Stderr io.Writer
 	// Env is appended to the process environment.
 	Env []string
@@ -114,25 +116,18 @@ func (e *CmdError) Unwrap() error { return e.Cause }
 // newlines trimmed and capped at its last maxCapturedOutputBytes.
 func (e *CmdError) OutputText() string { return formatOutput(e.Output) }
 
-// Run executes "git <args...>" with GIT_DIR set and returns captured combined output
-// when Stdout/Stderr are not supplied.
+// Run executes "git <args...>" with GIT_DIR set and returns its stdout.
+// [LAW:parse-dont-validate] stdout alone is what a caller parses — an object
+// id, a listing — so a warning git prints on stderr never becomes part of
+// one. stderr goes to opts.Stderr, and with stdout into the CmdError of a run
+// that fails.
 func (r *Runner) Run(ctx context.Context, opts RunOptions, args ...string) ([]byte, error) {
-	// Capture combined output unless caller provided destinations.
-	var buf bytes.Buffer
-	stdout, stderr := opts.Stdout, opts.Stderr
-	switch {
-	case stdout == nil && stderr == nil:
-		stdout, stderr = &buf, &buf
-	case stderr == nil:
-		// Reasonable default: if only Stdout is set, send stderr there too.
-		stderr = stdout
-	}
-
-	err := r.command(ctx, opts, args).Run(stdout, stderr)
-	out := buf.Bytes()
+	var stdout, stderr bytes.Buffer
+	err := r.command(ctx, opts, args).Run(&stdout, io.MultiWriter(&stderr, cmp.Or(opts.Stderr, io.Discard)))
 	if err == nil {
-		return out, nil
+		return stdout.Bytes(), nil
 	}
+	out := slices.Concat(stdout.Bytes(), stderr.Bytes())
 
 	exitCode := 0
 	var ee *exec.ExitError
@@ -146,7 +141,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions, args ...string) ([]by
 		Output:   out,
 		Cause:    err,
 	}
-	return out, gitauth.NormalizeError(cerr, out)
+	return stdout.Bytes(), gitauth.NormalizeError(cerr, out)
 }
 
 // Start starts "git <args...>" and returns a ReadCloser for stdout. Close

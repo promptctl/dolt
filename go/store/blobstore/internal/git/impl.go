@@ -147,17 +147,18 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 
 	// -z takes every path byte for byte; without it git splits on newline and
 	// C-unquotes a path that starts with a quote.
-	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, slices.Concat(protectDotGit, []string{"update-index", "-z", "--index-info"})...)
+	var report bytes.Buffer
+	_, err = a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info, Stderr: &report}, slices.Concat(protectDotGit, []string{"update-index", "-z", "--index-info"})...)
 	if err != nil {
 		return "", err
 	}
 	// [LAW:single-enforcer] git is the judge of what a path can be: update-index
 	// leaves out a path it will not hold ("..", "", ".git" and the names a
-	// filesystem would read as it) and still exits 0, saying so only here.
-	if ignored := ignoredIndexPaths(out); len(ignored) > 0 {
+	// filesystem would read as it) and still exits 0, saying so only on stderr.
+	if ignored := ignoredIndexPaths(report.Bytes()); len(ignored) > 0 {
 		return "", fmt.Errorf("git write-tree: not paths a tree can hold: %q", ignored)
 	}
-	out, err = a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "write-tree")
+	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "write-tree")
 	if err != nil {
 		return "", err
 	}
@@ -175,7 +176,7 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OI
 var protectDotGit = []string{"-c", "core.protectNTFS=true", "-c", "core.protectHFS=true"}
 
 // ignoredIndexPaths returns the paths `git update-index --index-info` reports
-// it left out of the index, from its output.
+// it left out of the index, from its stderr.
 func ignoredIndexPaths(out []byte) []string {
 	const prefix = "Ignoring path "
 	var ignored []string
@@ -386,7 +387,7 @@ func parseLsTreeEntry(rec string) (TreeEntry, error) {
 	// 63 bits: a size is read as an int64 wherever a range is cut from it.
 	size, err := strconv.ParseUint(fields[3], 10, 63)
 	if err != nil {
-		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry without a size: %q", rec)
+		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry's size: %q: %w", rec, err)
 	}
 	e.Size = size
 	return e, nil

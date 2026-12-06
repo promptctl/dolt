@@ -151,11 +151,7 @@ func streamSlice(api git.GitAPI) openSlice {
 // the many ranged reads of one part stream it through git once and each
 // reaches its offset with a seek.
 func (gbs *GitBlobstore) openMaterializedSlice(ctx context.Context, s chunkPartSlice) (io.ReadCloser, error) {
-	mb, err := gbs.materializeBlob(ctx, git.OID(s.oidHex))
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.Open(mb.path)
+	f, err := gbs.openMaterialized(ctx, git.OID(s.oidHex))
 	if err != nil {
 		return nil, err
 	}
@@ -383,9 +379,14 @@ type GitBlobstore struct {
 	// and re-inflating — the entire blob from byte 0. Close sets it to nil:
 	// there is then nowhere a copy could go that anything would remove.
 	materializedBlobs map[git.OID]*materializedBlob
-	// copies counts the copies in flight, which Close waits for before it
-	// removes the directory they are written in.
-	copies sync.WaitGroup
+	// dirUses counts the uses of materializeDir in flight — a copy into it, a
+	// wait for that copy, an open of a file in it — which Close waits for
+	// before it removes the directory.
+	dirUses sync.WaitGroup
+	// closing ends when Close begins, and with it every copy in flight, so
+	// Close's wait for dirUses is bounded by git stopping, not by a reader.
+	closing    context.Context
+	stopCopies context.CancelFunc
 }
 
 // materializedBlob is a git blob copied once to a local seekable file so that
@@ -466,8 +467,11 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 	remoteTrackingRef := RemoteTrackingRef(remoteName, remoteRef, instanceID)
 	localRef := OwnedLocalRef(remoteName, remoteRef, instanceID)
 
+	closing, stopCopies := context.WithCancel(context.Background())
 	return &GitBlobstore{
 		closeCtx:          context.WithoutCancel(ctx),
+		closing:           closing,
+		stopCopies:        stopCopies,
 		gcTimeout:         5 * time.Minute,
 		gitDir:            gitDir,
 		remoteRef:         remoteRef,
@@ -1245,12 +1249,10 @@ func validateAndSizeChunkedParts(entries []git.TreeEntry) ([]chunkPartRef, uint6
 			return nil, 0, fmt.Errorf("gitblobstore: invalid part name %q (expected %q)", e.Name, want)
 		}
 
-		sz := e.Size
-		if sz > math.MaxUint64-total {
-			return nil, 0, fmt.Errorf("gitblobstore: total size overflow")
+		if total, err = addSize(total, e.Size); err != nil {
+			return nil, 0, err
 		}
-		total += sz
-		parts = append(parts, chunkPartRef{oidHex: e.OID.String(), size: sz})
+		parts = append(parts, chunkPartRef{oidHex: e.OID.String(), size: e.Size})
 	}
 	return parts, total, nil
 }
@@ -1640,84 +1642,109 @@ func (gbs *GitBlobstore) totalSize(sources []string) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if sz > math.MaxUint64-total {
-			return 0, fmt.Errorf("gitblobstore: concatenated size overflow")
+		if total, err = addSize(total, sz); err != nil {
+			return 0, err
 		}
-		total += sz
-	}
-	if total > uint64(math.MaxInt64) {
-		return 0, fmt.Errorf("gitblobstore: concatenated size %d overflows int64", total)
 	}
 	return int64(total), nil
 }
 
-// materializeBlob returns the local materialized copy of |oid|, streaming the
+// addSize returns |total| + |sz|, the size of an object made of parts of
+// those sizes.
+// [LAW:single-enforcer] The one bound on an object's size: a range is cut
+// from it in int64, so no object, chunked or concatenated, may be larger.
+func addSize(total, sz uint64) (uint64, error) {
+	if sz > math.MaxInt64-total {
+		return 0, fmt.Errorf("gitblobstore: object size %d + %d exceeds %d", total, sz, int64(math.MaxInt64))
+	}
+	return total + sz, nil
+}
+
+// openMaterialized opens the local materialized copy of |oid|, streaming the
 // blob to a temp file on first request and caching the result by OID. Blobs are
 // content-addressed, so a cached copy is always valid. The streaming I/O runs
 // outside materializeMu so reads of distinct blobs are not serialized; a single
 // in-flight entry per OID guarantees the blob is streamed only once.
-func (gbs *GitBlobstore) materializeBlob(ctx context.Context, oid git.OID) (*materializedBlob, error) {
+func (gbs *GitBlobstore) openMaterialized(ctx context.Context, oid git.OID) (*os.File, error) {
 	for {
-		mb, dir, starter, err := gbs.registerCopy(oid)
+		mb, dir, starter, err := gbs.registerUse(oid)
 		if err != nil {
 			return nil, err
 		}
-		if starter {
-			gbs.copyBlob(ctx, oid, dir, mb)
-			return mb, mb.err
+		f, err := gbs.openCopy(ctx, oid, dir, mb, starter)
+		gbs.dirUses.Done()
+		// [LAW:no-ambient-temporal-coupling] A copy whose context ended
+		// belongs to whichever reader still wants it: that reader makes it
+		// again on its own context, or, once Close has begun, is refused.
+		// Any other outcome is the blob's.
+		if !errors.As(err, new(abandonedCopy)) {
+			return f, err
 		}
-		select {
-		case <-mb.ready:
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
-		}
-		// [LAW:no-ambient-temporal-coupling] A copy its starter's context
-		// ended belongs to whichever reader still waits for it: that reader
-		// makes it again on its own context. Any other outcome is the blob's.
-		if !errors.As(mb.err, new(abandonedCopy)) {
-			return mb, mb.err
 		}
 	}
 }
 
-// registerCopy returns the copy of |oid| in flight or made, or registers a new
-// one, made in the returned directory, for the caller to start.
-// [LAW:single-enforcer] Every copy is registered here, under the lock Close
-// takes, so this is the one place that refuses a copy after Close, before any
-// git starts.
-func (gbs *GitBlobstore) registerCopy(oid git.OID) (mb *materializedBlob, dir string, starter bool, err error) {
+// registerUse counts a use of the materialize directory and returns the copy
+// of |oid| in flight or made, or registers a new one, made in the returned
+// directory, for the caller to start. The caller ends the use with
+// dirUses.Done.
+// [LAW:single-enforcer] Every use is registered here, under the lock Close
+// takes, so this is the one place that refuses a use after Close, before any
+// git starts or any file opens.
+func (gbs *GitBlobstore) registerUse(oid git.OID) (mb *materializedBlob, dir string, starter bool, err error) {
 	gbs.materializeMu.Lock()
 	defer gbs.materializeMu.Unlock()
 	if gbs.materializedBlobs == nil {
 		return nil, "", false, fmt.Errorf("gitblobstore: materializing %s after Close", oid)
 	}
-	if mb, ok := gbs.materializedBlobs[oid]; ok {
-		return mb, "", false, nil
-	}
-	if gbs.materializeDir == "" {
-		dir, err := os.MkdirTemp("", "dolt-gitblobstore-materialized-")
-		if err != nil {
-			return nil, "", false, err
+	mb, ok := gbs.materializedBlobs[oid]
+	if !ok {
+		if gbs.materializeDir == "" {
+			dir, err := os.MkdirTemp("", "dolt-gitblobstore-materialized-")
+			if err != nil {
+				return nil, "", false, err
+			}
+			gbs.materializeDir = dir
 		}
-		gbs.materializeDir = dir
+		mb = &materializedBlob{ready: make(chan struct{})}
+		gbs.materializedBlobs[oid] = mb
 	}
-	mb = &materializedBlob{ready: make(chan struct{})}
-	gbs.materializedBlobs[oid] = mb
-	gbs.copies.Add(1)
-	return mb, gbs.materializeDir, true, nil
+	gbs.dirUses.Add(1)
+	return mb, gbs.materializeDir, !ok, nil
 }
 
-// abandonedCopy is the error of a copy that failed because the context of the
-// reader that started it ended.
+// openCopy makes |mb| in |dir| if the caller is its |starter|, waits for it
+// otherwise, and opens it.
+func (gbs *GitBlobstore) openCopy(ctx context.Context, oid git.OID, dir string, mb *materializedBlob, starter bool) (*os.File, error) {
+	if starter {
+		gbs.copyBlob(ctx, oid, dir, mb)
+	}
+	select {
+	case <-mb.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if mb.err != nil {
+		return nil, mb.err
+	}
+	return os.Open(mb.path)
+}
+
+// abandonedCopy is the error of a copy that failed because its context ended:
+// the reader that started it gave up, or Close began.
 type abandonedCopy struct{ err error }
 
 func (e abandonedCopy) Error() string { return e.err.Error() }
 func (e abandonedCopy) Unwrap() error { return e.err }
 
-// copyBlob materializes |oid| into |mb|, in |dir|, on |ctx|, and releases its
-// waiters.
+// copyBlob materializes |oid| into |mb|, in |dir|, and releases its waiters.
+// The copy runs until |ctx| ends or Close begins, whichever is first.
 func (gbs *GitBlobstore) copyBlob(ctx context.Context, oid git.OID, dir string, mb *materializedBlob) {
-	defer gbs.copies.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(gbs.closing, cancel)()
 	mb.path, mb.err = gbs.writeBlobToTempFile(ctx, dir, oid)
 	if mb.err != nil {
 		if ctx.Err() != nil {
@@ -1752,19 +1779,21 @@ func (gbs *GitBlobstore) writeBlobToTempFile(ctx context.Context, dir string, oi
 	return f.Name(), nil
 }
 
-// removeMaterializeDir refuses any later copy, waits for the copies in flight,
-// then deletes the materialized-blob temp directory and the copies in it. A
-// blobstore that never made a copy has no directory: RemoveAll of "" removes
-// nothing.
-// [LAW:no-ambient-temporal-coupling] No copy is left writing into the
-// directory as it goes: none registers after the map is gone, and the ones
-// registered before are waited for.
+// removeMaterializeDir refuses any later use of the materialize directory,
+// stops the copies in flight, waits for every use in flight, then deletes the
+// directory and the copies in it. A blobstore that never made a copy has no
+// directory: RemoveAll of "" removes nothing.
+// [LAW:no-ambient-temporal-coupling] Nothing is left writing into the
+// directory or opening a file in it as it goes: no use registers after the
+// map is gone, and the ones registered before are waited for — each a copy
+// Close has stopped, a wait for one, or an open.
 func (gbs *GitBlobstore) removeMaterializeDir() error {
 	gbs.materializeMu.Lock()
 	dir := gbs.materializeDir
 	gbs.materializedBlobs = nil
 	gbs.materializeMu.Unlock()
-	gbs.copies.Wait()
+	gbs.stopCopies()
+	gbs.dirUses.Wait()
 	return os.RemoveAll(dir)
 }
 

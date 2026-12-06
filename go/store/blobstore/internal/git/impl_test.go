@@ -24,10 +24,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -307,6 +312,50 @@ func TestGitAPIImpl_WriteTree_RefusesADotGitWhateverTheConfigSays(t *testing.T) 
 	}
 }
 
+// The ids git prints are its stdout alone: a warning it prints on stderr as
+// it writes an object, a tree, or a commit is not part of the id.
+func TestGitAPIImpl_AWarningOnStderrIsNotPartOfAnID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the warning comes from a POSIX shell shim in front of git")
+	}
+	ctx := context.Background()
+	_, _, api := newTestRepo(t, ctx)
+	data := []byte("warned about")
+	want, err := api.HashObject(ctx, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	shim := fmt.Sprintf("#!/bin/sh\necho 'warning: something to say' >&2\nexec %q \"$@\"\n", realGit)
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	oid, err := api.HashObject(ctx, bytes.NewReader(data))
+	if err != nil || oid != want {
+		t.Fatalf("hash-object with a warning: got %q, %v; want %q", oid, err, want)
+	}
+	entry := TreeEntry{Mode: "100644", Type: ObjectTypeBlob, OID: oid, Name: "f", Size: uint64(len(data))}
+	tree, err := api.WriteTree(ctx, []TreeEntry{entry})
+	if err != nil {
+		t.Fatalf("write-tree with a warning: %v", err)
+	}
+	commit, err := api.CommitTree(ctx, tree, nil, "warned", testAuthor())
+	if err != nil {
+		t.Fatalf("commit-tree with a warning: %v", err)
+	}
+	entries, err := api.ListTreeRecursive(ctx, commit)
+	if err != nil || !reflect.DeepEqual(entries, []TreeEntry{entry}) {
+		t.Fatalf("listing of the commit: got %v, %v; want %v", entries, err, []TreeEntry{entry})
+	}
+}
+
 func TestParseLsTree_RefusesOutputThatIsNotAListing(t *testing.T) {
 	entry := "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tfile.txt"
 	for name, out := range map[string]string{
@@ -318,8 +367,8 @@ func TestParseLsTree_RefusesOutputThatIsNotAListing(t *testing.T) {
 		}
 	}
 	tooBig := "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 9223372036854775808\tbig"
-	if entries, err := parseLsTree([]byte(tooBig + "\x00")); err == nil {
-		t.Errorf("a size past MaxInt64: parsed %v, want an error", entries)
+	if entries, err := parseLsTree([]byte(tooBig + "\x00")); !errors.Is(err, strconv.ErrRange) {
+		t.Errorf("a size past MaxInt64: parsed %v, %v; want an out-of-range error", entries, err)
 	}
 	entries, err := parseLsTree([]byte(entry + "\x00" + entry + "\x00"))
 	if err != nil || len(entries) != 2 {

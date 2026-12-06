@@ -129,14 +129,15 @@ func manifestNaming(names []string) []byte {
 type gitSpawnLog string
 
 // spawnLog puts a git in front of the real one that records each invocation's
-// leading arguments, for the rest of the test.
+// arguments, one NUL-terminated record per process so an argument holding a
+// newline stays in its own record, for the rest of the test.
 func spawnLog(t *testing.T) gitSpawnLog {
 	t.Helper()
 	realGit, err := exec.LookPath("git")
 	require.NoError(t, err)
 	dir := t.TempDir()
 	log := filepath.Join(dir, "spawns.log")
-	shim := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec %q \"$@\"\n", log, realGit)
+	shim := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\0' \"$*\" >> %q\nexec %q \"$@\"\n", log, realGit)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(shim), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return gitSpawnLog(log)
@@ -149,7 +150,9 @@ func (l gitSpawnLog) besidesBlobBytes(t *testing.T) map[string]int {
 	data, err := os.ReadFile(string(l))
 	require.NoError(t, err)
 	counts := map[string]int{}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	records := strings.Split(string(data), "\x00")
+	require.Empty(t, records[len(records)-1], "a spawn log record with no NUL")
+	for _, line := range records[:len(records)-1] {
 		args := strings.Fields(line)
 		// Every git starts with config options, `-c core.longpaths=true` from
 		// gitcmd and any its caller adds, then the subcommand.

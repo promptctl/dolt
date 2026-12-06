@@ -28,7 +28,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -230,16 +229,12 @@ func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter
 
 	startErr := make(chan error, 1)
 	go func() {
-		_, err := gbs.materializeBlob(ctxA, "oid")
+		_, err := gbs.openMaterialized(ctxA, "oid")
 		startErr <- err
 	}()
 	<-started
 
-	mb, err := gbs.materializeBlob(ctxB, "oid")
-	require.NoError(t, err)
-	got, err := os.ReadFile(mb.path)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	require.Equal(t, want, readMaterialized(t, gbs, ctxB, "oid"))
 	require.ErrorIs(t, <-startErr, context.Canceled)
 	require.Equal(t, int32(2), calls.Load())
 }
@@ -267,12 +262,12 @@ func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationSharesItsError(t *te
 
 	startErr := make(chan error, 1)
 	go func() {
-		_, err := gbs.materializeBlob(context.Background(), "oid")
+		_, err := gbs.openMaterialized(context.Background(), "oid")
 		startErr <- err
 	}()
 	<-started
 
-	_, err := gbs.materializeBlob(waiter, "oid")
+	_, err := gbs.openMaterialized(waiter, "oid")
 	require.ErrorIs(t, err, gitFailed)
 	require.ErrorIs(t, <-startErr, gitFailed)
 	require.Equal(t, int32(1), calls.Load())
@@ -281,40 +276,59 @@ func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationSharesItsError(t *te
 // materializingBlobstore is a GitBlobstore over |api| holding only what
 // materializing a blob needs.
 func materializingBlobstore(t *testing.T, api git.GitAPI) *GitBlobstore {
-	gbs := &GitBlobstore{api: api, materializedBlobs: map[git.OID]*materializedBlob{}}
+	closing, stopCopies := context.WithCancel(context.Background())
+	gbs := &GitBlobstore{api: api, materializedBlobs: map[git.OID]*materializedBlob{}, closing: closing, stopCopies: stopCopies}
 	t.Cleanup(func() { require.NoError(t, gbs.removeMaterializeDir()) })
 	return gbs
 }
 
-// Close waits for a copy in flight before it removes the directory the copy
-// is written in, so the copy neither fails nor leaves a file behind.
-func TestGitBlobstore_CloseWaitsForACopyInFlight(t *testing.T) {
-	copying, release := make(chan struct{}), make(chan struct{})
+// readMaterialized reads the whole of |oid|'s materialized copy.
+func readMaterialized(t *testing.T, gbs *GitBlobstore, ctx context.Context, oid git.OID) []byte {
+	t.Helper()
+	f, err := gbs.openMaterialized(ctx, oid)
+	require.NoError(t, err)
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+	return got
+}
+
+// Close stops the copies in flight, which run on contexts no reader will
+// end, waits for them and for the readers waiting on them, and refuses those
+// readers: each copy has ended when Close returns, and the directory is gone.
+func TestGitBlobstore_CloseStopsTheCopiesInFlightAndWaitsForThem(t *testing.T) {
+	copying, copyEnded := make(chan struct{}), make(chan struct{})
+	waiter := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
 	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
 			close(copying)
-			<-release
-			return io.NopCloser(bytes.NewReader([]byte("bytes"))), nil
+			// As `git cat-file` does, the copy runs until its context ends.
+			return io.NopCloser(readerFunc(func([]byte) (int, error) {
+				<-ctx.Done()
+				close(copyEnded)
+				return 0, ctx.Err()
+			})), nil
 		},
 	})
-	copied := make(chan error, 1)
-	go func() {
-		_, err := gbs.materializeBlob(context.Background(), "oid")
-		copied <- err
-	}()
-	<-copying
-	closed := make(chan error, 1)
-	go func() { closed <- gbs.removeMaterializeDir() }()
-
-	select {
-	case err := <-closed:
-		t.Fatalf("Close removed the directory with a copy in flight: %v", err)
-	case <-time.After(100 * time.Millisecond):
+	read := func(ctx context.Context, errs chan<- error) {
+		_, err := gbs.openMaterialized(ctx, "oid")
+		errs <- err
 	}
-	close(release)
-	require.NoError(t, <-copied)
-	require.NoError(t, <-closed)
+	startErr, waitErr := make(chan error, 1), make(chan error, 1)
+	go read(context.Background(), startErr)
+	<-copying
+	go read(waiter, waitErr)
+	<-waiter.waiting
+
+	require.NoError(t, gbs.removeMaterializeDir())
+	select {
+	case <-copyEnded:
+	default:
+		t.Fatal("Close returned with a copy in flight")
+	}
 	require.NoDirExists(t, gbs.materializeDir)
+	require.ErrorContains(t, <-startErr, "after Close")
+	require.ErrorContains(t, <-waitErr, "after Close")
 }
 
 // Opening a blobstore makes nothing on disk: an open that fails after it, and
@@ -460,13 +474,9 @@ func TestGitBlobstore_ABlobWhoseGitFailedIsNotMaterialized(t *testing.T) {
 		},
 	})
 
-	_, err := gbs.materializeBlob(ctx, "oid")
+	_, err := gbs.openMaterialized(ctx, "oid")
 	require.ErrorIs(t, err, gitFailed)
-	mb, err := gbs.materializeBlob(ctx, "oid")
-	require.NoError(t, err)
-	got, err := os.ReadFile(mb.path)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	require.Equal(t, want, readMaterialized(t, gbs, ctx, "oid"))
 }
 
 // A ranged read after Close fails, rather than leaving behind a materialized
@@ -481,7 +491,7 @@ func TestGitBlobstore_MaterializingAfterCloseFails(t *testing.T) {
 	})
 	require.NoError(t, gbs.removeMaterializeDir())
 
-	_, err := gbs.materializeBlob(context.Background(), "oid")
+	_, err := gbs.openMaterialized(context.Background(), "oid")
 	require.ErrorContains(t, err, "after Close")
 	require.Zero(t, calls.Load(), "no git starts for a copy refused after Close")
 }

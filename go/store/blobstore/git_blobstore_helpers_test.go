@@ -99,6 +99,13 @@ func TestGitBlobstoreHelpers_validateAndSizeChunkedParts(t *testing.T) {
 
 	_, _, err = validateAndSizeChunkedParts([]git.TreeEntry{{Name: "1", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567"}})
 	require.Error(t, err)
+
+	// Each part fits in 63 bits; together they do not, and a range is cut in int64.
+	_, _, err = validateAndSizeChunkedParts([]git.TreeEntry{
+		{Name: "0001", Type: git.ObjectTypeBlob, OID: "0123456789abcdef0123456789abcdef01234567", Size: math.MaxInt64},
+		{Name: "0002", Type: git.ObjectTypeBlob, OID: "89abcdef0123456789abcdef0123456789abcdef", Size: 1},
+	})
+	require.ErrorContains(t, err, "exceeds")
 }
 
 func TestGitBlobstoreHelpers_cachedParts(t *testing.T) {
