@@ -1065,15 +1065,24 @@ func (ddb *DoltDB) SetHeadToCommit(ctx context.Context, ref ref.DoltRef, cm *Com
 // SetHeadAndWorkingSetToCommit sets the given ref to the given commit, and ensures that working is in sync
 // with the head, when every one of |preconds| holds. Used for 'force' pushes; a leased force push
 // (--force-with-lease) passes datas.HeadIsAt and is refused with datas.ErrStaleInfo when the ref has moved.
+//
+// The working set moves only where the destination keeps one in step with its branches: a store that
+// asserts working sets on push (a sql-server's remotesapi), the same rule FastForwardWithWorkspaceCheck
+// follows. A destination that ignores working sets gets none, so a forced push never adds a dataset the
+// destination did not hold.
 func (ddb *DoltDB) SetHeadAndWorkingSetToCommit(ctx context.Context, rf ref.DoltRef, cm *Commit, preconds ...datas.Precondition) error {
 	addr, err := cm.HashOf()
 	if err != nil {
 		return err
 	}
 
-	wsRef, err := ref.WorkingSetRefForHead(rf)
-	if err != nil {
-		return err
+	ws := ""
+	if chunks.GetPushConcurrencyControl(datas.ChunkStoreFromDatabase(ddb.db)) == chunks.PushConcurrencyControl_AssertWorkingSet {
+		wsRef, err := ref.WorkingSetRefForHead(rf)
+		if err != nil {
+			return err
+		}
+		ws = wsRef.String()
 	}
 
 	ds, err := ddb.db.GetDataset(ctx, rf.String())
@@ -1083,7 +1092,7 @@ func (ddb *DoltDB) SetHeadAndWorkingSetToCommit(ctx context.Context, rf ref.Dolt
 
 	// [LAW:single-enforcer] a lease is a precondition on SetHead, the one head move, so a
 	// leased push runs the commit hooks a forced push runs.
-	_, err = ddb.db.SetHead(ctx, ds, addr, wsRef.String(), preconds...)
+	_, err = ddb.db.SetHead(ctx, ds, addr, ws, preconds...)
 	return err
 }
 
