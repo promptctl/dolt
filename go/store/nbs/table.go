@@ -201,7 +201,7 @@ const (
 	// Operation was successful, go forward with the result.
 	gcBehavior_Continue gcBehavior = false
 	// Operation needs to block until the GC is over and then retry.
-	gcBehavior_Block = true
+	gcBehavior_Block gcBehavior = true
 )
 
 // keeperF is a function that takes a hash.Hash and returns true if the hash is used by the GC system to indicate
@@ -230,7 +230,7 @@ type chunkReader interface {
 	getManyCompressed(ctx context.Context, eg *errgroup.Group, reqs []getRecord, found func(context.Context, ToChunker), keeper keeperF, stats *Stats) (bool, gcBehavior, error)
 
 	// count returns the chunk count for this chunkReader.
-	count() (uint32, error)
+	count() uint32
 
 	// uncompressedLen returns the total uncompressed length this chunkReader.
 	uncompressedLen() (uint64, error)
@@ -277,6 +277,9 @@ type chunkSource interface {
 	// the scan, and will likely mean that the scan didn't complete. Note that errors returned by this method are not
 	// related to the callback - if the callback discovers an error, it must manage that out of band.
 	iterateAllChunks(context.Context, func(chunk chunks.Chunk), *Stats) error
+
+	// tolerantIterateAllChunks is for [TolerantChunkIterator.TolerantIterateAllChunks]
+	tolerantIterateAllChunks(context.Context, func(chunk chunks.Chunk), func(err error), *Stats)
 }
 
 type chunkSources []chunkSource
@@ -295,4 +298,24 @@ func (css chunkSourceSet) close() {
 	for _, cs := range css {
 		cs.close()
 	}
+}
+
+func (css *chunkSourceSet) hasMany(_ context.Context, hashes hash.HashSet) (hash.HashSet, error) {
+	records := toHasRecords(hashes)
+	for _, src := range *css {
+		remaining, _, err := src.hasMany(records, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !remaining {
+			break
+		}
+	}
+	absent := hash.HashSet{}
+	for _, r := range records {
+		if !r.has {
+			absent.Insert(*r.a)
+		}
+	}
+	return absent, nil
 }

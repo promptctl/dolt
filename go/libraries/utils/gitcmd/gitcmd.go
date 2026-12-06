@@ -19,7 +19,9 @@
 // the root of this fork points to.
 
 // Package gitcmd is the one way lit and Dolt start git. Every git it starts
-// runs with core.longpaths on, and runs as a process tree: when its context is
+// runs with core.longpaths on, in a session of its own with no controlling
+// terminal (so neither git nor ssh can stop to prompt for credentials; a
+// missing credential fails as an auth error), and runs as a process tree: when its context is
 // cancelled, git and everything git started (ssh, git-remote-http, the real
 // git.exe behind Git for Windows' launcher) are ended, and the error says
 // what the cancel ended.
@@ -36,6 +38,7 @@ import (
 	"os/exec"
 	"time"
 
+	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
 	"github.com/dolthub/dolt/go/libraries/utils/proctree"
 )
 
@@ -82,6 +85,8 @@ func Command(ctx context.Context, spec Spec, args ...string) *Cmd {
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	cmd.Stdin = spec.Stdin
+	// [LAW:single-enforcer] the no-prompt policy is applied here, where every git starts.
+	gitauth.CmdSetsid(cmd)
 	return &Cmd{ctx: ctx, cmd: cmd}
 }
 

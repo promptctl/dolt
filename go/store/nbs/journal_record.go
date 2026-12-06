@@ -12,12 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
-// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
-// upstream github.com/dolthub/dolt version. What changed, why, and what would
-// let the change be dropped are recorded in the patch ledger that
-// README.lit-fork.md at the root of this fork points to.
-
 package nbs
 
 import (
@@ -33,7 +27,7 @@ import (
 	"path/filepath"
 	"time"
 
-	fslock "github.com/promptctl/primitives/filelock"
+	filelocks "github.com/dolthub/file-locks"
 
 	"github.com/dolthub/dolt/go/store/d"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -208,6 +202,9 @@ func readJournalRecord(buf []byte) (rec journalRec, err error) {
 	for len(buf) > journalRecChecksumSz {
 		tag := journalRecTag(buf[0])
 		buf = buf[journalRecTagSz:]
+		if err = checkJournalRecField(tag, buf); err != nil {
+			return
+		}
 		switch tag {
 		case kindJournalRecTag:
 			rec.kind = journalRecKind(buf[0])
@@ -232,6 +229,22 @@ func readJournalRecord(buf []byte) (rec journalRec, err error) {
 	}
 	rec.checksum = readUint32(buf[:journalRecChecksumSz])
 	return
+}
+
+func checkJournalRecField(tag journalRecTag, buf []byte) error {
+	sz := 0
+	switch tag {
+	case kindJournalRecTag:
+		sz = journalRecKindSz
+	case addrJournalRecTag:
+		sz = journalRecAddrSz
+	case timestampJournalRecTag:
+		sz = journalRecTimestampSz
+	}
+	if len(buf)-journalRecChecksumSz < sz {
+		return fmt.Errorf("journal record field %d overruns the record", tag)
+	}
+	return nil
 }
 
 // validateJournalRecord performs some sanity checks on the buffer |buf| containing a journal
@@ -263,7 +276,11 @@ func validateJournalRecord(buf []byte) error {
 // corrupted journal file is created with a timestamped suffix before truncating. If no data loss is detected, no action
 // is taken and an empty string and error is returned.
 func ReviveJournalWithDataLoss(nomsDir string) (preservePath string, err error) {
-	lock := fslock.New(filepath.Join(nomsDir, lockFileName))
+	lock, err := filelocks.New(filepath.Join(nomsDir, lockFileName))
+	if err != nil {
+		return "", fmt.Errorf("could not create lock on NBS store: %w", err)
+	}
+	defer lock.Close()
 	err = lock.TryLock()
 	if err != nil {
 		return "", fmt.Errorf("could not acquire lock on NBS store: %w", err)
@@ -280,7 +297,7 @@ func ReviveJournalWithDataLoss(nomsDir string) (preservePath string, err error) 
 	noOp := func(o int64, r journalRec) error { return nil }
 	// First verify that the journal has data loss.
 	var offset int64
-	offset, err = processJournalRecords(context.Background(), journalFile, true /* tryTruncate */, 0, noOp, nil)
+	offset, err = processJournalRecords(context.Background(), journalPath, journalFile, true /* tryTruncate */, 0, noOp, nil)
 	if err == nil {
 		// No data loss detected, nothing to do.
 		return "", fmt.Errorf("no data loss detected in chunk journal file; no recovery performed")
@@ -330,7 +347,7 @@ func processJournalRecordsReader(ctx context.Context, r io.Reader, offin int64, 
 	// to scan to the end of the file in these cases to ensure there is no indication of data loss.
 	recovered = false
 
-	rdr = bufio.NewReaderSize(r, journalWriterBuffSize)
+	rdr = bufio.NewReaderSize(r, int(journalWriterBuffSize))
 	for {
 		if ctx.Err() != nil {
 			err = ctx.Err()
@@ -426,7 +443,7 @@ func processJournalRecordsReader(ctx context.Context, r io.Reader, offin int64, 
 //
 // The |warningsCb| callback is called with any errors encountered that we automatically recover from. This allows the caller
 // to handle the situation in a context specific way.
-func processJournalRecords(ctx context.Context, r io.ReadSeeker, tryTruncate bool, off int64, cb func(o int64, r journalRec) error, warningsCb func(error)) (int64, error) {
+func processJournalRecords(ctx context.Context, path string, r io.ReadSeeker, tryTruncate bool, off int64, cb func(o int64, r journalRec) error, warningsCb func(error)) (int64, error) {
 	var (
 		recovered bool
 		rdr       *bufio.Reader
@@ -457,7 +474,7 @@ func processJournalRecords(ctx context.Context, r io.ReadSeeker, tryTruncate boo
 			}
 		}
 		if dataLossFound {
-			return off, NewJournalDataLossError(off)
+			return off, NewJournalDataLossError(path, off)
 		}
 	}
 
@@ -486,8 +503,11 @@ func processJournalRecords(ctx context.Context, r io.ReadSeeker, tryTruncate boo
 
 var ErrJournalDataLoss = errors.New("corrupted journal")
 
-func NewJournalDataLossError(offset int64) error {
-	return fmt.Errorf("possible data loss detected in journal file at offset %d: %w", offset, ErrJournalDataLoss)
+// Because the database might be lazily loaded, this error can end up returned from many paths on
+// first access of the database. For that reason, includes UX instructions to the user, in a slight
+// layering violation.
+func NewJournalDataLossError(path string, offset int64) error {
+	return fmt.Errorf("possible data loss detected in journal file %s at offset %d: %w\nplease run 'dolt fsck' to assess the damage and attempt repairs", path, offset, ErrJournalDataLoss)
 }
 
 // possibleDataLossCheck checks for parsable data remaining in |reader| which constitutes data loss. When calling this
@@ -500,7 +520,7 @@ func possibleDataLossCheck(reader *bufio.Reader) (dataLoss bool, err error) {
 	atEOF := false
 
 	bufferPrefix := 0
-	const buffSize = journalWriterBuffSize * 2
+	buffSize := journalWriterBuffSize * 2
 
 	buf := make([]byte, buffSize)
 

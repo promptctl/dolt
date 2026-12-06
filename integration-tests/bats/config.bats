@@ -10,9 +10,9 @@ setup() {
 }
 
 teardown() {
+    stop_sql_server 1
     teardown_common
     rm -rf "$BATS_TMPDIR/config-test$$"
-    stop_sql_server
 }
 
 function no_stderr {
@@ -83,6 +83,20 @@ function no_stdout {
     [ "$status" -eq 0 ]
     [[ "$output" =~ "Warning: Unknown global config option 'global'. Use \`dolt config --global --unset global\` to remove." ]] || false
     [[ "$output" =~ "Warning: Unknown local config option 'local'. Use \`dolt config --local --unset local\` to remove." ]] || false
+}
+
+@test "config: dolt sql does not warn on persisted sqlserver.cluster global config options" {
+    # https://github.com/dolthub/dolt/issues/12127
+    mkdir -p "$DOLT_ROOT_PATH/.dolt"
+    cat > "$DOLT_ROOT_PATH/.dolt/config_global.json" <<EOF
+{
+  "sqlserver.cluster.dolt_cluster_role": "standby",
+  "sqlserver.cluster.dolt_cluster_role_epoch": "1"
+}
+EOF
+    run dolt sql -q "SELECT 1"
+    [ "$status" -eq 0 ]
+    ! [[ "$output" =~ "Warning: Unknown global config option" ]] || false
 }
 
 @test "config: set a global config variable" {

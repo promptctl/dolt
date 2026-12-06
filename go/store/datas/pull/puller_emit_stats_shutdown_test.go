@@ -31,10 +31,10 @@ import (
 // what used to pin Pull (and the caller's database engine) forever after a
 // context cancellation.
 func TestEmitStatsCancelReturnsWithoutConsumer(t *testing.T) {
-	s := &stats{wrStatsGetter: func() PullTableFileWriterStats { return PullTableFileWriterStats{} }}
+	s := &stats{wrStatsGetter: func() PullTableFileWriterStats { return PullTableFileWriterStats{} }, fetcher: &fetchStatsRecorder{}}
 	ch := make(chan Stats) // unbuffered, and deliberately never read
 
-	cancel := emitStats(s, ch)
+	cancel := emitStats(s, ch, func(string, ...interface{}) {})
 
 	// Let the 1s update ticker fire so the sender is parked in a send with no
 	// consumer — the worst-case shutdown state. If timing ever cuts this

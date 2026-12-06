@@ -42,8 +42,9 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
-	"github.com/dolthub/dolt/go/libraries/utils/config"
+	configpkg "github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/chunks"
@@ -128,6 +129,13 @@ func NewArgFreeCliContext(ctx context.Context, dEnv *env.DoltEnv, cwd filesys.Fi
 // BuildSqlEngineQueryist Utility function to build a local SQLEngine for use interacting with data on disk using
 // SQL queries. ctx, cwdFS, mrEnv, and apr must all be non-nil.
 func BuildSqlEngineQueryist(ctx context.Context, cwdFS filesys.Filesys, mrEnv *env.MultiRepoEnv, creds *cli.UserPassword, apr *argparser.ArgParseResults) (cli.LateBindQueryist, errhand.VerboseError) {
+	return BuildSqlEngineQueryistForEnv(ctx, cwdFS, mrEnv, nil, creds, apr)
+}
+
+// BuildSqlEngineQueryistForEnv is BuildSqlEngineQueryist with each binding's
+// persisted globals loaded from |rootEnv|. See sqle.NewEngineVariablesForEnv
+// for a nil |rootEnv|.
+func BuildSqlEngineQueryistForEnv(ctx context.Context, cwdFS filesys.Filesys, mrEnv *env.MultiRepoEnv, rootEnv *env.DoltEnv, creds *cli.UserPassword, apr *argparser.ArgParseResults) (cli.LateBindQueryist, errhand.VerboseError) {
 	if ctx == nil || cwdFS == nil || mrEnv == nil || creds == nil || apr == nil {
 		return nil, errhand.VerboseErrorFromError(fmt.Errorf("Invariant violated. Nil argument provided to BuildSqlEngineQueryist"))
 	}
@@ -161,9 +169,9 @@ func BuildSqlEngineQueryist(ctx context.Context, cwdFS filesys.Filesys, mrEnv *e
 		dataDirCfgExists, isDir := cwdFS.Exists(dataDirCfg)
 		currDirExists := dataDirCfgExists && isDir
 
-		// Error if both CWD/../.doltfcfg and dataDir/.doltcfg exist because it's unclear which to use.
+		// Error if both CWD/../.doltcfg and dataDir/.doltcfg exist because it's unclear which to use.
 		if currDirExists && parentDirExists {
-			p1, err := cwdFS.Abs(cfgDirPath)
+			p1, err := cwdFS.Abs(dataDirCfg)
 			if err != nil {
 				return nil, errhand.VerboseErrorFromError(err)
 			}
@@ -222,7 +230,7 @@ func BuildSqlEngineQueryist(ctx context.Context, cwdFS filesys.Filesys, mrEnv *e
 		database = dbName + "/" + useBranch
 	}
 
-	binder, err := newLateBindingEngine(cfgDirPath, privsFp, branchControlFilePath, creds, database, mrEnv)
+	binder, err := newLateBindingEngine(cfgDirPath, privsFp, branchControlFilePath, creds, database, mrEnv, rootEnv)
 	if err != nil {
 		return nil, errhand.VerboseErrorFromError(err)
 	}
@@ -237,9 +245,10 @@ func newLateBindingEngine(
 	creds *cli.UserPassword,
 	database string,
 	mrEnv *env.MultiRepoEnv,
+	rootEnv *env.DoltEnv,
 ) (cli.LateBindQueryist, error) {
 
-	config := &engine.SqlEngineConfig{
+	baseConfig := &engine.SqlEngineConfig{
 		DoltCfgDirPath:     cfgDirPath,
 		PrivFilePath:       privsFp,
 		BranchCtrlFilePath: branchControlFilePath,
@@ -248,30 +257,36 @@ func newLateBindingEngine(
 		ServerHost:         "localhost",
 		Autocommit:         true,
 	}
-
 	var lateBinder cli.LateBindQueryist = func(ctx context.Context, opts ...cli.LateBindQueryistOption) (res cli.LateBindQueryistResult, err error) {
+		config := *baseConfig
 		// We've deferred loading the database as long as we can.
 		// If we're binding the Queryist, that means that engine is actually
 		// going to be used.
 		mrEnv.ReloadDBs(ctx)
+		vars, varsErr := sqle.NewEngineVariablesForEnv(mrEnv, rootEnv)
+		if varsErr != nil {
+			cli.Printf("error: failed to load persisted global variables: %s\n", varsErr.Error())
+		}
+		config.EngineVariables = vars
 
 		queryistConfig := &cli.LateBindQueryistConfig{}
 		for _, opt := range opts {
 			opt(queryistConfig)
 		}
 
+		gcSch := os.Getenv("DOLT_GC_SCHEDULER")
 		if queryistConfig.EnableAutoGC {
 			// We use a null logger here, as we do not want `dolt sql` output
 			// to include auto-gc log lines.
 			nullLgr := logrus.New()
 			nullLgr.SetOutput(io.Discard)
-			config.AutoGCController = sqle.NewAutoGCController(chunks.SimpleArchive, nullLgr)
+			config.AutoGCController = sqle.NewAutoGCController(chunks.SimpleArchive, chunks.IncrementalGCTablesDisabled, sqle.NewGCScheduler(gcSch), nullLgr)
 		}
 
 		se, err := engine.NewSqlEngine(
 			ctx,
 			mrEnv,
-			config,
+			&config,
 		)
 		if err != nil {
 			return res, err
@@ -299,7 +314,8 @@ func newLateBindingEngine(
 
 			authResponse := buildAuthResponse(salt, config.ServerPass)
 
-			err := passwordValidate(rawDb, salt, dbUser, authResponse)
+			// This engine runs in-process for the CLI, so the client really is local.
+			err := passwordValidate(rawDb, salt, dbUser, authResponse, config.ServerHost)
 			if err != nil {
 				se.Close()
 				return res, err
@@ -309,8 +325,8 @@ func newLateBindingEngine(
 			// Ensure a root user exists, with superuser privs
 			dbUser = DefaultUser
 			ed := rawDb.Editor()
-			defer ed.Close()
 			rawDb.AddEphemeralSuperUser(ed, dbUser, config.ServerHost, "")
+			ed.Close()
 		}
 
 		sqlCtx, err := se.NewDefaultContext(ctx)
@@ -322,18 +338,26 @@ func newLateBindingEngine(
 		// database set when you begin using them.
 		sqlCtx.SetCurrentDatabase(database)
 
+		// SetClient must come before InitClientCommitIdentSession since it requires an authenticated client on the context.
+		sqlCtx.Session.SetClient(sql.Client{User: dbUser, Address: config.ServerHost, Capabilities: 0})
+
 		// For now, we treat the entire lifecycle of this
 		// sqlCtx as one big session-in-use window.
 		sql.SessionCommandBegin(sqlCtx.Session)
+
+		// Author and committer name and email are initialized from the session's dolt config values, then
+		// the DOLT_AUTHOR_* and DOLT_COMMITTER_* environment variables override individual fields. The
+		// resulting values are stored in the session variables read by [dsess.NewCommitStagedProps].
+		dSess := dsess.DSessFromSess(sqlCtx.Session)
+		if err := engine.InitClientCommitIdentSession(se, sqlCtx, dSess.Username(), dSess.Email()); err != nil {
+			cli.PrintErr(err.Error())
+		}
 
 		close := func() {
 			sql.SessionCommandEnd(sqlCtx.Session)
 			sql.SessionEnd(sqlCtx.Session)
 			se.Close()
 		}
-
-		// Set client to specified user
-		sqlCtx.Session.SetClient(sql.Client{User: dbUser, Address: config.ServerHost, Capabilities: 0})
 		res.Queryist = se
 		res.Context = sqlCtx
 		res.Closer = close
@@ -460,11 +484,17 @@ func getTimestampColAsUint64(col interface{}) (uint64, error) {
 	}
 }
 
-// passwordValidate validates the password for the given user. This is a helper function around ValidateHash. Returns
-// nil if the user is authenticated, an error otherwise.
-func passwordValidate(rawDb *mysql_db.MySQLDb, salt []byte, user string, authResponse []byte) error {
-	// The port is meaningless here. It's going to be stripped in the ValidateHash function
-	addr, _ := net.ResolveTCPAddr("tcp", "localhost:3306")
+// passwordValidate validates the password for the given user, connecting from |host|. This is a helper function
+// around ValidateHash. Returns nil if the user is authenticated, an error otherwise.
+//
+// Accounts are scoped to the host pattern they are created for, so |host| must be the host of the client these
+// credentials came from.
+func passwordValidate(rawDb *mysql_db.MySQLDb, salt []byte, user string, authResponse []byte, host string) error {
+	// The port is meaningless here. It's going to be stripped in the ValidateHash function.
+	addr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return fmt.Errorf("unable to resolve host %s for user %s: %w", host, user, err)
+	}
 
 	authenticated, err := rawDb.ValidateHash(salt, user, authResponse, addr)
 	if err != nil {
@@ -511,14 +541,15 @@ func buildAuthResponse(salt []byte, password string) []byte {
 	return shaPwd
 }
 
-func ValidatePasswordWithAuthResponse(rawDb *mysql_db.MySQLDb, user, password string) error {
+// ValidatePasswordWithAuthResponse validates |password| for |user| as a client connecting from |host|.
+func ValidatePasswordWithAuthResponse(rawDb *mysql_db.MySQLDb, user, password, host string) error {
 	salt, err := mysql.NewSalt()
 	if err != nil {
 		return err
 	}
 
 	authResponse := buildAuthResponse(salt, password)
-	return passwordValidate(rawDb, salt, user, authResponse)
+	return passwordValidate(rawDb, salt, user, authResponse, host)
 }
 
 // GetDoltStatus retrieves the status of the current working set of changes in the working set, and returns two
@@ -588,7 +619,7 @@ func PrintCommitInfo(pager *outputpager.Pager, minParents int, showParents, show
 	pager.Writer.Write([]byte(color.YellowString("commit %s ", chStr))) // Use Dim Yellow (33m)
 
 	// Show decoration
-	if decoration != "no" {
+	if decoration != cli.DecorateNo {
 		printRefs(pager, comm, decoration)
 	}
 
@@ -607,7 +638,7 @@ func PrintCommitInfo(pager *outputpager.Pager, minParents int, showParents, show
 		}
 	}
 
-	pager.Writer.Write([]byte(fmt.Sprintf("\nAuthor: %s <%s>", comm.commitMeta.Name, comm.commitMeta.Email)))
+	pager.Writer.Write([]byte(fmt.Sprintf("\nAuthor: %s <%s>", comm.commitMeta.Author.Name, comm.commitMeta.Author.Email)))
 
 	timeStr := comm.commitMeta.FormatTS()
 	pager.Writer.Write([]byte(fmt.Sprintf("\nDate:  %s", timeStr)))
@@ -627,7 +658,7 @@ func printRefs(pager *outputpager.Pager, comm *CommitInfo, decoration string) {
 	references := []string{}
 
 	for _, b := range comm.localBranchNames {
-		if decoration == "full" {
+		if decoration == cli.DecorateFull {
 			b = "refs/heads/" + b
 		}
 		// branch names are bright green (32;1m)
@@ -635,7 +666,7 @@ func printRefs(pager *outputpager.Pager, comm *CommitInfo, decoration string) {
 		references = append(references, branchName)
 	}
 	for _, b := range comm.remoteBranchNames {
-		if decoration == "full" {
+		if decoration == cli.DecorateFull {
 			b = "refs/remotes/" + b
 		}
 		// remote names are bright red (31;1m)
@@ -643,7 +674,7 @@ func printRefs(pager *outputpager.Pager, comm *CommitInfo, decoration string) {
 		references = append(references, branchName)
 	}
 	for _, t := range comm.tagNames {
-		if decoration == "full" {
+		if decoration == cli.DecorateFull {
 			t = "refs/tags/" + t
 		}
 		// tag names are bright yellow (33;1m)
@@ -665,32 +696,33 @@ func printRefs(pager *outputpager.Pager, comm *CommitInfo, decoration string) {
 	pager.Writer.Write([]byte(yellow.Sprintf("%s) ", joinedReferences)))
 }
 
+// commitInfoOptions controls per-commit detail fetched by getCommitInfoWithOptions.
 type commitInfoOptions struct {
+	// showSignature requests the signature column be populated with gpg verifier output.
 	showSignature bool
 }
 
-// getCommitInfo returns the commit info for the given ref.
+// getCommitInfo reads the commit at |ref| through the dolt_log table function on |queryist|.
 func getCommitInfo(sqlCtx *sql.Context, queryist cli.Queryist, ref string) (*CommitInfo, error) {
 	return getCommitInfoWithOptions(sqlCtx, queryist, ref, commitInfoOptions{})
 }
 
+// getCommitInfoWithOptions is getCommitInfo with caller-specified per-call options.
 func getCommitInfoWithOptions(sqlCtx *sql.Context, queryist cli.Queryist, ref string, opts commitInfoOptions) (*CommitInfo, error) {
 	hashOfHead, err := getHashOf(queryist, sqlCtx, "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("error getting hash of HEAD: %v", err)
 	}
 
-	var q string
+	// --parents fills the parents column so CommitInfo.parentHashes is non-nil. --show-signature
+	// is opt-in so unsigned-commit queries do not pay the gpg verify cost.
+	flags := "'--parents'"
 	if opts.showSignature {
-		q, err = dbr.InterpolateForDialect("select * from dolt_log(?, '--parents', '--decorate=full', '--show-signature')", []interface{}{ref}, dialect.MySQL)
-		if err != nil {
-			return nil, fmt.Errorf("error interpolating query: %v", err)
-		}
-	} else {
-		q, err = dbr.InterpolateForDialect("select * from dolt_log(?, '--parents', '--decorate=full')", []interface{}{ref}, dialect.MySQL)
-		if err != nil {
-			return nil, fmt.Errorf("error interpolating query: %v", err)
-		}
+		flags += ", '--show-signature'"
+	}
+	q, err := dbr.InterpolateForDialect("select * from dolt_log(?, "+flags+")", []interface{}{ref}, dialect.MySQL)
+	if err != nil {
+		return nil, fmt.Errorf("error interpolating query: %v", err)
 	}
 
 	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
@@ -698,19 +730,39 @@ func getCommitInfoWithOptions(sqlCtx *sql.Context, queryist cli.Queryist, ref st
 		return nil, fmt.Errorf("error getting logs for ref '%s': %v", ref, err)
 	}
 	if len(rows) == 0 {
-		// No commit with this hash exists
 		return nil, nil
 	}
 
 	row := rows[0]
-	commitHash := row[0].(string)
-	name := row[1].(string)
-	email := row[2].(string)
-	timestamp, err := getTimestampColAsUint64(row[3])
-	if err != nil {
-		return nil, fmt.Errorf("error parsing timestamp '%s': %v", row[3], err)
+	// The minimum column count this code reads positionally below. Hard-coded so a server
+	// that ships extra trailing columns in a future release stays forward-compatible.
+	const minCols = 12
+	if len(row) < minCols {
+		return nil, fmt.Errorf("dolt_log returned %d columns, expected at least %d. upgrade your dolt server", len(row), minCols)
 	}
-	message := row[4].(string)
+
+	commitHashStr, ok := row[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for commit hash: %T", row[0])
+	}
+
+	committerName, ok := row[1].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for committer name: %T", row[1])
+	}
+	committerEmail, ok := row[2].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for committer email: %T", row[2])
+	}
+	committerDate, err := getTimestampColAsUint64(row[3])
+	if err != nil {
+		return nil, fmt.Errorf("error parsing committer timestamp '%v': %w", row[3], err)
+	}
+
+	message, ok := row[4].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for commit message: %T", row[4])
+	}
 
 	var commitOrder uint64
 	switch v := row[5].(type) {
@@ -726,52 +778,69 @@ func getCommitInfoWithOptions(sqlCtx *sql.Context, queryist cli.Queryist, ref st
 		return nil, fmt.Errorf("unexpected type for commit_order: %T", v)
 	}
 
-	parent := row[6].(string)
-	height := commitOrder
+	parentHashStrs := []string{}
+	if parentStr, ok := row[6].(string); ok && parentStr != "" {
+		parentHashStrs = strings.Split(parentStr, ", ")
+	}
 
-	isHead := commitHash == hashOfHead
-
+	// signature is NULL when --show-signature was not requested, so a non-string value here is
+	// expected; fall through with an empty default.
 	var signature string
-	if opts.showSignature {
-		// Signature is always the last column when present
-		signature = row[len(row)-1].(string)
+	if s, ok := row[8].(string); ok {
+		signature = s
 	}
 
-	localBranchesForHash, err := getBranchesForHash(queryist, sqlCtx, commitHash, true)
-	if err != nil {
-		return nil, fmt.Errorf("error getting branches for hash '%s': %v", commitHash, err)
+	authorName, ok := row[9].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for author name: %T", row[9])
 	}
-	remoteBranchesForHash, err := getBranchesForHash(queryist, sqlCtx, commitHash, false)
-	if err != nil {
-		return nil, fmt.Errorf("error getting remote branches for hash '%s': %v", commitHash, err)
+	authorEmail, ok := row[10].(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for author email: %T", row[10])
 	}
-	tagsForHash, err := getTagsForHash(queryist, sqlCtx, commitHash)
+	authorDate, err := getTimestampColAsUint64(row[11])
 	if err != nil {
-		return nil, fmt.Errorf("error getting tags for hash '%s': %v", commitHash, err)
+		return nil, fmt.Errorf("error parsing author timestamp '%v': %w", row[11], err)
 	}
 
-	ci := &CommitInfo{
-		commitMeta: &datas.CommitMeta{
-			Name:          name,
-			Email:         email,
-			Timestamp:     timestamp,
-			Description:   message,
-			UserTimestamp: int64(timestamp),
-			Signature:     signature,
+	commitMeta := &datas.CommitMeta{
+		Author: datas.CommitIdent{
+			Name:  authorName,
+			Email: authorEmail,
+			Date:  datas.CommitDateAt(time.UnixMilli(int64(authorDate))),
 		},
-		commitHash:        commitHash,
-		height:            height,
-		isHead:            isHead,
-		localBranchNames:  localBranchesForHash,
-		remoteBranchNames: remoteBranchesForHash,
-		tagNames:          tagsForHash,
+		Committer: datas.CommitIdent{
+			Name:  committerName,
+			Email: committerEmail,
+			Date:  datas.CommitDateAt(time.UnixMilli(int64(committerDate))),
+		},
+		Description: message,
+		Signature:   signature,
 	}
 
-	if parent != "" {
-		ci.parentHashes = strings.Split(parent, ", ")
+	localBranches, err := getBranchesForHash(queryist, sqlCtx, commitHashStr, true)
+	if err != nil {
+		return nil, fmt.Errorf("error getting branches for hash '%s': %v", commitHashStr, err)
+	}
+	remoteBranches, err := getBranchesForHash(queryist, sqlCtx, commitHashStr, false)
+	if err != nil {
+		return nil, fmt.Errorf("error getting remote branches for hash '%s': %v", commitHashStr, err)
+	}
+	tags, err := getTagsForHash(queryist, sqlCtx, commitHashStr)
+	if err != nil {
+		return nil, fmt.Errorf("error getting tags for hash '%s': %v", commitHashStr, err)
 	}
 
-	return ci, nil
+	return &CommitInfo{
+		commitMeta:        commitMeta,
+		commitHash:        commitHashStr,
+		height:            commitOrder,
+		isHead:            commitHashStr == hashOfHead,
+		parentHashes:      parentHashStrs,
+		localBranchNames:  localBranches,
+		remoteBranchNames: remoteBranches,
+		tagNames:          tags,
+	}, nil
 }
 
 func getBranchesForHash(queryist cli.Queryist, sqlCtx *sql.Context, targetHash string, getLocalBranches bool) ([]string, error) {
@@ -986,7 +1055,7 @@ func execEditor(initialMsg string, suffix string, cliCtx cli.CliContext) (edited
 		backupEd = ed
 	}
 	// try getting Dolt config core.editor
-	editorStr := cliCtx.Config().GetStringOrDefault(config.DoltEditor, backupEd)
+	editorStr := cliCtx.Config().GetStringOrDefault(configpkg.DoltEditor, backupEd)
 
 	cli.ExecuteWithStdioRestored(func() {
 		editedMsg, err = editor.OpenTempEditor(editorStr, initialMsg, suffix)
@@ -1011,4 +1080,23 @@ func (s *Spinner) Tick() {
 }
 func (s *Spinner) Text() string {
 	return SpinnerChars[int(*s)%len(SpinnerChars)]
+}
+
+func (ts *TextSpinner) next() string {
+	now := time.Now()
+	if now.Sub(ts.lastUpdate) > minSpinnerUpdate {
+		ts.seqPos = (ts.seqPos + 1) % len(spinnerSeq)
+		ts.lastUpdate = now
+	}
+
+	return string([]rune{spinnerSeq[ts.seqPos]})
+}
+
+const minSpinnerUpdate = 100 * time.Millisecond
+
+var spinnerSeq = []rune{'/', '-', '\\', '|'}
+
+type TextSpinner struct {
+	seqPos     int
+	lastUpdate time.Time
 }

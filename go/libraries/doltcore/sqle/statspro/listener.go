@@ -81,6 +81,10 @@ func (sc *StatsController) addListener(e listenerEvent) (chan listenerEvent, err
 	}
 	l := listener{target: e, c: make(chan listenerEvent, 1)}
 	sc.listeners = append(sc.listeners, l)
+	if sc.quiescedAwake != nil {
+		close(sc.quiescedAwake)
+		sc.quiescedAwake = nil
+	}
 	return l.c, nil
 }
 
@@ -99,14 +103,14 @@ func (sc *StatsController) Stop() chan struct{} {
 // RefreshFromSysVars reads the environment variables and updates controller
 // parameters. If the queue is not started this will hang.
 func (sc *StatsController) RefreshFromSysVars(ctx *sql.Context) {
-	_, memOnly, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsMemoryOnly)
+	_, memOnly, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsMemoryOnly)
 	sc.SetMemOnly(memOnly.(int8) == 1)
 
-	_, gcEnabled, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsGCEnabled)
+	_, gcEnabled, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsGCEnabled)
 	sc.SetEnableGc(gcEnabled.(int8) == 1)
 
-	typ, jobI, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsJobInterval)
-	_, gcI, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsGCInterval)
+	typ, jobI, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsJobInterval)
+	_, gcI, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsGCInterval)
 
 	jobInterval, _, _ := typ.GetType().Convert(ctx, jobI)
 	gcInterval, _, _ := typ.GetType().Convert(ctx, gcI)
@@ -145,7 +149,7 @@ func (sc *StatsController) Restart(ctx *sql.Context) error {
 }
 
 // Init should only be called once
-func (sc *StatsController) Init(ctx context.Context, pro *sqle.DoltDatabaseProvider, ctxGen ctxFactory, dbs []sql.Database) error {
+func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvider, ctxGen ctxFactory, dbs []sql.Database) error {
 	sc.pro = pro
 
 	ctxGenWrap := func(ctx context.Context) (*sql.Context, error) {
@@ -175,6 +179,7 @@ func (sc *StatsController) Init(ctx context.Context, pro *sqle.DoltDatabaseProvi
 			if i > 0 || sc.memOnly {
 				continue
 			}
+			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
 			// attempt to access previously written stats
 			statsFs, err := fs.WithWorkingDir(dbfactory.DoltStatsDir)
 			if err != nil {
@@ -277,14 +282,7 @@ func (sc *StatsController) Close() {
 		}
 	}
 
-	// If we're using a prolly-backed stats store, it owns a DoltDB with its own filesystem locks.
-	// Close it best-effort on shutdown so embedded callers can reopen without contention.
-	if ps, ok := kv.(*prollyStats); ok && ps != nil && ps.destDb != nil {
-		for _, ddb := range ps.destDb.DoltDatabases() {
-			if ddb != nil {
-				_ = ddb.Close()
-			}
-		}
-	}
-	return
+	// Close the KV's underlying DoltDB (if any) so embedded callers can reopen
+	// without contention on filesystem locks.
+	kv.Close()
 }

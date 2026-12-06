@@ -34,7 +34,7 @@ import (
 var ErrNoData = errors.New("no data")
 var ErrCloneUnsupported = errors.New("clone unsupported")
 
-func Clone(ctx context.Context, srcCS, sinkCS chunks.ChunkStore, getAddrs chunks.GetAddrsCurry, tempTableDir string, eventCh chan<- TableFileEvent) error {
+func Clone(ctx context.Context, srcCS, sinkCS chunks.ChunkStore, getAddrs chunks.InsertAddrsCurry, tempTableDir string, eventCh chan<- TableFileEvent) error {
 	srcTS, srcOK := srcCS.(chunks.TableFileStore)
 
 	if !srcOK {
@@ -95,7 +95,7 @@ func mapTableFiles(tblFiles []chunks.TableFile) ([]string, map[string]chunks.Tab
 
 const concurrentTableFileDownloads = 3
 
-func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chunks.ChunkStore, getAddrs chunks.GetAddrsCurry, tempTableDir string, eventCh chan<- TableFileEvent) error {
+func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chunks.ChunkStore, getAddrs chunks.InsertAddrsCurry, tempTableDir string, eventCh chan<- TableFileEvent) error {
 	sources, err := srcTS.Sources(ctx)
 	if err != nil {
 		return err
@@ -118,6 +118,18 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 	completed := make([]bool, len(desiredFiles))
 
 	report(TableFileEvent{EventType: Listed, TableFiles: tblFiles})
+
+	// Pending handles from WriteTableFile protect written files from
+	// concurrent pruning. They are closed after AddTableFilesToManifest
+	// completes. Indexed in parallel with desiredFiles.
+	pendingHandles := make([]io.Closer, len(desiredFiles))
+	defer func() {
+		for _, c := range pendingHandles {
+			if c != nil {
+				c.Close()
+			}
+		}
+	}()
 
 	download := func(ctx context.Context) error {
 		sem := semaphore.NewWeighted(concurrentTableFileDownloads)
@@ -172,7 +184,7 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 					if err != nil {
 						return err
 					}
-					err = sinkTS.WriteTableFile(ctx, uploadFileID, splitOff, writer.ChunkCount(), writer.GetMD5(), func() (io.ReadCloser, uint64, error) {
+					pending, err := sinkTS.WriteTableFile(ctx, uploadFileID, splitOff, writer.ChunkCount(), writer.GetMD5(), func() (io.ReadCloser, uint64, error) {
 						rdr, err := writer.Reader()
 						if err != nil {
 							return nil, 0, err
@@ -183,6 +195,7 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 						report(TableFileEvent{EventType: DownloadFailed, TableFiles: []chunks.TableFile{tblFile}})
 						return err
 					} else {
+						pendingHandles[i] = pending
 						report(TableFileEvent{EventType: DownloadSuccess, TableFiles: []chunks.TableFile{tblFile}})
 						completed[i] = true
 
@@ -202,7 +215,7 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 					uploadFileID := tblFile.FileID() + tblFile.LocationSuffix()
 					splitOff := tblFile.SplitOffset()
 					numChunks := tblFile.NumChunks()
-					err = sinkTS.WriteTableFile(ctx, uploadFileID, splitOff, numChunks, nil, func() (io.ReadCloser, uint64, error) {
+					pending, err := sinkTS.WriteTableFile(ctx, uploadFileID, splitOff, numChunks, nil, func() (io.ReadCloser, uint64, error) {
 						rd, contentLength, err := tblFile.Open(ctx)
 						if err != nil {
 							return nil, 0, err
@@ -223,6 +236,7 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 						report(TableFileEvent{EventType: DownloadFailed, TableFiles: []chunks.TableFile{tblFile}})
 						return err
 					} else {
+						pendingHandles[i] = pending
 						report(TableFileEvent{EventType: DownloadSuccess, TableFiles: []chunks.TableFile{tblFile}})
 						completed[i] = true
 						return nil
@@ -305,31 +319,31 @@ func clone(ctx context.Context, srcTS, sinkTS chunks.TableFileStore, sinkCS chun
 		return err
 	}
 
-	// AddTableFilesToManifest can set the root chunk if there is a chunk
-	// journal which we downloaded in the clone. If that happened, the
-	// chunk journal is actually more accurate on what the current root is
-	// than the result of |Sources| up above. We choose not to touch
-	// anything in that case.
-	err = sinkCS.Rebase(ctx)
-	if err != nil {
-		return err
-	}
-	sinkRoot, err := sinkCS.Root(ctx)
-	if err != nil {
-		return err
-	}
-	if !sinkRoot.IsEmpty() {
-		return nil
+	// Clone always sets the destination database to the Root we saw in srcDb.Sources.
+	// Because we fetched all table files which appeared in Sources, that's a root
+	// which is guaranteed to be in our destination store.
+	numRetries := 0
+	var last hash.Hash
+	for numRetries < 10 {
+		var success bool
+		success, err = sinkTS.Commit(ctx, root, last)
+		if success && err != nil {
+			panic(fmt.Sprintf("runtime error: successful root update with error: %v", err))
+		}
+		if err != nil {
+			return err
+		}
+		if success {
+			return nil
+		}
+		last, err = sinkCS.Root(ctx)
+		if err != nil {
+			return err
+		}
+		numRetries += 1
 	}
 
-	success, err := sinkTS.Commit(ctx, root, hash.Hash{})
-	if !success && err == nil {
-		return errors.New("root update failure. optimistic lock failed")
-	}
-	if success && err != nil {
-		panic(fmt.Sprintf("runtime error: successful root update with error: %v", err))
-	}
-	return err
+	return errors.New("clone left in indeterminate state: unexpected concurrent writes against the destination store prevented clone from setting the root of the database to be the same as source's root")
 }
 
 func convertJournalToTableFile(ctx context.Context, readCloser io.ReadCloser, off int64, tmpDir string) (*nbs.ArchiveStreamWriter, string, error) {

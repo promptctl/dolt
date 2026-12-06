@@ -25,6 +25,7 @@ import (
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
+	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -88,6 +89,9 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 	}
 
 	dSess := dsess.DSessFromSess(ctx.Session)
+	if deletedErr, ok := deletedHeadBranch(ctx, dSess, currentDbName); ok {
+		return checkoutFromDeletedBranch(ctx, dSess, deletedErr, newBranch, apr)
+	}
 	dbData, ok := dSess.GetDbData(ctx, currentDbName)
 	if !ok {
 		return 1, "", fmt.Errorf("Could not load database %s", currentDbName)
@@ -104,13 +108,18 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 
 	updateHead := apr.Contains(cli.MoveFlag)
 
+	if apr.ContainsAll(cli.OverwriteIgnoreFlag, cli.NoOverwriteIgnoreFlag) {
+		return 1, "", fmt.Errorf("error: --%s and --%s are mutually exclusive", cli.OverwriteIgnoreFlag, cli.NoOverwriteIgnoreFlag)
+	}
+	overwriteIgnore := !apr.Contains(cli.NoOverwriteIgnoreFlag)
+
 	var rsc doltdb.ReplicationStatusController
 	// If we're switching branches, then we need to clear any Doltgres session objects since they're temporary
-	dSess.DoltgresSessObj = nil
+	dSess.ClearDoltgresSessionCache()
 
 	// Checking out new branch.
 	if branchOrTrack {
-		newBranch, upstream, err := checkoutNewBranch(ctx, currentDbName, dbData, apr, &rsc, updateHead)
+		newBranch, upstream, err := checkoutNewBranch(ctx, currentDbName, dbData, apr, &rsc, updateHead, overwriteIgnore)
 		if err != nil {
 			return 1, "", err
 		} else {
@@ -171,14 +180,14 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 		// dolt checkout <ref> --: disambiguates a tracking branch when it shares a name with local table(s).
 		if apr.NArg() == 1 { // assume some <ref> specified because dashDashPos is 1
 			if localRefExists {
-				err = checkoutExistingBranchWithWorkingSetFallback(ctx, currentDbName, firstArg, apr, dSess, &rsc)
+				err = checkoutExistingBranchWithWorkingSetFallback(ctx, currentDbName, firstArg, apr, dSess, &rsc, overwriteIgnore)
 				if err != nil {
 					return 1, "", err
 				}
 				return 0, generateSuccessMessage(firstArg, ""), nil
 			}
 
-			upstream, err := checkoutRemoteBranch(ctx, dSess, currentDbName, dbData, firstArg, apr, &rsc)
+			upstream, err := checkoutRemoteBranch(ctx, dSess, currentDbName, dbData, firstArg, apr, &rsc, overwriteIgnore)
 			if err != nil {
 				return 1, "", err
 			}
@@ -214,7 +223,7 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 
 	// git prioritizes local and remote refs over tables
 	if localRefExists {
-		err = checkoutExistingBranchWithWorkingSetFallback(ctx, currentDbName, firstArg, apr, dSess, &rsc)
+		err = checkoutExistingBranchWithWorkingSetFallback(ctx, currentDbName, firstArg, apr, dSess, &rsc, overwriteIgnore)
 		if err != nil {
 			return 1, "", err
 		}
@@ -222,7 +231,7 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 	}
 
 	if validRemoteRefExists {
-		upstream, err := checkoutRemoteBranch(ctx, dSess, currentDbName, dbData, firstArg, apr, &rsc)
+		upstream, err := checkoutRemoteBranch(ctx, dSess, currentDbName, dbData, firstArg, apr, &rsc, overwriteIgnore)
 		if err != nil {
 			return 1, "", err
 		}
@@ -329,6 +338,7 @@ func checkoutRemoteBranch(
 	branchName string,
 	apr *argparser.ArgParseResults,
 	rsc *doltdb.ReplicationStatusController,
+	overwriteIgnore bool,
 ) (upstream string, err error) {
 	remoteRefs, err := actions.GetRemoteBranchRef(ctx, dbData.Ddb, branchName)
 	if err != nil {
@@ -339,7 +349,10 @@ func checkoutRemoteBranch(
 		return "", fmt.Errorf("error: could not find %s", branchName)
 	} else if len(remoteRefs) == 1 {
 		remoteRef := remoteRefs[0]
-		err = actions.CreateBranchWithStartPt(ctx, dbData, branchName, remoteRef.String(), false, rsc)
+		if err = checkCanCreateBranch(ctx, branchName, false); err != nil {
+			return "", err
+		}
+		err = createBranch(ctx, dbName, dbData, branchName, remoteRef.String(), false, rsc)
 		if err != nil {
 			return "", err
 		}
@@ -352,7 +365,7 @@ func checkoutRemoteBranch(
 			return "", err
 		}
 
-		err = checkoutExistingBranch(ctx, dbName, branchName, apr)
+		err = checkoutExistingBranch(ctx, dbName, branchName, apr, overwriteIgnore)
 		if err != nil {
 			return "", err
 		}
@@ -401,6 +414,7 @@ func checkoutNewBranch(
 	apr *argparser.ArgParseResults,
 	rsc *doltdb.ReplicationStatusController,
 	isMove bool,
+	overwriteIgnore bool,
 ) (newBranchName string, remoteAndBranch string, err error) {
 	var remoteName, remoteBranchName string
 	var startPt = "head"
@@ -438,7 +452,10 @@ func checkoutNewBranch(
 		newBranchName = optionBBranch
 	}
 
-	err = actions.CreateBranchWithStartPt(ctx, dbData, newBranchName, startPt, createBranchForcibly, rsc)
+	if err = checkCanCreateBranch(ctx, newBranchName, createBranchForcibly); err != nil {
+		return "", "", err
+	}
+	err = createBranch(ctx, dbName, dbData, newBranchName, startPt, createBranchForcibly, rsc)
 	if err != nil {
 		return "", "", err
 	}
@@ -459,9 +476,17 @@ func checkoutNewBranch(
 		}
 	}
 
+	// Capture current roots before commitTransaction, which starts a new transaction and
+	// resets session state, causing GetRoots to return false afterwards.
+	sess := dsess.DSessFromSess(ctx.Session)
+	var currentRoots doltdb.Roots
+	var hasCurrentRoots bool
+	if !overwriteIgnore && !isMove {
+		currentRoots, hasCurrentRoots = sess.GetRoots(ctx, dbName)
+	}
+
 	// We need to commit the transaction here or else the branch we just created isn't visible to the current transaction,
 	// and we are about to switch to it. So set the new branch head for the new transaction, then commit this one
-	sess := dsess.DSessFromSess(ctx.Session)
 	err = commitTransaction(ctx, sess, rsc)
 	if err != nil {
 		return "", "", err
@@ -472,18 +497,30 @@ func checkoutNewBranch(
 	}
 
 	if isMove {
-		return newBranchName, remoteAndBranch, doGlobalCheckout(ctx, newBranchName, apr.Contains(cli.ForceFlag), true)
-	} else {
+		return newBranchName, remoteAndBranch, doGlobalCheckout(ctx, newBranchName, apr.Contains(cli.ForceFlag), true, overwriteIgnore)
+	}
 
-		wsRef, err := ref.WorkingSetRefForHead(ref.NewBranchRef(newBranchName))
-		if err != nil {
-			return "", "", err
+	if !overwriteIgnore && hasCurrentRoots {
+		ddb, ok := sess.GetDoltDB(ctx, dbName)
+		if ok {
+			branchHead, err := actions.BranchHeadRoot(ctx, ddb, newBranchName)
+			if err != nil {
+				return "", "", err
+			}
+			if err := actions.CheckOverwrittenIgnoredTables(ctx, currentRoots, branchHead, overwriteIgnore); err != nil {
+				return "", "", err
+			}
 		}
+	}
 
-		err = sess.SwitchWorkingSet(ctx, dbName, wsRef)
-		if err != nil {
-			return "", "", err
-		}
+	wsRef, err := ref.WorkingSetRefForHead(ref.NewBranchRef(newBranchName))
+	if err != nil {
+		return "", "", err
+	}
+
+	err = sess.SwitchWorkingSet(ctx, dbName, wsRef)
+	if err != nil {
+		return "", "", err
 	}
 
 	return newBranchName, remoteAndBranch, nil
@@ -497,6 +534,7 @@ func checkoutExistingBranch(
 	dbName string,
 	branchName string,
 	apr *argparser.ArgParseResults,
+	overwriteIgnore bool,
 ) error {
 	wsRef, err := ref.WorkingSetRefForHead(ref.NewBranchRef(branchName))
 	if err != nil {
@@ -510,7 +548,7 @@ func checkoutExistingBranch(
 	dSess := dsess.DSessFromSess(ctx.Session)
 
 	if apr.Contains(cli.MoveFlag) {
-		return doGlobalCheckout(ctx, branchName, apr.Contains(cli.ForceFlag), false)
+		return doGlobalCheckout(ctx, branchName, apr.Contains(cli.ForceFlag), false, overwriteIgnore)
 	} else {
 		// Ensure that the working set is available
 		ddb, ok := dSess.GetDoltDB(ctx, dbName)
@@ -521,6 +559,18 @@ func checkoutExistingBranch(
 			return err
 		}
 
+		if !overwriteIgnore {
+			if currentRoots, hasRoots := dSess.GetRoots(ctx, dbName); hasRoots {
+				branchHead, err := actions.BranchHeadRoot(ctx, ddb, branchName)
+				if err != nil {
+					return err
+				}
+				if err := actions.CheckOverwrittenIgnoredTables(ctx, currentRoots, branchHead, overwriteIgnore); err != nil {
+					return err
+				}
+			}
+		}
+
 		err = dSess.SwitchWorkingSet(ctx, dbName, wsRef)
 		if err != nil {
 			return err
@@ -528,6 +578,58 @@ func checkoutExistingBranch(
 	}
 
 	return nil
+}
+
+// deletedHeadBranch returns the error for the database |dbName| if the branch this session is on in it was deleted.
+// Resolving the database fails then, but a transaction that already loaded the branch can still look it up.
+func deletedHeadBranch(ctx *sql.Context, dSess *dsess.DoltSession, dbName string) (dsess.HeadBranchNotFoundError, bool) {
+	var deletedErr dsess.HeadBranchNotFoundError
+	if _, _, err := dSess.Provider().SessionDatabase(ctx, dbName); errors.As(err, &deletedErr) {
+		return deletedErr, true
+	}
+	_, _, err := dSess.LookupDbState(ctx, dbName)
+	return deletedErr, errors.As(err, &deletedErr)
+}
+
+// checkoutFromDeletedBranch checks out an existing branch for a session whose branch, described by |deletedErr|, was
+// deleted. That branch has no working set to carry over or check against, so this only switches.
+func checkoutFromDeletedBranch(
+	ctx *sql.Context,
+	dSess *dsess.DoltSession,
+	deletedErr dsess.HeadBranchNotFoundError,
+	newBranch string,
+	apr *argparser.ArgParseResults,
+) (int, string, error) {
+	if newBranch != "" || apr.Contains(cli.TrackFlag) || apr.Contains(cli.MoveFlag) || apr.NArg() != 1 {
+		return 1, "", fmt.Errorf("%w; only an existing branch can be checked out until then", deletedErr)
+	}
+	db, ok := dSess.Provider().BaseDatabase(ctx, deletedErr.DbName)
+	if !ok {
+		return 1, "", sql.ErrDatabaseNotFound.New(deletedErr.DbName)
+	}
+	ddb := db.DbData().Ddb
+	branchName, ok, err := ddb.HasBranch(ctx, apr.Arg(0))
+	if err != nil {
+		return 1, "", err
+	}
+	if !ok {
+		return 1, "", fmt.Errorf("%w: %s", doltdb.ErrBranchNotFound, apr.Arg(0))
+	}
+	wsRef, err := ref.WorkingSetRefForHead(ref.NewBranchRef(branchName))
+	if err != nil {
+		return 1, "", err
+	}
+	if _, err = ddb.ResolveWorkingSet(ctx, wsRef); err != nil {
+		return 1, "", err
+	}
+	// Load the database into the session through the branch, since a session still on the default branch hasn't yet
+	if _, _, err = dSess.LookupDbState(ctx, doltdb.RevisionDbName(deletedErr.DbName, branchName)); err != nil {
+		return 1, "", err
+	}
+	if err = dSess.SwitchWorkingSet(ctx, deletedErr.DbName, wsRef); err != nil {
+		return 1, "", err
+	}
+	return 0, generateSuccessMessage(branchName, ""), nil
 }
 
 // checkoutExistingBranchWithWorkingSetFallback checks out an existing branch, and if the working set does not exist,
@@ -540,13 +642,14 @@ func checkoutExistingBranchWithWorkingSetFallback(
 	apr *argparser.ArgParseResults,
 	dSess *dsess.DoltSession,
 	rsc *doltdb.ReplicationStatusController,
+	overwriteIgnore bool,
 ) error {
 	dbData, ok := dSess.GetDbData(ctx, dbName)
 	if !ok {
 		return fmt.Errorf("could not load database %s", dbName)
 	}
 
-	err := checkoutExistingBranch(ctx, dbName, branchName, apr)
+	err := checkoutExistingBranch(ctx, dbName, branchName, apr, overwriteIgnore)
 	if errors.Is(err, doltdb.ErrWorkingSetNotFound) {
 		// If there is a branch but there is no working set,
 		// somehow the local branch ref was created without a
@@ -571,7 +674,7 @@ func checkoutExistingBranchWithWorkingSetFallback(
 			return err
 		}
 
-		err = checkoutExistingBranch(ctx, dbName, branchName, apr)
+		err = checkoutExistingBranch(ctx, dbName, branchName, apr, overwriteIgnore)
 		if err != nil {
 			return err
 		}
@@ -591,6 +694,9 @@ func checkoutTablesFromCommit(
 	tables []string,
 	rsc *doltdb.ReplicationStatusController,
 ) error {
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+		return err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	dbData, ok := dSess.GetDbData(ctx, databaseName)
 	if !ok {
@@ -632,7 +738,9 @@ func checkoutTablesFromCommit(
 
 	var tableNames []doltdb.TableName
 	if len(tables) == 1 && tables[0] == "." {
-		tableNames, err = doltdb.UnionTableNames(ctx, ws.WorkingRoot())
+		// Only include tables present in HEAD or the index. Tables that exist only
+		// in the working set are left untouched.
+		tableNames, err = doltdb.UnionTableNames(ctx, headRoot, ws.StagedRoot())
 		if err != nil {
 			return err
 		}
@@ -645,25 +753,31 @@ func checkoutTablesFromCommit(
 				return err
 			}
 			if !tableExistsInHead {
-				return fmt.Errorf("tablespec '%s' did not match any table(s) known to dolt", table) // commitref not mentioned in git
+				return fmt.Errorf("tablespec '%s' did not match any table(s) known to dolt", table)
 			}
 			tableNames[i] = name
 		}
 	}
 
-	newRoot, err := actions.MoveTablesBetweenRoots(ctx, tableNames, headRoot, ws.WorkingRoot())
+	// Apply the table change to working and staged roots independently so that tables
+	// which exist only in the working root (absent from the index) are not added to the index.
+	newWorkingRoot, err := actions.MoveTablesBetweenRoots(ctx, tableNames, headRoot, ws.WorkingRoot())
+	if err != nil {
+		return err
+	}
+	newStagedRoot, err := actions.MoveTablesBetweenRoots(ctx, tableNames, headRoot, ws.StagedRoot())
 	if err != nil {
 		return err
 	}
 
 	dsess.WaitForReplicationController(ctx, *rsc)
-	return dSess.SetWorkingSet(ctx, databaseName, ws.WithStagedRoot(newRoot).WithWorkingRoot(newRoot))
+	return dSess.SetWorkingSet(ctx, databaseName, ws.WithWorkingRoot(newWorkingRoot).WithStagedRoot(newStagedRoot))
 }
 
 // doGlobalCheckout implements the behavior of the `dolt checkout` command line, moving the working set into
 // the new branch and persisting the checked-out branch into future sessions
-func doGlobalCheckout(ctx *sql.Context, branchName string, isForce bool, isNewBranch bool) error {
-	err := MoveWorkingSetToBranch(ctx, branchName, isForce, isNewBranch)
+func doGlobalCheckout(ctx *sql.Context, branchName string, isForce bool, isNewBranch bool, overwriteIgnore bool) error {
+	err := MoveWorkingSetToBranch(ctx, branchName, isForce, isNewBranch, overwriteIgnore)
 	if err != nil && err != doltdb.ErrAlreadyOnBranch {
 		return err
 	}
@@ -672,15 +786,20 @@ func doGlobalCheckout(ctx *sql.Context, branchName string, isForce bool, isNewBr
 }
 
 // checkoutTablesFromHead checks out the tables named from the current head and overwrites those tables in the
-// working root. The working root is then set as the new staged root. Necessary since tables may exist outside
-// of HEAD commit
+// working root. The working root is then set as the new staged root so that the checked-out tables are not
+// shown as pending staged changes. This is necessary because tables may exist outside of the HEAD commit.
 func checkoutTablesFromHead(ctx *sql.Context, roots doltdb.Roots, name string, tables []string) error {
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+		return err
+	}
 	var tableNames []doltdb.TableName
 	var warningMsg strings.Builder
 	var err error
 
 	if len(tables) == 1 && tables[0] == "." {
-		tableNames, err = doltdb.UnionTableNames(ctx, roots.Working)
+		// Only include tables present in HEAD or the index. Tables that exist only
+		// in the working set are left untouched.
+		tableNames, err = doltdb.UnionTableNames(ctx, roots.Head, roots.Staged)
 		if err != nil {
 			return err
 		}

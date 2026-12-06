@@ -30,6 +30,7 @@ import (
 // It's good enough for now, and it keeps us from checking in certificates or
 // JWT which will expire at some point in the future.
 func TestMain(m *testing.M) {
+	os.Setenv("DOLT_GC_SCHEDULER", "NONE")
 	old := os.Getenv("TESTGENDIR")
 	defer func() {
 		os.Setenv("TESTGENDIR", old)
@@ -58,7 +59,7 @@ func InitGlobalDynamicPorts() {
 	// tests use at most 6 ports, so this may run out of ports if
 	// we have more than ~40 concurrent processes.
 	for i := 0; i < 256; i++ {
-		GlobalPorts.available = append(GlobalPorts.available, 3306 + i)
+		GlobalPorts.available = append(GlobalPorts.available, 3306+i)
 	}
 }
 
@@ -112,4 +113,59 @@ func TestTLS(t *testing.T) {
 func TestClusterReadOnly(t *testing.T) {
 	t.Parallel()
 	RunTestsFile(t, "tests/sql-server-cluster-read-only.yaml")
+}
+
+func TestLargeTextReplication(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-text-replication.yaml")
+}
+
+func TestLargeBlobReplication(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-blob-replication.yaml")
+}
+
+func TestLargeJSONReplication(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-json-replication.yaml")
+}
+
+func TestLargeMultiColumnReplication(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-multi-column-replication.yaml")
+}
+
+func TestLargeValuesGC(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-values-gc.yaml")
+}
+
+func TestTypeDiversityCluster(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-type-diversity.yaml")
+}
+
+func TestWideIntTable(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-wide-int-table.yaml")
+}
+
+func TestWideVarcharTable(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-wide-varchar-table.yaml")
+}
+
+func TestWideTextTable(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-wide-text-table.yaml")
+}
+
+func TestLargeValuesFailover(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-large-values-failover.yaml")
+}
+
+func TestWideTableFailover(t *testing.T) {
+	t.Parallel()
+	RunTestsFile(t, "tests/sql-server-wide-table-failover.yaml")
 }

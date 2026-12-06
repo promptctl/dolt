@@ -24,6 +24,7 @@ package nbs
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"io"
 	"os"
 	"testing"
@@ -40,14 +41,14 @@ import (
 )
 
 var testMDChunks = []chunks.Chunk{
-	mustChunk(types.EncodeValue(types.String("Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("and nothing particular to interest me on shore, I thought I would sail about a little and see the watery "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("part of the world. It is a way I have of driving off the spleen and regulating the "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("a strong moral principle to prevent me from deliberately stepping into the street, and methodically "), types.Format_Default)),
-	mustChunk(types.EncodeValue(types.String("knocking people’s hats off—then, I account it high time to get to sea as soon as I can."), types.Format_Default)),
+	mustChunk(types.EncodeValue(types.String("Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("and nothing particular to interest me on shore, I thought I would sail about a little and see the watery "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("part of the world. It is a way I have of driving off the spleen and regulating the "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("a strong moral principle to prevent me from deliberately stepping into the street, and methodically "), types.Format_DOLT)),
+	mustChunk(types.EncodeValue(types.String("knocking people’s hats off—then, I account it high time to get to sea as soon as I can."), types.Format_DOLT)),
 }
 
 var testMDChunksSize uint64
@@ -319,9 +320,9 @@ func (crg chunkReaderGroup) getManyCompressed(ctx context.Context, eg *errgroup.
 	return true, gcBehavior_Continue, nil
 }
 
-func (crg chunkReaderGroup) count() (count uint32, err error) {
+func (crg chunkReaderGroup) count() (count uint32) {
 	for _, haver := range crg {
-		count += mustUint32(haver.count())
+		count += haver.count()
 	}
 	return
 }
@@ -342,4 +343,45 @@ func (crg chunkReaderGroup) close() error {
 		}
 	}
 	return firstErr
+}
+
+func TestMemTableWriteArchive(t *testing.T) {
+	ctx := context.Background()
+	// Incompressible chunks of varied sizes, so each compresses to near
+	// snappy.MaxEncodedLen of its own size and the reused scratch buffer is
+	// written at many lengths. The sizes are distinct so that no two random
+	// chunks can be equal.
+	sizes := []int{1, 7, 64, 4096, 2, 65536, 300, 3}
+	mt := newMemTable(1 << 20)
+	var data [][]byte
+	for _, sz := range sizes {
+		c := make([]byte, sz)
+		_, err := io.ReadFull(rand.Reader, c)
+		require.NoError(t, err)
+		require.Equal(t, chunkAdded, mt.addChunk(computeAddr(c), c))
+		data = append(data, c)
+	}
+	// A compressible chunk.
+	compressible := bytes.Repeat([]byte("dolt"), 1024)
+	require.Equal(t, chunkAdded, mt.addChunk(computeAddr(compressible), compressible))
+	data = append(data, compressible)
+
+	// The haver already has the first chunk.
+	had := newMemTable(testMemTableSize)
+	had.addChunk(computeAddr(data[0]), data[0])
+
+	name, archive, chunkCount, gcb, err := mt.writeArchive(had, nil, &Stats{})
+	require.NoError(t, err)
+	require.Equal(t, gcBehavior_Continue, gcb)
+	require.Equal(t, uint32(len(data)-1), chunkCount)
+
+	ar, err := newArchiveReader(ctx, tableReaderAtFromBytes(archive), name, uint64(len(archive)), NewUnlimitedMemQuotaProvider(), openOpts{deepValidate: true}, &Stats{})
+	require.NoError(t, err)
+	defer ar.close()
+	assert.False(t, ar.has(computeAddr(data[0])))
+	for _, c := range data[1:] {
+		got, err := ar.get(ctx, computeAddr(c), &Stats{})
+		require.NoError(t, err)
+		assert.Equal(t, c, got)
+	}
 }

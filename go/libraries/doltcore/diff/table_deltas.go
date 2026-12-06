@@ -26,8 +26,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/utils/set"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/prolly/tree"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 type TableDiffType int
@@ -68,10 +66,6 @@ type TableDelta struct {
 	ToTable          *doltdb.Table
 	FromRootObject   doltdb.RootObject
 	ToRootObject     doltdb.RootObject
-	FromNodeStore    tree.NodeStore
-	ToNodeStore      tree.NodeStore
-	FromVRW          types.ValueReadWriter
-	ToVRW            types.ValueReadWriter
 	FromSch          schema.Schema
 	ToSch            schema.Schema
 	FromFks          []doltdb.ForeignKey
@@ -142,18 +136,19 @@ func GetStagedUnstagedTableDeltas(ctx context.Context, roots doltdb.Roots) (stag
 // GetTableDeltas returns a slice of TableDelta objects for each table that changed between fromRoot and toRoot.
 // It matches tables across roots by finding Schemas with Column tags in common.
 func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (deltas []TableDelta, err error) {
-	fromVRW := fromRoot.VRW()
-	fromNS := fromRoot.NodeStore()
-	toVRW := toRoot.VRW()
-	toNS := toRoot.NodeStore()
+	// GetForeignKeyCollection returns a copy of the collection on every call, so read it once per root.
+	fromFkc, err := fromRoot.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	toFkc, err := toRoot.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	fromDeltas := make([]TableDelta, 0)
 	err = fromRoot.IterTables(ctx, func(name doltdb.TableName, tbl *doltdb.Table, sch schema.Schema) (stop bool, err error) {
-		c, err := fromRoot.GetForeignKeyCollection(ctx)
-		if err != nil {
-			return true, err
-		}
-		fks, _ := c.KeysForTable(name)
+		fks, _ := fromFkc.KeysForTable(name)
 		parentSchs, err := getFkParentSchs(ctx, fromRoot, fks...)
 		if err != nil {
 			return false, err
@@ -165,10 +160,6 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 			FromSch:          sch,
 			FromFks:          fks,
 			FromFksParentSch: parentSchs,
-			FromVRW:          fromVRW,
-			FromNodeStore:    fromNS,
-			ToVRW:            toVRW,
-			ToNodeStore:      toNS,
 		})
 		return
 	})
@@ -180,10 +171,6 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 			FromName:       name,
 			FromRootObject: tbl,
 			FromSch:        schema.EmptySchema,
-			FromVRW:        fromVRW,
-			FromNodeStore:  fromNS,
-			ToVRW:          toVRW,
-			ToNodeStore:    toNS,
 		})
 		return
 	})
@@ -193,12 +180,7 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 
 	toDeltas := make([]TableDelta, 0)
 	err = toRoot.IterTables(ctx, func(name doltdb.TableName, tbl *doltdb.Table, sch schema.Schema) (stop bool, err error) {
-		c, err := toRoot.GetForeignKeyCollection(ctx)
-		if err != nil {
-			return true, err
-		}
-
-		fks, _ := c.KeysForTable(name)
+		fks, _ := toFkc.KeysForTable(name)
 		parentSchs, err := getFkParentSchs(ctx, toRoot, fks...)
 		if err != nil {
 			return false, err
@@ -210,10 +192,6 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 			ToSch:          sch,
 			ToFks:          fks,
 			ToFksParentSch: parentSchs,
-			FromVRW:        fromVRW,
-			FromNodeStore:  fromNS,
-			ToVRW:          toVRW,
-			ToNodeStore:    toNS,
 		})
 		return
 	})
@@ -222,13 +200,9 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 	}
 	err = toRoot.IterRootObjects(ctx, func(name doltdb.TableName, tbl doltdb.RootObject) (stop bool, err error) {
 		toDeltas = append(toDeltas, TableDelta{
-			ToName:        name,
-			ToRootObject:  tbl,
-			ToSch:         schema.EmptySchema,
-			FromVRW:       fromVRW,
-			FromNodeStore: fromNS,
-			ToVRW:         toVRW,
-			ToNodeStore:   toNS,
+			ToName:       name,
+			ToRootObject: tbl,
+			ToSch:        schema.EmptySchema,
 		})
 		return
 	})
@@ -470,17 +444,11 @@ func (td TableDelta) HasSchemaChanged(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	fromAutoInc, err := td.FromTable.GetAutoIncrementValue(ctx)
+	aiChanged, err := td.hasAutoIncrementChanged(ctx)
 	if err != nil {
 		return false, err
 	}
-
-	toAutoInc, err := td.ToTable.GetAutoIncrementValue(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	if fromAutoInc != toAutoInc {
+	if aiChanged {
 		return true, nil
 	}
 
@@ -495,6 +463,18 @@ func (td TableDelta) HasSchemaChanged(ctx context.Context) (bool, error) {
 	}
 
 	return !fromSchemaHash.Equal(toSchemaHash), nil
+}
+
+func (td TableDelta) hasAutoIncrementChanged(ctx context.Context) (bool, error) {
+	fromAutoInc, err := td.FromTable.GetAutoIncrementValue(ctx)
+	if err != nil {
+		return false, err
+	}
+	toAutoInc, err := td.ToTable.GetAutoIncrementValue(ctx)
+	if err != nil {
+		return false, err
+	}
+	return fromAutoInc != toAutoInc, nil
 }
 
 func (td TableDelta) HasChangesIgnoringColumnTags(ctx context.Context) (bool, error) {
@@ -523,6 +503,14 @@ func (td TableDelta) HasChangesIgnoringColumnTags(ctx context.Context) (bool, er
 			return false, err
 		}
 		if !fromRowDataHash.Equal(toRowDataHash) {
+			return true, nil
+		}
+
+		aiChanged, err := td.hasAutoIncrementChanged(ctx)
+		if err != nil {
+			return false, err
+		}
+		if aiChanged {
 			return true, nil
 		}
 
@@ -594,7 +582,7 @@ func (td TableDelta) HasDataChanged(ctx context.Context) (bool, error) {
 }
 
 func (td TableDelta) HasPrimaryKeySetChanged() bool {
-	return !schema.ArePrimaryKeySetsDiffable(td.FromSch, td.ToSch)
+	return schema.ComparePrimaryKeys(td.FromSch, td.ToSch) != schema.PrimaryKeysSameTags
 }
 
 func (td TableDelta) HasChanges() (bool, error) {

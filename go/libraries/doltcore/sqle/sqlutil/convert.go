@@ -27,18 +27,15 @@ import (
 )
 
 // TODO: Many callers only care about field names and types, not the table or db names.
-// Those callers may be passing in "" for these values, or may be passing in incorrect values
-// that are currently unused.
-func FromDoltSchema(dbName, tableName string, sch schema.Schema) (sql.PrimaryKeySchema, error) {
+//
+//	Those callers may be passing in "" for these values, or may be passing in incorrect values
+//	that are currently unused.
+func FromDoltSchema(ctx context.Context, dbName, tableName string, sch schema.Schema) (sql.PrimaryKeySchema, error) {
 	cols := make(sql.Schema, sch.GetAllCols().Size())
 
 	var i int
 	_ = sch.GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
 		sqlType := col.TypeInfo.ToSqlType()
-		var extra string
-		if col.AutoIncrement {
-			extra = "auto_increment"
-		}
 
 		var deflt, generated, onUpdate *sql.ColumnDefaultValue
 		if col.Default != "" {
@@ -48,7 +45,13 @@ func FromDoltSchema(dbName, tableName string, sch schema.Schema) (sql.PrimaryKey
 			generated = sql.NewUnresolvedColumnDefaultValue(col.Generated)
 		}
 		if col.OnUpdate != "" {
-			onUpdate = sql.NewUnresolvedColumnDefaultValue(col.OnUpdate)
+			// OnUpdate values are always stored unparenthesized
+			// (e.g. CURRENT_TIMESTAMP(3)). Marking Literal avoids
+			// wrapping in parentheses during formatting.
+			onUpdate = &sql.ColumnDefaultValue{
+				Expr:    &sql.UnresolvedColumnDefault{ExprString: col.OnUpdate},
+				Literal: true,
+			}
 		}
 
 		cols[i] = &sql.Column{
@@ -64,7 +67,8 @@ func FromDoltSchema(dbName, tableName string, sch schema.Schema) (sql.PrimaryKey
 			AutoIncrement:  col.AutoIncrement,
 			Comment:        col.Comment,
 			Virtual:        col.Virtual,
-			Extra:          extra,
+			Hidden:         col.Hidden,
+			HiddenSystem:   col.SystemHidden,
 		}
 		i++
 		return false, nil
@@ -148,7 +152,7 @@ func ToDoltCol(tag uint64, col *sql.Column) (schema.Column, error) {
 	var defaultVal, generatedVal, onUpdateVal string
 	if col.Default != nil {
 		defaultVal = col.Default.String()
-	} else {
+	} else if col.Generated != nil {
 		generatedVal = col.Generated.String()
 	}
 
@@ -169,6 +173,8 @@ func ToDoltCol(tag uint64, col *sql.Column) (schema.Column, error) {
 		AutoIncrement: col.AutoIncrement,
 		Comment:       col.Comment,
 		Constraints:   constraints,
+		Hidden:        col.Hidden,
+		SystemHidden:  col.HiddenSystem,
 	}
 
 	err = schema.ValidateColumn(c)
@@ -196,6 +202,8 @@ func ToForeignKeyConstraint(fk doltdb.ForeignKey, dbName string, childSch, paren
 		OnUpdate:       ToReferentialAction(fk.OnUpdate),
 		OnDelete:       ToReferentialAction(fk.OnDelete),
 		IsResolved:     fk.IsResolved(),
+		IsNotValid:     fk.IsNotValid,
+		MatchType:      sql.ForeignKeyMatchType(fk.MatchType),
 	}
 
 	for i, tag := range fk.TableColumns {

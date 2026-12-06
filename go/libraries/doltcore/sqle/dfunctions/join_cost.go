@@ -20,6 +20,7 @@ import (
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/planbuilder"
 	"github.com/dolthub/go-mysql-server/sql/types"
@@ -37,7 +38,7 @@ var _ sql.FunctionExpression = (*JoinCost)(nil)
 var _ sql.CollationCoercible = (*JoinCost)(nil)
 
 // NewJoinCost returns a new JoinCost expression.
-func NewJoinCost(e sql.Expression) sql.Expression {
+func NewJoinCost(ctx *sql.Context, e sql.Expression) sql.Expression {
 	return &JoinCost{q: e}
 }
 
@@ -52,7 +53,7 @@ func (c *JoinCost) Description() string {
 }
 
 // Type implements the Expression interface.
-func (c *JoinCost) Type() sql.Type { return types.LongText }
+func (c *JoinCost) Type(ctx *sql.Context) sql.Type { return types.LongText }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
 func (*JoinCost) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
@@ -60,7 +61,7 @@ func (*JoinCost) CollationCoercibility(ctx *sql.Context) (collation sql.Collatio
 }
 
 // IsNullable implements the Expression interface.
-func (c *JoinCost) IsNullable() bool {
+func (c *JoinCost) IsNullable(ctx *sql.Context) bool {
 	return false
 }
 
@@ -77,7 +78,12 @@ func (c *JoinCost) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.Provider()
-	eng := gms.NewDefault(pro)
+	vars := ctx.EngineVariables()
+	if vars == nil {
+		return nil, fmt.Errorf("dolt_join_cost requires an engine variable owner")
+	}
+	eng := gms.New(analyzer.NewDefault(pro), &gms.Config{EngineVariables: vars})
+	defer eng.Close()
 
 	binder := planbuilder.New(ctx, eng.Analyzer.Catalog, eng.EventScheduler)
 	parsed, _, _, qFlags, err := binder.Parse(q, nil, false)
@@ -111,7 +117,7 @@ func (c *JoinCost) Children() []sql.Expression {
 }
 
 // WithChildren implements the Expression interface.
-func (c *JoinCost) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (c *JoinCost) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 0 {
 		return nil, sql.ErrInvalidChildrenNumber.New(c, len(children), 3)
 	}

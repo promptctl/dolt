@@ -78,13 +78,13 @@ func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue,
 	if td.IsDrop() {
 		ddlStatements = append(ddlStatements, DropTableStmt(formatter, td.FromName.Name))
 	} else if td.IsAdd() {
-		stmt, err := GenerateCreateTableStatement(ctx, td.ToName.Name, td.ToSch, td.ToFks, td.ToFksParentSch)
+		stmt, err := GenerateCreateTableStatement(ctx, td.ToName.Name, td.ToSch, td.ToFks, td.ToFksParentSch, false)
 		if err != nil {
 			return nil, errhand.VerboseErrorFromError(err)
 		}
 		ddlStatements = append(ddlStatements, stmt)
 	} else {
-		stmts, err := generateNonCreateNonDropTableSqlSchemaDiff(formatter, td, toSchemas, fromSch, toSch)
+		stmts, err := generateNonCreateNonDropTableSqlSchemaDiff(ctx, formatter, td, toSchemas, fromSch, toSch)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +96,7 @@ func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue,
 
 // generateNonCreateNonDropTableSqlSchemaDiff returns any schema diff in SQL statements that is NEITHER 'CREATE TABLE' NOR 'DROP TABLE' statements.
 // TODO: schema names
-func generateNonCreateNonDropTableSqlSchemaDiff(formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) ([]string, error) {
+func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) ([]string, error) {
 	if td.IsAdd() || td.IsDrop() {
 		// use add and drop specific methods
 		return nil, nil
@@ -115,10 +115,15 @@ func generateNonCreateNonDropTableSqlSchemaDiff(formatter sql.SchemaFormatter, t
 	colDiffs, unionTags := diff.DiffSchColumns(fromSch, toSch)
 	for _, tag := range unionTags {
 		cd := colDiffs[tag]
+		// SystemHidden columns are the hidden columns Dolt creates internally to back a
+		// functional/expression index, so we don't include them here.
+		if (cd.Old != nil && cd.Old.SystemHidden) || (cd.New != nil && cd.New.SystemHidden) {
+			continue
+		}
 		switch cd.DiffType {
 		case diff.SchDiffNone:
 		case diff.SchDiffAdded:
-			ddlStatements = append(ddlStatements, AlterTableAddColStmt(formatter, td.ToName.Name, GenerateCreateTableColumnDefinition(formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
+			ddlStatements = append(ddlStatements, AlterTableAddColStmt(formatter, td.ToName.Name, GenerateCreateTableColumnDefinition(ctx, formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
 		case diff.SchDiffRemoved:
 			ddlStatements = append(ddlStatements, AlterTableDropColStmt(formatter, td.ToName.Name, cd.Old.Name))
 		case diff.SchDiffModified:
@@ -131,7 +136,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(formatter sql.SchemaFormatter, t
 			}
 			if !cd.Old.TypeInfo.Equals(cd.New.TypeInfo) {
 				ddlStatements = append(ddlStatements, AlterTableModifyColStmt(formatter, td.ToName.Name,
-					GenerateCreateTableColumnDefinition(formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
+					GenerateCreateTableColumnDefinition(ctx, formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
 			}
 		}
 	}
@@ -181,21 +186,28 @@ func generateNonCreateNonDropTableSqlSchemaDiff(formatter sql.SchemaFormatter, t
 		ddlStatements = append(ddlStatements, AlterTableCollateStmt(formatter, td.ToName.Name, fromCollation, toCollation))
 	}
 
+	// Handle adaptive encoding max row size changes
+	toTargetRowSize := toSch.GetTargetRowSize()
+	fromTargetRowSize := fromSch.GetTargetRowSize()
+	if toTargetRowSize != fromTargetRowSize {
+		ddlStatements = append(ddlStatements, fmt.Sprintf("ALTER TABLE %s TARGET_ROW_SIZE=%d;", formatter.QuoteIdentifier(td.ToName.Name), toTargetRowSize))
+	}
+
 	return ddlStatements, nil
 }
 
 // GenerateCreateTableColumnDefinition returns column definition for CREATE TABLE statement with no indentation
-func GenerateCreateTableColumnDefinition(formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
-	colStr := GenerateCreateTableIndentedColumnDefinition(formatter, col, tableCollation)
+func GenerateCreateTableColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
+	colStr := GenerateCreateTableIndentedColumnDefinition(ctx, formatter, col, tableCollation)
 	return strings.TrimPrefix(colStr, "  ")
 }
 
 // GenerateCreateTableIndentedColumnDefinition returns column definition for CREATE TABLE statement with no indentation
-func GenerateCreateTableIndentedColumnDefinition(formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
+func GenerateCreateTableIndentedColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
 	var defaultVal, genVal, onUpdateVal *sql.ColumnDefaultValue
 	if col.Default != "" {
 		// hacky way to determine if column default is an expression
-		if col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
+		if _, isExtended := col.TypeInfo.ToSqlType().(sql.ExtendedType); !isExtended && col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
 			col.Default = fmt.Sprintf("'%s'", col.Default)
 		}
 		defaultVal = sql.NewUnresolvedColumnDefaultValue(col.Default)
@@ -204,10 +216,14 @@ func GenerateCreateTableIndentedColumnDefinition(formatter sql.SchemaFormatter, 
 		genVal = sql.NewUnresolvedColumnDefaultValue(col.Generated)
 	}
 	if col.OnUpdate != "" {
-		onUpdateVal = sql.NewUnresolvedColumnDefaultValue(col.OnUpdate)
+		onUpdateVal = &sql.ColumnDefaultValue{
+			Expr:    &sql.UnresolvedColumnDefault{ExprString: col.OnUpdate},
+			Literal: true,
+		}
 	}
 
 	return formatter.GenerateCreateTableColumnDefinition(
+		ctx,
 		&sql.Column{
 			Name:          col.Name,
 			Type:          col.TypeInfo.ToSqlType(),
@@ -217,19 +233,48 @@ func GenerateCreateTableIndentedColumnDefinition(formatter sql.SchemaFormatter, 
 			Comment:       col.Comment,
 			Generated:     genVal,
 			Virtual:       col.Virtual,
+			Hidden:        col.Hidden,
+			HiddenSystem:  col.SystemHidden,
 			OnUpdate:      onUpdateVal,
 		}, col.Default, col.OnUpdate, tableCollation)
 }
 
-// GenerateCreateTableIndexDefinition returns index definition for CREATE TABLE statement with indentation of 2 spaces
-func GenerateCreateTableIndexDefinition(formatter sql.SchemaFormatter, index schema.Index) (string, bool) {
+// indexColumnDDLExpressions returns the SQL expression to use for each column in |index|'s column list when
+// generating CREATE TABLE / ALTER TABLE DDL. For a normal column, this is just the quoted column name. For the
+// hidden column backing a functional/expression index, the hidden column's name must never be referenced
+// directly in DDL sent to a real MySQL server.
+func indexColumnDDLExpressions(formatter sql.SchemaFormatter, index schema.Index) []string {
+	tags := index.IndexedColumnTags()
+	exprs := make([]string, len(tags))
+	for i, tag := range tags {
+		col, _ := index.GetColumn(tag)
+		if col.SystemHidden && col.Generated != "" {
+			exprs[i] = col.Generated
+		} else {
+			exprs[i] = formatter.QuoteIdentifier(col.Name)
+		}
+		exprs[i] += indexColumnOrderSuffix(index, i)
+	}
+	return exprs
+}
+
+// indexColumnOrderSuffix returns " DESC" when column `i` of `index` is stored in descending order, and "" otherwise.
+func indexColumnOrderSuffix(index schema.Index, i int) string {
+	if orders := index.ColumnOrders(); i < len(orders) && orders[i].Descending {
+		return " DESC"
+	}
+	return ""
+}
+
+// indexColumnNames returns the quoted name of each column in |index|'s column list, unconditionally, including
+// columns backing a functional/expression index.
+func indexColumnNames(formatter sql.SchemaFormatter, index schema.Index) []string {
 	colNames := index.ColumnNames()
 	quotedColNames := make([]string, len(colNames))
-	for i, id := range colNames {
-		quotedColNames[i] = formatter.QuoteIdentifier(id)
+	for i, name := range colNames {
+		quotedColNames[i] = formatter.QuoteIdentifier(name) + indexColumnOrderSuffix(index, i)
 	}
-	return formatter.GenerateCreateTableIndexDefinition(index.IsUnique(), index.IsSpatial(), index.IsFullText(),
-		index.IsVector(), index.Name(), quotedColNames, index.Comment())
+	return quotedColNames
 }
 
 // GenerateCreateTableForeignKeyDefinition returns foreign key definition for CREATE TABLE statement with indentation of 2 spaces
@@ -376,11 +421,7 @@ func AlterTableAddIndexStmt(formatter sql.SchemaFormatter, tableName string, idx
 	b.WriteString(formatter.QuoteIdentifier(tableName))
 	b.WriteString(" ADD INDEX ")
 	b.WriteString(formatter.QuoteIdentifier(idx.Name()))
-	var cols []string
-	for _, cn := range idx.ColumnNames() {
-		cols = append(cols, formatter.QuoteIdentifier(cn))
-	}
-	b.WriteString("(" + strings.Join(cols, ",") + ");")
+	b.WriteString("(" + strings.Join(indexColumnDDLExpressions(formatter, idx), ",") + ");")
 	return b.String()
 }
 
@@ -449,15 +490,21 @@ func AlterTableDropForeignKeyStmt(formatter sql.SchemaFormatter, tableName doltd
 // GenerateCreateTableStatement returns a CREATE TABLE statement for given table. This is a reasonable approximation of
 // `SHOW CREATE TABLE` in the engine, but may have some differences. Callers are advised to use the engine when
 // possible.
-func GenerateCreateTableStatement(ctx *sql.Context, tblName string, sch schema.Schema, fks []doltdb.ForeignKey, fksParentSch map[doltdb.TableName]schema.Schema) (string, error) {
+//
+// |includeSystemHiddenColumns| controls how SystemHidden columns (the hidden columns Dolt creates internally to
+// back a functional/expression index) are rendered. Most callers want false: SystemHidden columns never appear
+// in real DDL output.
+func GenerateCreateTableStatement(ctx *sql.Context, tblName string, sch schema.Schema, fks []doltdb.ForeignKey, fksParentSch map[doltdb.TableName]schema.Schema, includeSystemHiddenColumns bool) (string, error) {
 	formatter := overrides.SchemaFormatterFromContext(ctx)
-	colStmts := make([]string, sch.GetAllCols().Size())
+	colStmts := make([]string, 0, sch.GetAllCols().Size())
 
 	schemaFormatter := overrides.SchemaFormatterFromContext(ctx)
 
-	// Statement creation parts for each column
-	for i, col := range sch.GetAllCols().GetColumns() {
-		colStmts[i] = GenerateCreateTableIndentedColumnDefinition(formatter, col, sql.CollationID(sch.GetCollation()))
+	for _, col := range sch.GetAllCols().GetColumns() {
+		if col.SystemHidden && !includeSystemHiddenColumns {
+			continue
+		}
+		colStmts = append(colStmts, GenerateCreateTableIndentedColumnDefinition(ctx, formatter, col, sql.CollationID(sch.GetCollation())))
 	}
 
 	primaryKeyCols := sch.GetPKCols().GetColumnNames()
@@ -473,7 +520,14 @@ func GenerateCreateTableStatement(ctx *sql.Context, tblName string, sch schema.S
 			continue
 		}
 
-		definition, shouldInclude := GenerateCreateTableIndexDefinition(formatter, index)
+		var indexCols []string
+		if includeSystemHiddenColumns {
+			indexCols = indexColumnNames(formatter, index)
+		} else {
+			indexCols = indexColumnDDLExpressions(formatter, index)
+		}
+		definition, shouldInclude := formatter.GenerateCreateTableIndexDefinition(index.IsUnique(), index.IsSpatial(),
+			index.IsFullText(), index.IsVector(), index.Name(), indexCols, index.Comment())
 		if shouldInclude {
 			colStmts = append(colStmts, definition)
 		}

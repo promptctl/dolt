@@ -21,9 +21,10 @@ import (
 )
 
 func TestGitRemoteDialerCarriesTheCacheBaseNamedForItsRoot(t *testing.T) {
-	p := (&DoltDatabaseProvider{}).WithGitCacheBaseFor(func(root string) string { return "/short/" + root })
+	p := &DoltDatabaseProvider{}
+	p.SetGitCacheBaseFor(func(root string) string { return "/short/" + root })
 
-	d := p.gitRemoteDialer("db")
+	d := p.gitRemoteDialer(nil, "db")
 	root, ok := d.GitCacheRoot()
 	require.True(t, ok)
 	require.Equal(t, "db", root)
@@ -33,7 +34,7 @@ func TestGitRemoteDialerCarriesTheCacheBaseNamedForItsRoot(t *testing.T) {
 }
 
 func TestGitRemoteDialerWithoutACacheBaseKeepsTheCacheUnderTheRoot(t *testing.T) {
-	d := (&DoltDatabaseProvider{}).gitRemoteDialer("db")
+	d := (&DoltDatabaseProvider{}).gitRemoteDialer(nil, "db")
 	_, ok := d.GitCacheBase()
 	require.False(t, ok)
 }

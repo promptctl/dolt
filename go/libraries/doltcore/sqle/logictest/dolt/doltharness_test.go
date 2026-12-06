@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -32,8 +33,8 @@ func createTestEnvWithFS(fs filesys.Filesys, workingDir string) *env.DoltEnv {
 	testHomeDirFunc := func() (string, error) { return workingDir, nil }
 	const name = "test mcgibbins"
 	const email = "bigfakeytester@fake.horse"
-	dEnv := env.Load(context.Background(), testHomeDirFunc, fs, doltdb.InMemDoltDB, "test")
-	err := dEnv.InitRepo(context.Background(), types.Format_Default, name, email, env.DefaultInitBranch)
+	dEnv := env.LoadWithoutDB(context.Background(), testHomeDirFunc, fs, doltdb.InMemDoltDB, "test")
+	err := dEnv.InitRepo(context.Background(), types.Format_DOLT, name, email, env.DefaultInitBranch)
 	if err != nil {
 		panic("Failed to initialize environment")
 	}
@@ -99,9 +100,8 @@ func TestDoltHarness(t *testing.T) {
 	}
 
 	fs := filesys.NewInMemFS([]string{}, nil, tmp)
-	ctx := context.Background()
 	dEnv := createTestEnvWithFS(fs, wd)
-	defer dEnv.DoltDB(ctx).Close()
+	defer dEnv.Close()
 
 	// We run this several times in a row to make sure that the same dolt env can be used in multiple setup / teardown
 	// cycles
@@ -109,7 +109,10 @@ func TestDoltHarness(t *testing.T) {
 		t.Run(fmt.Sprintf("dolt harness runner %d", i), func(t *testing.T) {
 			h := &DoltHarness{}
 			err := innerInit(h, dEnv)
-			assert.Equal(t, nil, err)
+			require.NoError(t, err)
+			require.Same(t, h.engine.Variables(), h.sess.EngineVariables())
+			_, _, registered := h.engine.Variables().System.GetGlobal("dolt_show_branch_databases")
+			require.True(t, registered)
 			defer h.Close()
 
 			// setup repo with statements

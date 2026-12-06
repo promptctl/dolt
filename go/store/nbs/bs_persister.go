@@ -18,8 +18,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -83,12 +83,29 @@ func (bsp *blobstorePersister) Persist(ctx context.Context, behavior dherrors.Fa
 		return emptyChunkSource{}, gcBehavior_Continue, err
 	}
 
-	rdr := &bsTableReaderAt{key: name, bs: bsp.bs}
-	src, err := newReaderFromIndexData(ctx, bsp.q, data, address, rdr, bsp.blockSize)
+	src, err := newPersistedBSTableChunkSource(ctx, bsp.bs, bsp.q, data, address, bsp.blockSize)
 	if err != nil {
 		return emptyChunkSource{}, gcBehavior_Continue, err
 	}
 	return src, gcBehavior_Continue, nil
+}
+
+// newPersistedBSTableChunkSource uses the table bytes already available at persist
+// time to spool stores with expensive ranged reads, avoiding a blob readback.
+func newPersistedBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, q MemoryQuotaProvider, data []byte, name hash.Hash, blockSize uint64) (chunkSource, error) {
+	var rdr tableReaderAt = &bsTableReaderAt{key: name.String(), bs: bs}
+	if shouldSpool(bs) {
+		spooled, err := newPersistedSpoolingTableReaderAt(bs, name.String(), data)
+		if err != nil {
+			return nil, err
+		}
+		rdr = spooled
+	}
+	src, err := newReaderFromIndexData(ctx, q, data, name, rdr, blockSize)
+	if err != nil {
+		return nil, errors.Join(err, rdr.Close())
+	}
+	return src, nil
 }
 
 // ConjoinAll implements tablePersister.
@@ -136,9 +153,9 @@ func (bsp *blobstorePersister) ConjoinAll(ctx context.Context, behavior dherrors
 
 	var cs chunkSource
 	if plan.suffix == ArchiveFileSuffix {
-		cs, err = newBSArchiveChunkSource(ctx, bsp.bs, plan.name, bsp.q, stats)
+		cs, err = newBSArchiveChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, openOpts{deepValidate: true}, stats)
 	} else {
-		cs, err = newBSTableChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, stats)
+		cs, err = newBSTableChunkSource(ctx, bsp.bs, plan.name, plan.chunkCount, bsp.q, openOpts{deepValidate: true}, stats)
 	}
 
 	return cs, func() {}, err
@@ -166,10 +183,7 @@ func (bsp *blobstorePersister) getRecordsSubObject(ctx context.Context, cs chunk
 }
 
 func (bsp *blobstorePersister) hotCreateTableRecords(ctx context.Context, cs chunkSource) error {
-	cnt, err := cs.count()
-	if err != nil {
-		return err
-	}
+	cnt := cs.count()
 	off := tableTailOffset(cs.currentSize(), cnt)
 	l := int64(off)
 	rng := blobstore.NewBlobRange(0, l)
@@ -189,7 +203,7 @@ func (bsp *blobstorePersister) hotCreateTableRecords(ctx context.Context, cs chu
 }
 
 func (bsp *blobstorePersister) hotCreateArchiveRecords(ctx context.Context, cs chunkSource) error {
-	arch, ok := cs.(archiveChunkSource)
+	arch, ok := cs.(*archiveChunkSource)
 	if !ok {
 		return errors.New("runtime error: hotCreateArchiveRecords expected archiveChunkSource")
 	}
@@ -209,14 +223,14 @@ func (bsp *blobstorePersister) hotCreateArchiveRecords(ctx context.Context, cs c
 }
 
 // Open a table named |name|, containing |chunkCount| chunks.
-func (bsp *blobstorePersister) Open(ctx context.Context, name hash.Hash, chunkCount uint32, stats *Stats) (chunkSource, error) {
-	cs, err := newBSTableChunkSource(ctx, bsp.bs, name, chunkCount, bsp.q, stats)
+func (bsp *blobstorePersister) Open(ctx context.Context, name hash.Hash, chunkCount uint32, opts openOpts, stats *Stats) (chunkSource, error) {
+	cs, err := newBSTableChunkSource(ctx, bsp.bs, name, chunkCount, bsp.q, opts, stats)
 	if err == nil {
 		return cs, nil
 	}
 
 	if blobstore.IsNotFoundError(err) {
-		source, err := newBSArchiveChunkSource(ctx, bsp.bs, name, bsp.q, stats)
+		source, err := newBSArchiveChunkSource(ctx, bsp.bs, name, chunkCount, bsp.q, opts, stats)
 		if err != nil {
 			return nil, err
 		}
@@ -226,11 +240,18 @@ func (bsp *blobstorePersister) Open(ctx context.Context, name hash.Hash, chunkCo
 	return nil, err
 }
 
-func (bsp *blobstorePersister) Exists(ctx context.Context, name string, _ uint32, _ *Stats) (bool, error) {
-	return bsp.bs.Exists(ctx, name)
+func (bsp *blobstorePersister) Exists(ctx context.Context, name string, _ uint32, _ *Stats) (bool, io.Closer, error) {
+	exists, err := bsp.bs.Exists(ctx, name)
+	if err != nil {
+		return false, nil, err
+	}
+	if exists {
+		return true, noopPendingHandle{}, nil
+	}
+	return false, nil, nil
 }
 
-func (bsp *blobstorePersister) PruneTableFiles(ctx context.Context, keeper func() []hash.Hash, t time.Time) error {
+func (bsp *blobstorePersister) PruneTableFiles(ctx context.Context) error {
 	return nil
 }
 
@@ -241,6 +262,10 @@ func (bsp *blobstorePersister) Close() error {
 	return nil
 }
 
+func (bsp *blobstorePersister) Teardown(ctx context.Context) error {
+	return bsp.bs.Teardown(ctx)
+}
+
 func (bsp *blobstorePersister) AccessMode() chunks.ExclusiveAccessMode {
 	return chunks.ExclusiveAccessMode_Shared
 }
@@ -249,7 +274,7 @@ func (bsp *blobstorePersister) Path() string {
 	return ""
 }
 
-func (bsp *blobstorePersister) CopyTableFile(ctx context.Context, r io.Reader, name string, fileSz uint64, splitOffset uint64) error {
+func (bsp *blobstorePersister) CopyTableFile(ctx context.Context, r io.Reader, name string, fileSz uint64, splitOffset uint64) (io.Closer, error) {
 	if splitOffset > 0 {
 		lr := io.LimitReader(r, int64(splitOffset))
 
@@ -262,10 +287,10 @@ func (bsp *blobstorePersister) CopyTableFile(ctx context.Context, r io.Reader, n
 		if !ok {
 			// sequentially write chunk records then tail
 			if _, err := bsp.bs.Put(ctx, recordsName, int64(splitOffset), lr); err != nil {
-				return err
+				return nil, err
 			}
 			if _, err := bsp.bs.Put(ctx, tailName, indexLen, r); err != nil {
-				return err
+				return nil, err
 			}
 		} else {
 			// on the push path, we expect to Put concurrently
@@ -281,17 +306,23 @@ func (bsp *blobstorePersister) CopyTableFile(ctx context.Context, r io.Reader, n
 				return err
 			})
 			if err := eg.Wait(); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
 		// finally concatenate into the complete table
 		_, err := bsp.bs.Concatenate(ctx, name, []string{recordsName, tailName})
-		return err
+		if err != nil {
+			return nil, err
+		}
+		return noopPendingHandle{}, nil
 	} else {
 		// no split offset, just copy the whole table. We will create the records object on demand if needed.
 		_, err := bsp.bs.Put(ctx, name, int64(fileSz), r)
-		return err
+		if err != nil {
+			return nil, err
+		}
+		return noopPendingHandle{}, nil
 	}
 }
 
@@ -341,40 +372,195 @@ func (bsTRA *bsTableReaderAt) ReadAtWithStats(ctx context.Context, p []byte, off
 	return totalRead, nil
 }
 
-func newBSArchiveChunkSource(ctx context.Context, bs blobstore.Blobstore, name hash.Hash, q MemoryQuotaProvider, stats *Stats) (cs chunkSource, err error) {
-	rc, sz, _, err := bs.Get(ctx, name.String()+ArchiveFileSuffix, blobstore.NewBlobRange(-int64(archiveFooterSize), 0))
+// persistBSArchive writes the chunks of |mt| that |haver| does not have to |bs|
+// as an archive, and opens it from the bytes written.
+func persistBSArchive(ctx context.Context, bs blobstore.Blobstore, q MemoryQuotaProvider, mt *memTable, haver chunkReader, keeper keeperF, stats *Stats) (chunkSource, gcBehavior, error) {
+	name, data, chunkCount, gcb, err := mt.writeArchive(haver, keeper, stats)
 	if err != nil {
-		return nil, err
+		return emptyChunkSource{}, gcBehavior_Continue, err
+	} else if gcb != gcBehavior_Continue {
+		return emptyChunkSource{}, gcb, nil
+	} else if chunkCount == 0 {
+		return emptyChunkSource{}, gcBehavior_Continue, nil
 	}
-	defer rc.Close()
 
-	footer := make([]byte, archiveFooterSize)
-	_, err = io.ReadFull(rc, footer)
+	key := name.String() + ArchiveFileSuffix
+	if _, err = bs.Put(ctx, key, int64(len(data)), bytes.NewReader(data)); err != nil {
+		return emptyChunkSource{}, gcBehavior_Continue, err
+	}
+
+	if uint64(len(data)) < archiveFooterSize {
+		return emptyChunkSource{}, gcBehavior_Continue, fmt.Errorf("runtime error: wrote a %d byte archive, too small to hold a footer", len(data))
+	}
+	footer, err := buildArchiveFooter(name, uint64(len(data)), data[uint64(len(data))-archiveFooterSize:])
 	if err != nil {
-		return nil, err
+		return emptyChunkSource{}, gcBehavior_Continue, err
 	}
 
-	aRdr, err := newArchiveReaderFromFooter(ctx, &bsTableReaderAt{key: name.String() + ArchiveFileSuffix, bs: bs}, name, sz, footer, q, stats)
+	var dataRdr tableReaderAt = &bsTableReaderAt{key: key, bs: bs}
+	blockSize := uint64(s3BlockSize)
+	if shouldSpool(bs) {
+		blockSize = fileBlockSize
+		dataRdr, err = newPersistedSpoolingTableReaderAt(bs, key, data)
+		if err != nil {
+			return emptyChunkSource{}, gcBehavior_Continue, err
+		}
+	}
+	index := footer.totalIndexSpan()
+	aRdr, err := newArchiveReaderFromIndex(ctx, dataRdr, footer, data[index.offset:index.offset+index.length], q, openOpts{})
+	if err != nil {
+		return emptyChunkSource{}, gcBehavior_Continue, errors.Join(err, dataRdr.Close())
+	}
+	return &archiveChunkSource{aRdr: aRdr, refs: noopRefCounter{}, blockSize: blockSize}, gcBehavior_Continue, nil
+}
+
+// openBSArchiveFirst opens the table file |name| in |bs|, trying the archive
+// format before the table format. Use it only where the persister writes
+// archives, or every open of a table file costs a failed read.
+func openBSArchiveFirst(ctx context.Context, bs blobstore.Blobstore, name hash.Hash, chunkCount uint32, q MemoryQuotaProvider, opts openOpts, stats *Stats) (chunkSource, error) {
+	cs, err := newBSArchiveChunkSource(ctx, bs, name, chunkCount, q, opts, stats)
+	if err == nil || !blobstore.IsNotFoundError(err) {
+		return cs, err
+	}
+	return newBSTableChunkSource(ctx, bs, name, chunkCount, q, opts, stats)
+}
+
+func newBSArchiveChunkSource(ctx context.Context, bs blobstore.Blobstore, name hash.Hash, chunkCount uint32, q MemoryQuotaProvider, opts openOpts, stats *Stats) (cs chunkSource, err error) {
+	if shouldSpool(bs) {
+		return newSpooledBSArchiveChunkSource(ctx, bs, name, chunkCount, q, opts, stats)
+	}
+
+	key := name.String() + ArchiveFileSuffix
+	aRdr, err := openBSArchive(ctx, bs, key, name, chunkCount, q, opts, stats, func(uint64) (tableReaderAt, error) {
+		return &bsTableReaderAt{key: key, bs: bs}, nil
+	})
 	if err != nil {
 		return emptyChunkSource{}, err
 	}
-	return archiveChunkSource{aRdr, ""}, nil
+	return &archiveChunkSource{aRdr: aRdr, refs: noopRefCounter{}, blockSize: s3BlockSize}, nil
 }
 
-func newBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, name hash.Hash, chunkCount uint32, q MemoryQuotaProvider, stats *Stats) (cs chunkSource, err error) {
-	index, err := loadTableIndex(ctx, stats, chunkCount, q, func(p []byte) error {
-		rc, _, _, err := bs.Get(ctx, name.String(), blobstore.NewBlobRange(-int64(len(p)), 0))
+// archiveMetadataAllowance is how much metadata archiveTailEstimate assumes an
+// archive holds. Typical metadata is a short JSON map; an archive with more,
+// such as one listing many conjoined files, costs a second read to open.
+const archiveMetadataAllowance = 1024
+
+// archiveTailEstimate returns how many bytes from the end of an archive of
+// |chunkCount| chunks are expected to hold its footer, metadata and index. It
+// assumes the most byte spans the chunks can need, one per chunk plus one
+// dictionary per chunk, so only metadata can push the index out of range.
+func archiveTailEstimate(chunkCount uint32) uint64 {
+	return archiveFooterSize + archiveMetadataAllowance + archiveIndexSize(2*chunkCount, chunkCount)
+}
+
+// readArchiveTail reads the last min(|want|, |sz|) bytes of the |sz| byte
+// archive |key| from |rc| into a buffer acquired from |q|. The caller releases
+// the buffer's quota.
+func readArchiveTail(ctx context.Context, rc io.Reader, key string, want, sz uint64, q MemoryQuotaProvider) ([]byte, error) {
+	// Spans in the archive are addressed relative to the end of the file.
+	// If we don't have a real size, we can't compute the right range reads.
+	if sz == 0 {
+		return nil, fmt.Errorf("%s: blobstore did not report the size of the archive", key)
+	}
+	tail, err := q.AcquireQuotaByteSlice(ctx, int(min(want, sz)))
+	if err != nil {
+		return nil, err
+	}
+	if _, err = io.ReadFull(rc, tail); err != nil {
+		q.ReleaseQuotaBytes(len(tail))
+		return nil, fmt.Errorf("%s: reading the last %d bytes of a %d byte archive: %w", key, len(tail), sz, err)
+	}
+	// A server which ignores the range sends more than asked for, and then
+	// tail holds the start of the archive rather than its end.
+	var extra [1]byte
+	if n, _ := io.ReadFull(rc, extra[:]); n != 0 {
+		q.ReleaseQuotaBytes(len(tail))
+		return nil, fmt.Errorf("%s: read more than the last %d bytes of a %d byte archive", key, len(tail), sz)
+	}
+	return tail, nil
+}
+
+// openBSArchive opens the archive |key|, reading its footer and index and
+// reading chunk data through the reader |newDataReader| returns for the
+// archive's size.
+//
+// The footer, metadata and index are read with a single ranged read sized by
+// archiveTailEstimate, falling back to a second read for the part of the index
+// it missed.
+func openBSArchive(ctx context.Context, bs blobstore.Blobstore, key string, name hash.Hash, chunkCount uint32, q MemoryQuotaProvider, opts openOpts, stats *Stats, newDataReader func(sz uint64) (tableReaderAt, error)) (archiveReader, error) {
+	want := archiveTailEstimate(chunkCount)
+	rc, sz, _, err := bs.Get(ctx, key, blobstore.NewBlobRange(-int64(want), 0))
+	if err != nil {
+		return archiveReader{}, err
+	}
+	tail, err := readArchiveTail(ctx, rc, key, want, sz, q)
+	closeErr := rc.Close()
+	if err != nil {
+		return archiveReader{}, errors.Join(err, closeErr)
+	}
+	defer q.ReleaseQuotaBytes(len(tail))
+	if closeErr != nil {
+		return archiveReader{}, closeErr
+	}
+	tailLen := uint64(len(tail))
+	if tailLen < archiveFooterSize {
+		return archiveReader{}, fmt.Errorf("%s: %d byte archive is too small to hold a footer: %w", key, sz, ErrCorruptArchiveIndex)
+	}
+
+	footer, err := buildArchiveFooter(name, sz, tail[tailLen-archiveFooterSize:])
+	if err != nil {
+		return archiveReader{}, err
+	}
+
+	index := footer.totalIndexSpan()
+	indexEnd := index.offset + index.length
+	tailOffset := sz - tailLen
+	var indexBytes []byte
+	if index.offset >= tailOffset {
+		indexBytes = tail[index.offset-tailOffset : indexEnd-tailOffset]
+	} else {
+		indexBytes, err = q.AcquireQuotaByteSlice(ctx, int(index.length))
 		if err != nil {
-			return err
+			return archiveReader{}, err
+		}
+		defer q.ReleaseQuotaBytes(len(indexBytes))
+		missing := min(indexEnd, tailOffset) - index.offset
+		err = readBlobRangeInto(ctx, bs, key, blobstore.NewBlobRange(int64(index.offset), int64(missing)), indexBytes[:missing])
+		if err != nil {
+			return archiveReader{}, err
+		}
+		if indexEnd > tailOffset {
+			copy(indexBytes[missing:], tail[:indexEnd-tailOffset])
+		}
+	}
+
+	dataRdr, err := newDataReader(sz)
+	if err != nil {
+		return archiveReader{}, err
+	}
+	aRdr, err := newArchiveReaderFromIndex(ctx, dataRdr, footer, indexBytes, q, opts)
+	if err != nil {
+		return archiveReader{}, errors.Join(err, dataRdr.Close())
+	}
+	return aRdr, nil
+}
+
+func newBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, name hash.Hash, chunkCount uint32, q MemoryQuotaProvider, opts openOpts, stats *Stats) (cs chunkSource, err error) {
+	var fileSz uint64
+	index, err := loadTableIndex(ctx, stats, name, chunkCount, q, opts, func(p []byte) (uint64, error) {
+		rc, sz, _, err := bs.Get(ctx, name.String(), blobstore.NewBlobRange(-int64(len(p)), 0))
+		if err != nil {
+			return 0, err
 		}
 		defer rc.Close()
 
 		_, err = io.ReadFull(rc, p)
 		if err != nil {
-			return err
+			return 0, err
 		}
 
-		return nil
+		fileSz = sz
+		return sz, nil
 	})
 	if err != nil {
 		return nil, err
@@ -384,7 +570,15 @@ func newBSTableChunkSource(ctx context.Context, bs blobstore.Blobstore, name has
 		return nil, errors.New("unexpected chunk count")
 	}
 
-	tr, err := newTableReader(ctx, index, &bsTableReaderAt{key: name.String(), bs: bs}, s3BlockSize)
+	var rdr tableReaderAt = &bsTableReaderAt{key: name.String(), bs: bs}
+	if shouldSpool(bs) {
+		rdr, err = newPinnedSpoolingTableReaderAt(bs, name.String(), int64(fileSz))
+		if err != nil {
+			_ = index.Close()
+			return nil, err
+		}
+	}
+	tr, err := newTableReader(ctx, index, rdr, s3BlockSize)
 	if err != nil {
 		_ = index.Close()
 		return nil, err

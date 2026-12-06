@@ -17,6 +17,7 @@ package prolly
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/dolthub/dolt/go/store/hash"
@@ -30,6 +31,7 @@ type AddressMap struct {
 }
 
 func NewEmptyAddressMap(ns tree.NodeStore) (AddressMap, error) {
+	// TODO: since this constant, we should make a constant for it
 	serializer := message.NewAddressMapSerializer(ns.Pool())
 	msg := serializer.Serialize(nil, nil, nil, 0)
 	n, _, err := tree.NodeFromBytes(msg)
@@ -57,8 +59,8 @@ type lexicographic struct{}
 
 var _ tree.Ordering[stringSlice] = lexicographic{}
 
-func (l lexicographic) Compare(ctx context.Context, left, right stringSlice) int {
-	return bytes.Compare(left, right)
+func (l lexicographic) Compare(ctx context.Context, left, right stringSlice) (int, error) {
+	return bytes.Compare(left, right), nil
 }
 
 func (c AddressMap) Count() (int, error) {
@@ -103,7 +105,22 @@ func (c AddressMap) Has(ctx context.Context, name string) (ok bool, err error) {
 	return c.addresses.Has(ctx, stringSlice(name))
 }
 
+// IterAll calls |cb| with the name and address of every entry
+// in the map, in key order. The name is a string copy that the
+// caller may retain.
 func (c AddressMap) IterAll(ctx context.Context, cb func(name string, address hash.Hash) error) error {
+	return c.IterAllBytes(ctx, func(name []byte, addr hash.Hash) error {
+		return cb(string(name), addr)
+	})
+}
+
+// IterAllBytes is like IterAll but passes each name as raw
+// bytes instead of a string, avoiding a copy per entry.
+//
+// The name passed to |cb| is only valid for the duration
+// of the call, so a caller that needs to retain it must
+// copy it first.
+func (c AddressMap) IterAllBytes(ctx context.Context, cb func(name []byte, address hash.Hash) error) error {
 	iter, err := c.addresses.IterAll(ctx)
 	if err != nil {
 		return err
@@ -120,10 +137,57 @@ func (c AddressMap) IterAll(ctx context.Context, cb func(name string, address ha
 			return err
 		}
 
-		if err = cb(string(n), hash.New(a)); err != nil {
+		if err = cb(n, hash.New(a)); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// IterKeyRange calls |cb| with the name and address of every entry whose key is
+// in the half-open range [start, stop), in key order. An empty |start| starts
+// from the beginning of the map; an empty |stop| iterates through the end of
+// the map. Iteration stops early if |cb| returns true or a non-nil error.
+// The name is a string copy that the caller may retain.
+func (c AddressMap) IterKeyRange(ctx context.Context, start, stop string, cb func(name string, address hash.Hash) (bool, error)) error {
+	return c.IterKeyRangeBytes(ctx, []byte(start), []byte(stop), func(name []byte, addr hash.Hash) (bool, error) {
+		return cb(string(name), addr)
+	})
+}
+
+// IterKeyRangeBytes is like IterKeyRange but passes each name as raw bytes
+// instead of a string, avoiding a copy per entry.
+//
+// The name passed to |cb| is only valid for the duration of the call, so a
+// caller that needs to retain it must copy it first.
+func (c AddressMap) IterKeyRangeBytes(ctx context.Context, start, stop []byte, cb func(name []byte, address hash.Hash) (bool, error)) error {
+	iter, err := c.addresses.IterKeyRange(ctx, stringSlice(start), stringSlice(stop))
+	if err != nil {
+		return err
+	}
+
+	var n stringSlice
+	var a address
+	for {
+		n, a, err = iter.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+
+		if err != nil {
+			return err
+		}
+
+		done, err := cb(n, hash.New(a))
+		if err != nil {
+			return err
+		}
+
+		if done {
+			break
+		}
+	}
+
 	return nil
 }
 
@@ -133,15 +197,28 @@ func (c AddressMap) Editor() AddressMapEditor {
 	}
 }
 
+// MaxAddressMapKeyLength is the longest name an AddressMap accepts. Node offsets are 16 bits wide and an
+// internal node must hold at least two keys, so longer keys would panic or wrap when serialized.
+const MaxAddressMapKeyLength = 16 * 1024
+
+var ErrAddressMapKeyTooLong = fmt.Errorf("address map key exceeds %d bytes", MaxAddressMapKeyLength)
+
 type AddressMapEditor struct {
 	addresses tree.MutableMap[stringSlice, address, lexicographic, tree.StaticMap[stringSlice, address, lexicographic]]
 }
 
 func (wr AddressMapEditor) Add(ctx context.Context, name string, addr hash.Hash) error {
-	return wr.addresses.Put(ctx, stringSlice(name), addr[:])
+	return wr.put(ctx, name, addr)
 }
 
 func (wr AddressMapEditor) Update(ctx context.Context, name string, addr hash.Hash) error {
+	return wr.put(ctx, name, addr)
+}
+
+func (wr AddressMapEditor) put(ctx context.Context, name string, addr hash.Hash) error {
+	if len(name) > MaxAddressMapKeyLength {
+		return ErrAddressMapKeyTooLong
+	}
 	return wr.addresses.Put(ctx, stringSlice(name), addr[:])
 }
 

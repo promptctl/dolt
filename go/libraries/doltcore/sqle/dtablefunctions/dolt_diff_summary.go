@@ -22,6 +22,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -38,8 +39,6 @@ var _ sql.ExecSourceRel = (*DiffSummaryTableFunction)(nil)
 var _ sql.AuthorizationCheckerNode = (*DiffSummaryTableFunction)(nil)
 
 type DiffSummaryTableFunction struct {
-	ctx *sql.Context
-
 	fromCommitExpr sql.Expression
 	toCommitExpr   sql.Expression
 	dotCommitExpr  sql.Expression
@@ -58,11 +57,10 @@ var diffSummaryTableSchema = sql.Schema{
 // NewInstance creates a new instance of TableFunction interface
 func (ds *DiffSummaryTableFunction) NewInstance(ctx *sql.Context, db sql.Database, expressions []sql.Expression) (sql.Node, error) {
 	newInstance := &DiffSummaryTableFunction{
-		ctx:      ctx,
 		database: db,
 	}
 
-	node, err := newInstance.WithExpressions(expressions...)
+	node, err := newInstance.WithExpressions(ctx, expressions...)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +69,7 @@ func (ds *DiffSummaryTableFunction) NewInstance(ctx *sql.Context, db sql.Databas
 }
 
 func (ds *DiffSummaryTableFunction) DataLength(ctx *sql.Context) (uint64, error) {
-	numBytesPerRow := schema.SchemaAvgLength(ds.Schema())
+	numBytesPerRow := schema.SchemaAvgLength(ds.Schema(ctx))
 	numRows, _, err := ds.RowCount(ctx)
 	if err != nil {
 		return 0, err
@@ -134,7 +132,7 @@ func (ds *DiffSummaryTableFunction) String() string {
 }
 
 // Schema implements the sql.Node interface.
-func (ds *DiffSummaryTableFunction) Schema() sql.Schema {
+func (ds *DiffSummaryTableFunction) Schema(ctx *sql.Context) sql.Schema {
 	return diffSummaryTableSchema
 }
 
@@ -144,7 +142,7 @@ func (ds *DiffSummaryTableFunction) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (ds *DiffSummaryTableFunction) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (ds *DiffSummaryTableFunction) WithChildren(ctx *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) != 0 {
 		return nil, fmt.Errorf("unexpected children")
 	}
@@ -153,12 +151,13 @@ func (ds *DiffSummaryTableFunction) WithChildren(children ...sql.Node) (sql.Node
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (ds *DiffSummaryTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
+	baseDB := plan.CheckPrivilegeNameForDatabase(ds.database)
 	if ds.tableNameExpr != nil {
-		if !types.IsText(ds.tableNameExpr.Type()) {
-			return ExpressionIsDeferred(ds.tableNameExpr)
+		if !types.IsText(ds.tableNameExpr.Type(ctx)) {
+			return ExpressionIsDeferred(ctx, ds.tableNameExpr)
 		}
 
-		tableNameVal, err := ds.tableNameExpr.Eval(ds.ctx, nil)
+		tableNameVal, err := ds.tableNameExpr.Eval(ctx, nil)
 		if err != nil {
 			return false
 		}
@@ -170,7 +169,7 @@ func (ds *DiffSummaryTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.Pr
 			return false
 		}
 
-		subject := sql.PrivilegeCheckSubject{Database: ds.database.Name(), Table: tableName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tableName}
 		// TODO: Add tests for privilege checking
 		return opChecker.UserHasPrivileges(ctx, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
@@ -182,7 +181,7 @@ func (ds *DiffSummaryTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.Pr
 
 	var operations []sql.PrivilegedOperation
 	for _, tblName := range tblNames {
-		subject := sql.PrivilegeCheckSubject{Database: ds.database.Name(), Table: tblName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tblName}
 		operations = append(operations, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
 
@@ -204,7 +203,7 @@ func (ds *DiffSummaryTableFunction) Expressions() []sql.Expression {
 }
 
 // WithExpressions implements the sql.Expressioner interface.
-func (ds *DiffSummaryTableFunction) WithExpressions(exprs ...sql.Expression) (sql.Node, error) {
+func (ds *DiffSummaryTableFunction) WithExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
 	if len(exprs) < 1 {
 		return nil, sql.ErrInvalidArgumentNumber.New(ds.Name(), "1 to 3", len(exprs))
 	}
@@ -215,6 +214,9 @@ func (ds *DiffSummaryTableFunction) WithExpressions(exprs ...sql.Expression) (sq
 		}
 		// prepared statements resolve functions beforehand, so above check fails
 		if _, ok := expr.(sql.FunctionExpression); ok {
+			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
+		}
+		if containsUnsupportedExpression(ctx, expr) {
 			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
 		}
 	}
@@ -241,20 +243,20 @@ func (ds *DiffSummaryTableFunction) WithExpressions(exprs ...sql.Expression) (sq
 
 	// validate the expressions
 	if newDstf.dotCommitExpr != nil {
-		if !types.IsText(newDstf.dotCommitExpr.Type()) && !expression.IsBindVar(newDstf.dotCommitExpr) {
+		if !types.IsText(newDstf.dotCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.dotCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.dotCommitExpr.String())
 		}
 	} else {
-		if !types.IsText(newDstf.fromCommitExpr.Type()) && !expression.IsBindVar(newDstf.fromCommitExpr) {
+		if !types.IsText(newDstf.fromCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.fromCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.fromCommitExpr.String())
 		}
-		if !types.IsText(newDstf.toCommitExpr.Type()) && !expression.IsBindVar(newDstf.toCommitExpr) {
+		if !types.IsText(newDstf.toCommitExpr.Type(ctx)) && !expression.IsBindVar(newDstf.toCommitExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.toCommitExpr.String())
 		}
 	}
 
 	if newDstf.tableNameExpr != nil {
-		if !types.IsText(newDstf.tableNameExpr.Type()) && !expression.IsBindVar(newDstf.tableNameExpr) {
+		if !types.IsText(newDstf.tableNameExpr.Type(ctx)) && !expression.IsBindVar(newDstf.tableNameExpr) {
 			return nil, sql.ErrInvalidArgumentDetails.New(newDstf.Name(), newDstf.tableNameExpr.String())
 		}
 	}
@@ -264,7 +266,7 @@ func (ds *DiffSummaryTableFunction) WithExpressions(exprs ...sql.Expression) (sq
 
 // RowIter implements the sql.Node interface
 func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter, error) {
-	fromCommitVal, toCommitVal, dotCommitVal, tableName, err := ds.evaluateArguments()
+	fromCommitVal, toCommitVal, dotCommitVal, tableName, err := ds.evaluateArguments(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -288,16 +290,25 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 		return deltas[i].ToName.Less(deltas[j].ToName)
 	})
 
-	ignorePatterns, err := getIgnorePatternsFromContext(ctx, ds.database)
-	if err != nil {
-		return nil, err
+	// Ignore patterns govern the staging of untracked tables and do not apply to committed history,
+	// so they are only loaded when the diff references the working set or staging area.
+	var ignorePatterns doltdb.IgnorePatterns
+	if doltdb.IsWorkingSetRef(fromDetails.hashStr) || doltdb.IsWorkingSetRef(toDetails.hashStr) {
+		ignorePatterns, err = getIgnorePatternsFromContext(ctx, ds.database)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// If tableNameExpr defined, return a single table diff summary result
 	if ds.tableNameExpr != nil {
-		delta := findMatchingDelta(deltas, tableName)
+		resolvedName, err := resolveDeltaTableName(ctx, fromDetails.root, toDetails.root, tableName)
+		if err != nil {
+			return nil, err
+		}
+		delta := findMatchingDelta(deltas, resolvedName)
 
-		ignore, err := shouldIgnoreDelta(delta, ignorePatterns)
+		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
 		if err != nil {
 			return nil, err
 		}
@@ -320,7 +331,7 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 
 	var diffSummaries []*diff.TableDeltaSummary
 	for _, delta := range deltas {
-		ignore, err := shouldIgnoreDelta(delta, ignorePatterns)
+		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
 		if err != nil {
 			return nil, err
 		}
@@ -352,12 +363,21 @@ func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.Sq
 		return summ, nil
 	}
 
-	if !schema.ArePrimaryKeySetsDiffable(delta.FromSch, delta.ToSch) {
+	if schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
 		if shouldErrorOnPKChange {
 			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), diff.ErrPrimaryKeySetChanged)
 		}
 
 		ctx.Warn(dtables.PrimaryKeyChangeWarningCode, dtables.PrimaryKeyChangeWarning, fromDetails.hashStr, toDetails.hashStr)
+		return nil, nil
+	}
+
+	// A table whose only change is column tags has no observable change.
+	hasChanges, err := delta.HasChangesIgnoringColumnTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasChanges {
 		return nil, nil
 	}
 
@@ -372,10 +392,10 @@ func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.Sq
 // evaluateArguments returns fromCommitVal, toCommitVal, dotCommitVal, and tableName.
 // It evaluates the argument expressions to turn them into values this DiffSummaryTableFunction
 // can use. Note that this method only evals the expressions, and doesn't validate the values.
-func (ds *DiffSummaryTableFunction) evaluateArguments() (interface{}, interface{}, interface{}, string, error) {
+func (ds *DiffSummaryTableFunction) evaluateArguments(ctx *sql.Context) (interface{}, interface{}, interface{}, string, error) {
 	var tableName string
 	if ds.tableNameExpr != nil {
-		tableNameVal, err := ds.tableNameExpr.Eval(ds.ctx, nil)
+		tableNameVal, err := ds.tableNameExpr.Eval(ctx, nil)
 		if err != nil {
 			return nil, nil, nil, "", err
 		}
@@ -387,7 +407,7 @@ func (ds *DiffSummaryTableFunction) evaluateArguments() (interface{}, interface{
 	}
 
 	if ds.dotCommitExpr != nil {
-		dotCommitVal, err := ds.dotCommitExpr.Eval(ds.ctx, nil)
+		dotCommitVal, err := ds.dotCommitExpr.Eval(ctx, nil)
 		if err != nil {
 			return nil, nil, nil, "", err
 		}
@@ -395,12 +415,12 @@ func (ds *DiffSummaryTableFunction) evaluateArguments() (interface{}, interface{
 		return nil, nil, dotCommitVal, tableName, nil
 	}
 
-	fromCommitVal, err := ds.fromCommitExpr.Eval(ds.ctx, nil)
+	fromCommitVal, err := ds.fromCommitExpr.Eval(ctx, nil)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
 
-	toCommitVal, err := ds.toCommitExpr.Eval(ds.ctx, nil)
+	toCommitVal, err := ds.toCommitExpr.Eval(ctx, nil)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
@@ -461,7 +481,7 @@ func getRowFromSummary(ds *diff.TableDeltaSummary) sql.Row {
 	}
 }
 
-// getIgnorePatternsFromContext retrieves ignore patterns from the dolt_ignore table.
+// getIgnorePatternsFromContext retrieves ignore patterns from the dolt_ignore table in the current working set.
 func getIgnorePatternsFromContext(ctx *sql.Context, database sql.Database) (doltdb.IgnorePatterns, error) {
 	sess := dsess.DSessFromSess(ctx.Session)
 	dbName := database.Name()
@@ -477,28 +497,4 @@ func getIgnorePatternsFromContext(ctx *sql.Context, database sql.Database) (dolt
 
 	// Return patterns for default schema
 	return ignorePatternMap[""], nil
-}
-
-// shouldIgnoreDelta determines if a table delta should be ignored based on dolt_ignore patterns.
-// This follows the same logic as the dolt diff command: only "added" or "dropped" tables
-// can be ignored, not modified/renamed tables.
-func shouldIgnoreDelta(delta diff.TableDelta, ignorePatterns doltdb.IgnorePatterns) (bool, error) {
-	if delta.IsAdd() {
-		ignoreResult, err := ignorePatterns.IsTableNameIgnored(delta.ToName)
-		if err != nil {
-			return false, err
-		}
-		return ignoreResult == doltdb.Ignore, nil
-	}
-
-	if delta.IsDrop() {
-		ignoreResult, err := ignorePatterns.IsTableNameIgnored(delta.FromName)
-		if err != nil {
-			return false, err
-		}
-		return ignoreResult == doltdb.Ignore, nil
-	}
-
-	// For modified/renamed tables, don't ignore (consistent with dolt diff behavior)
-	return false, nil
 }

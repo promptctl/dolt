@@ -24,11 +24,14 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/expression/function/vector"
 	"github.com/dolthub/go-mysql-server/sql/fulltext"
+	"github.com/dolthub/go-mysql-server/sql/sets"
 	sqltypes "github.com/dolthub/go-mysql-server/sql/types"
+	vttypes "github.com/dolthub/vitess/go/sqltypes"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/pool"
@@ -49,6 +52,23 @@ type DoltTableable interface {
 	DataCacheKey(*sql.Context) (doltdb.DataCacheKey, bool, error)
 }
 
+// PendingRowsTable is implemented by tables whose rows can include edits that have not been materialized into a
+// doltdb.Table.
+type PendingRowsTable interface {
+	// PendingRows returns views of the table's rows that include its pending edits, or nil if it has none, or if
+	// they can't be read without materializing them. In that case, DoltTable materializes them.
+	PendingRows(*sql.Context) (*PendingRows, error)
+}
+
+// PendingRows holds read-only views of a table's indexes, including edits that have not been materialized into a
+// doltdb.Table.
+type PendingRows struct {
+	// Key identifies the edits included in the views, and changes whenever they do.
+	Key       doltdb.DataCacheKey
+	Primary   prolly.MapView
+	Secondary map[string]prolly.MapView
+}
+
 type DoltIndex interface {
 	sql.FilteredIndex
 	sql.OrderedIndex
@@ -58,27 +78,7 @@ type DoltIndex interface {
 	Format() *types.NomsBinFormat
 	IsPrimaryKey() bool
 
-	coversColumns(s *durableIndexState, columns []uint64) bool
-}
-
-func NewBranchNameIndex(i *doltIndex) *BranchNameIndex {
-	return &BranchNameIndex{doltIndex: i}
-}
-
-type BranchNameIndex struct {
-	*doltIndex
-}
-
-func (bni *BranchNameIndex) ExtendedExpressions() []string {
-	// The MockIndex used by the branch name virtual index doesn't set an index schema, so
-	// we can't use the implementation of ExtendedExpressions from doltIndex.
-	return bni.Expressions()
-}
-
-func (bni *BranchNameIndex) ExtendedColumnExpressionTypes() []sql.ColumnExpressionType {
-	// The MockIndex used by the branch name virtual index doesn't set an index schema, so
-	// we can't use the implementation of ExtendedColumnExpressionTypes from doltIndex.
-	return bni.ColumnExpressionTypes()
+	coversColumnsByTag(s *durableIndexState, columns []uint64) bool
 }
 
 func NewCommitIndex(i *doltIndex) *CommitIndex {
@@ -182,9 +182,10 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 		columns: []schema.Column{
 			schema.NewColumn(ToCommitIndexId, schema.DiffCommitTag, types.StringKind, false),
 		},
-		indexSch:                      sch,
-		tableSch:                      sch,
-		unique:                        true,
+		indexSch: sch,
+		tableSch: sch,
+		// A single commit changes many rows, so the to_commit and from_commit indexes are not unique.
+		unique:                        false,
 		comment:                       "",
 		vrw:                           t.ValueReadWriter(),
 		ns:                            t.NodeStore(),
@@ -200,7 +201,7 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 			},
 			indexSch:                      sch,
 			tableSch:                      sch,
-			unique:                        true,
+			unique:                        false,
 			comment:                       "",
 			vrw:                           t.ValueReadWriter(),
 			ns:                            t.NodeStore(),
@@ -211,32 +212,109 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 	return indexes, nil
 }
 
-func DoltToFromCommitIndexes(tbl string, sch schema.Schema) (indexes []sql.Index) {
-	for _, toFrom := range []string{"to", "from"} {
-		cols := make([]schema.Column, 0, len(sch.GetAllCols().GetColumns())+2)
+// MakeDiffTableIndex creates a *doltIndex over the primary key columns of |sch|, with each column name prefixed by
+// |prefix| (e.g. "to_pk"). |ns| must be the NodeStore of the rows the index will be used to range over: it serves as
+// the ValueStore for comparing and building key tuples, which is required for adaptively-encoded key columns (such as
+// Doltgres text keys).
+func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, includeCommitColumns bool, ns tree.NodeStore) *doltIndex {
+	cols := make([]schema.Column, 0, len(sch.GetAllCols().GetColumns())+2)
+	if includeCommitColumns {
 		cols = append(cols,
 			schema.NewColumn(ToCommitIndexId, schema.DiffCommitTag, types.StringKind, false),
 			schema.NewColumn(FromCommitIndexId, schema.DiffCommitTag, types.StringKind, false),
 		)
-		for _, col := range sch.GetPKCols().GetColumns() {
-			col.Name = toFrom + "_" + col.Name
-			cols = append(cols, col)
-		}
+	}
+	for _, col := range sch.GetPKCols().GetColumns() {
+		col.Name = prefix + "_" + col.Name
+		cols = append(cols, col)
+	}
 
-		indexes = append(indexes, &doltIndex{
-			id:                            "commits_" + toFrom,
-			tblName:                       doltdb.DoltCommitDiffTablePrefix + tbl,
-			columns:                       cols,
-			unique:                        true,
-			comment:                       "",
-			order:                         sql.IndexOrderNone,
-			constrainedToLookupExpression: false,
-			// We pass a nil ValueStore into the key builder, because we don't have one. This would cause an issue
-			// if any of the columns use Adaptive encoding, but that shouldn't be possible in the primary key.
-			keyBld: val.NewTupleBuilder(sch.GetKeyDescriptor(nil), nil),
-		})
+	return &doltIndex{
+		id:                            "commits_" + prefix,
+		tblName:                       tableName,
+		columns:                       cols,
+		unique:                        true,
+		comment:                       "",
+		order:                         sql.IndexOrderNone,
+		constrainedToLookupExpression: false,
+		ns:                            ns,
+		keyBld:                        val.NewTupleBuilder(sch.GetKeyDescriptor(ns), ns),
+	}
+}
+
+func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, ns tree.NodeStore, includeCommits bool) (indexes []sql.Index) {
+	indexes = make([]sql.Index, 0)
+	if toSchema != nil {
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, ns))
+	}
+	if fromSchema != nil {
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, ns))
 	}
 	return indexes
+}
+
+// SecondaryDiffIndexType indicates a type of index on DOLT_DIFF.
+// DOLT_DIFF tables can be indexed on columns from the "to_" side of the diff, or the "from_" side.
+type SecondaryDiffIndexType int
+
+const (
+	SecondaryDiffIndexType_To SecondaryDiffIndexType = iota
+	SecondaryDiffIndexType_From
+)
+
+// Indexes on DOLT_DIFF are named after the index on the underlying table, prefixed by whether the "to" or "from" table
+// is having its columns selected on.
+func (t SecondaryDiffIndexType) Prefix() string {
+	switch t {
+	case SecondaryDiffIndexType_To:
+		return "to"
+	case SecondaryDiffIndexType_From:
+		return "from"
+	default:
+		panic("unknown secondary diff index type")
+	}
+}
+
+// MakeDiffTableSecondaryIndex creates a *doltIndex for a secondary index on the diff table function.
+// The prefix should be "to" or "from" and determines the column name prefix (e.g., "to_c1").
+// Returns nil, nil for fulltext, spatial, or vector indexes which are not supported.
+func MakeDiffTableSecondaryIndex(ctx context.Context, tableName string, indexType SecondaryDiffIndexType, t *doltdb.Table, sch schema.Schema, idx schema.Index) (*doltIndex, error) {
+	if idx.IsFullText() || idx.IsSpatial() || idx.IsVector() {
+		return nil, nil
+	}
+
+	indexRows, err := t.GetIndexRowData(ctx, idx.Name())
+	if err != nil {
+		return nil, err
+	}
+	keyBld := keyBuilderForIndex(indexRows)
+
+	cols := make([]schema.Column, idx.Count())
+	for i, tag := range idx.IndexedColumnTags() {
+		col, _ := idx.GetColumn(tag)
+		col.Name = indexType.Prefix() + "_" + col.Name
+		cols[i] = col
+	}
+
+	return &doltIndex{
+		id:                            indexType.Prefix() + "_" + idx.Name(),
+		tblName:                       tableName,
+		columns:                       cols,
+		indexSch:                      idx.Schema(),
+		tableSch:                      sch,
+		unique:                        idx.IsUnique(),
+		isPk:                          false,
+		comment:                       idx.Comment(),
+		vrw:                           t.ValueReadWriter(),
+		ns:                            t.NodeStore(),
+		keyBld:                        keyBld,
+		order:                         sql.IndexOrderNone,
+		constrainedToLookupExpression: false,
+		prefixLengths:                 idx.PrefixLengths(),
+		columnOrders:                  idx.ColumnOrders(),
+		opClasses:                     idx.OpClasses(),
+		nullsNotDistinct:              idx.NullsNotDistinct(),
+	}, nil
 }
 
 // MockIndex returns a sql.Index that is not backed by an actual datastore. It's useful for system tables and
@@ -421,12 +499,16 @@ func getSecondaryIndex(ctx context.Context, db, tbl string, t *doltdb.Table, sch
 		vector:                        idx.IsVector(),
 		isPk:                          false,
 		comment:                       idx.Comment(),
+		predicate:                     idx.Predicate(),
 		vrw:                           vrw,
 		ns:                            t.NodeStore(),
 		keyBld:                        keyBld,
 		order:                         sql.IndexOrderAsc,
 		constrainedToLookupExpression: true,
 		prefixLengths:                 idx.PrefixLengths(),
+		columnOrders:                  idx.ColumnOrders(),
+		opClasses:                     idx.OpClasses(),
+		nullsNotDistinct:              idx.NullsNotDistinct(),
 		fullTextProps:                 idx.FullTextProperties(),
 		vectorProps:                   idx.VectorProperties(),
 	}, nil
@@ -453,12 +535,16 @@ func ConvertFullTextToSql(ctx context.Context, db, tbl string, sch schema.Schema
 		vector:                        idx.IsVector(),
 		isPk:                          false,
 		comment:                       idx.Comment(),
+		predicate:                     idx.Predicate(),
 		vrw:                           nil,
 		ns:                            nil,
 		keyBld:                        nil,
 		order:                         sql.IndexOrderAsc,
 		constrainedToLookupExpression: true,
 		prefixLengths:                 idx.PrefixLengths(),
+		columnOrders:                  idx.ColumnOrders(),
+		opClasses:                     idx.OpClasses(),
+		nullsNotDistinct:              idx.NullsNotDistinct(),
 		fullTextProps:                 idx.FullTextProperties(),
 		vectorProps:                   idx.VectorProperties(),
 	}, nil
@@ -472,6 +558,29 @@ type durableIndexState struct {
 	cachedProjections     atomic.Value
 	coversAllCols         uint32
 	key                   doltdb.DataCacheKey
+	// pending, when set, replaces |Primary| and |Secondary| with views that include edits that have not been
+	// materialized
+	pending *pendingIndexState
+}
+
+type pendingIndexState struct {
+	primary, secondary prolly.MapView
+}
+
+// primaryMap returns the rows of the index's table.
+func (s *durableIndexState) primaryMap() (prolly.MapReader, error) {
+	if s.pending != nil {
+		return s.pending.primary, nil
+	}
+	return durable.ProllyMapFromIndex(s.Primary)
+}
+
+// secondaryMap returns the rows of the index. It returns an error for proximity indexes.
+func (s *durableIndexState) secondaryMap() (prolly.MapReader, error) {
+	if s.pending != nil {
+		return s.pending.secondary, nil
+	}
+	return durable.ProllyMapFromIndex(s.Secondary)
 }
 
 func (s *durableIndexState) coversAllColumns(i *doltIndex) bool {
@@ -527,13 +636,16 @@ type doltIndex struct {
 	tableSch    schema.Schema
 	vectorProps schema.VectorProperties
 
-	id      string
-	dbName  string
-	tblName string
-	comment string
+	id        string
+	dbName    string
+	tblName   string
+	comment   string
+	predicate string
 
 	fullTextProps schema.FullTextProperties
 	prefixLengths []uint16
+	columnOrders  []sql.IndexColumnOrder
+	opClasses     []string
 
 	columns      []schema.Column
 	colExprTypes []sql.ColumnExpressionType
@@ -542,25 +654,32 @@ type doltIndex struct {
 	order                         sql.IndexOrder
 	constrainedToLookupExpression bool
 
-	vector   bool
-	isPk     bool
-	unique   bool
-	spatial  bool
-	fulltext bool
+	vector           bool
+	isPk             bool
+	unique           bool
+	nullsNotDistinct bool
+	spatial          bool
+	fulltext         bool
 }
 
 type LookupMeta struct {
 	Idx      sql.Index
 	Fds      *sql.FuncDepSet
-	Cols     sql.FastIntSet
+	Cols     sets.FastIntSet
 	Ordinals []int
 }
 
-func GetStrictLookups(schCols *schema.ColCollection, indexes []sql.Index) []LookupMeta {
+// GetStrictLookups searches |indexes| and returns a slice of LookupMeta that indicates which indexes can be used
+// for strict lookups. Indexes may be used for strict lookups if they are a unique index and the columns they
+// cover are not nullable.
+func GetStrictLookups(ctx *sql.Context, schCols *schema.ColCollection, indexes []sql.Index) []LookupMeta {
 	var lookups []LookupMeta
 	for _, i := range indexes {
 		idx := i.(*doltIndex)
 		if !idx.IsUnique() {
+			continue
+		}
+		if idx.predicate != "" {
 			continue
 		}
 		var nullAccepting bool
@@ -574,7 +693,7 @@ func GetStrictLookups(schCols *schema.ColCollection, indexes []sql.Index) []Look
 			continue
 		}
 		var ordinals []int
-		allCols := sql.NewFastIntSet()
+		allCols := sets.NewFastIntSet()
 		for _, c := range idx.columns {
 			idx := schCols.TagToIdx[c.Tag]
 			allCols.Add(idx + 1)
@@ -588,27 +707,82 @@ func GetStrictLookups(schCols *schema.ColCollection, indexes []sql.Index) []Look
 
 var _ DoltIndex = (*doltIndex)(nil)
 var _ sql.ExtendedIndex = (*doltIndex)(nil)
+var _ sql.NullsNotDistinctIndex = (*doltIndex)(nil)
 
 func (di *doltIndex) String() string {
 	return di.dbName + "." + di.tblName + "." + di.id
 }
 
 // CanSupport implements sql.Index
-func (di *doltIndex) CanSupport(*sql.Context, ...sql.Range) bool {
+func (di *doltIndex) CanSupport(ctx *sql.Context, ranges ...sql.Range) bool {
+	if !di.hasCellEncodedField() {
+		return true
+	}
+
+	// geometry columns in non-spatial indexes are stored as lossy spatial cells, which don't preserve the order of
+	// geometry values. Only equality and NULL lookups can be served from such columns.
+	for _, rng := range ranges {
+		mysqlRange, ok := rng.(sql.MySQLRange)
+		if !ok {
+			continue
+		}
+
+		for i, expr := range mysqlRange {
+			if !di.isCellEncodedField(i) {
+				continue
+			}
+
+			switch expr.Type() {
+			case sql.RangeType_All, sql.RangeType_EqualNull, sql.RangeType_Empty:
+				continue
+			case sql.RangeType_ClosedClosed:
+				lower, upper := sql.GetMySQLRangeCutKey(expr.LowerBound), sql.GetMySQLRangeCutKey(expr.UpperBound)
+				cmp, err := expr.Typ.Compare(ctx, lower, upper)
+				if err == nil && cmp == 0 {
+					continue
+				}
+			}
+
+			return false
+		}
+	}
+
 	return true
+}
+
+// hasCellEncodedField returns whether any column of this index is a geometry column stored as a spatial cell in a
+// non-spatial index. Such columns are lossy: they can't be read back from the index, and the index isn't ordered by
+// their values.
+func (di *doltIndex) hasCellEncodedField() bool {
+	for i := range di.columns {
+		if di.isCellEncodedField(i) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isCellEncodedField returns whether the |i|th column of this non-spatial index is stored as a spatial cell.
+func (di *doltIndex) isCellEncodedField(i int) bool {
+	if di.spatial || di.keyBld == nil || i >= len(di.keyBld.Desc.Types) {
+		return false
+	}
+
+	return di.keyBld.Desc.Types[i].Enc == val.CellEnc
 }
 
 // CanSupportOrderBy implements the interface sql.Index.
 func (di *doltIndex) CanSupportOrderBy(expr sql.Expression) bool {
-	distance, ok := expr.(*vector.Distance)
+	distance, ok := expr.(vector.OrderableDistance)
 	if !ok {
 		return false
 	}
-	return di.vector && di.vectorProps.DistanceType.CanEval(distance.DistanceType)
+	return di.vector && di.vectorProps.DistanceType != nil && di.vectorProps.DistanceType.CanEval(distance.DistanceMetric())
 }
 
 // ColumnExpressionTypes implements the interface sql.Index.
-func (di *doltIndex) ColumnExpressionTypes() []sql.ColumnExpressionType {
+func (di *doltIndex) ColumnExpressionTypes(ctx *sql.Context) []sql.ColumnExpressionType {
 	if di.colExprTypes == nil {
 		di.colExprTypes = make([]sql.ColumnExpressionType, len(di.columns))
 		for i, col := range di.columns {
@@ -622,7 +796,7 @@ func (di *doltIndex) ColumnExpressionTypes() []sql.ColumnExpressionType {
 }
 
 // ExtendedColumnExpressionTypes implements the interface sql.ExtendedIndex.
-func (di *doltIndex) ExtendedColumnExpressionTypes() []sql.ColumnExpressionType {
+func (di *doltIndex) ExtendedColumnExpressionTypes(ctx *sql.Context) []sql.ColumnExpressionType {
 	pkCols := di.indexSch.GetPKCols()
 	cets := make([]sql.ColumnExpressionType, 0, len(pkCols.Tags))
 	_ = pkCols.Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
@@ -653,6 +827,28 @@ func (di *doltIndex) getDurableState(ctx *sql.Context, ti DoltTableable) (*durab
 	}
 
 	ret = new(durableIndexState)
+	ret.key = newkey
+
+	if pt, ok := ti.(PendingRowsTable); ok {
+		var rows *PendingRows
+		if rows, err = pt.PendingRows(ctx); err != nil {
+			return nil, err
+		}
+		if rows != nil {
+			secondary, ok := rows.Primary, true
+			if di.ID() != "PRIMARY" {
+				// indexes without a view, such as full-text indexes, are read from the materialized table
+				secondary, ok = rows.Secondary[di.ID()]
+			}
+			if ok {
+				ret.pending = &pendingIndexState{primary: rows.Primary, secondary: secondary}
+				if cancache {
+					di.cache.store(ret)
+				}
+				return ret, nil
+			}
+		}
+	}
 
 	var t *doltdb.Table
 	t, err = ti.DoltTable(ctx)
@@ -675,7 +871,6 @@ func (di *doltIndex) getDurableState(ctx *sql.Context, ti DoltTableable) (*durab
 		}
 	}
 
-	ret.key = newkey
 	ret.Primary = primary
 	ret.Secondary = secondary
 
@@ -693,7 +888,7 @@ func (di *doltIndex) prollyRanges(ctx *sql.Context, ns tree.NodeStore, ranges ..
 	// really not rely on the integrator to maintain this tenuous relationship.
 	var err error
 	if !di.spatial {
-		ranges, err = pruneEmptyRanges(ranges)
+		ranges, err = pruneEmptyRanges(ctx, ranges)
 		if err != nil {
 			return nil, err
 		}
@@ -705,7 +900,12 @@ func (di *doltIndex) prollyRanges(ctx *sql.Context, ns tree.NodeStore, ranges ..
 	return pranges, nil
 }
 
-func (di *doltIndex) coversColumns(s *durableIndexState, cols []uint64) bool {
+// coversColumnsByTag determines if this index covers a list of columns
+func (di *doltIndex) coversColumnsByTag(s *durableIndexState, cols []uint64) bool {
+	if di.hasCellEncodedField() {
+		return false
+	}
+
 	if cols == nil {
 		return s.coversAllColumns(di)
 	}
@@ -740,19 +940,39 @@ func (di *doltIndex) coversColumns(s *durableIndexState, cols []uint64) bool {
 	return covers
 }
 
-func (di *doltIndex) HandledFilters(filters []sql.Expression) []sql.Expression {
+// CoversColumns determines if this index covers the columns by name.
+func (di *doltIndex) CoversColumns(cols []string) bool {
+	if di.indexSch == nil {
+		return false
+	}
+	idxCols := di.indexSch.GetAllCols()
+	if len(cols) > len(idxCols.Tags) {
+		return false
+	}
+
+	covers := true
+	for _, colName := range cols {
+		if _, ok := idxCols.LowerNameToCol[strings.ToLower(colName)]; !ok {
+			covers = false
+			break
+		}
+	}
+	return covers
+}
+
+func (di *doltIndex) HandledFilters(ctx *sql.Context, filters []sql.Expression) []sql.Expression {
 	if !di.constrainedToLookupExpression {
 		return nil
 	}
 
-	// filters on indexes with prefix lengths are not completely handled
-	if len(di.prefixLengths) > 0 {
+	// filters on indexes with prefix lengths or lossy geometry cells are not completely handled
+	if len(di.prefixLengths) > 0 || di.hasCellEncodedField() {
 		return nil
 	}
 
 	var handled []sql.Expression
 	for _, f := range filters {
-		if !expression.PreciseComparison(f) {
+		if !expression.PreciseComparison(ctx, f) {
 			continue
 		}
 		handled = append(handled, f)
@@ -785,7 +1005,7 @@ func (di *doltIndex) HasContentHashedField() bool {
 			prefixLength = di.prefixLengths[i]
 		}
 
-		if sqltypes.IsTextBlob(col.TypeInfo.ToSqlType()) && prefixLength == 0 {
+		if isHashEncoded(col.TypeInfo) && prefixLength == 0 {
 			contentHashedField = true
 			return true, nil
 		}
@@ -796,16 +1016,35 @@ func (di *doltIndex) HasContentHashedField() bool {
 	return contentHashedField
 }
 
-func (di *doltIndex) Order() sql.IndexOrder {
-	if di.HasContentHashedField() {
+func isHashEncoded(ti typeinfo.TypeInfo) bool {
+	return val.IsAddrEncoding(ti.Encoding()) || val.IsAdaptiveEncoding(ti.Encoding())
+}
+
+func (di *doltIndex) Order(ctx *sql.Context) sql.IndexOrder {
+	if di.HasContentHashedField() || di.IsSpatial() || di.hasCellEncodedField() {
 		return sql.IndexOrderNone
+	}
+	// A descending column leaves the index without a single order, while placing NULLs last keeps the values
+	// ascending, which is all that consumers of the order rely on
+	for _, order := range di.columnOrders {
+		if order.Descending {
+			return sql.IndexOrderNone
+		}
 	}
 
 	return di.order
 }
 
-func (di *doltIndex) Reversible() bool {
-	if di.HasContentHashedField() {
+// ColumnOrders implements sql.ColumnOrderedIndex.
+func (di *doltIndex) ColumnOrders(ctx *sql.Context) []sql.IndexColumnOrder {
+	if di.HasContentHashedField() || di.IsSpatial() || di.hasCellEncodedField() {
+		return nil
+	}
+	return di.columnOrders
+}
+
+func (di *doltIndex) Reversible(ctx *sql.Context) bool {
+	if di.HasContentHashedField() || di.hasCellEncodedField() {
 		return false
 	}
 
@@ -829,7 +1068,7 @@ func (di *doltIndex) Expressions() []string {
 }
 
 // ExtendedExpressions implements sql.ExtendedIndex
-func (di *doltIndex) ExtendedExpressions() []string {
+func (di *doltIndex) ExtendedExpressions(ctx *sql.Context) []string {
 	pkCols := di.indexSch.GetPKCols()
 	strs := make([]string, 0, len(pkCols.Tags))
 	_ = pkCols.Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
@@ -864,6 +1103,11 @@ func (di *doltIndex) IsVector() bool {
 	return di.vector
 }
 
+// VectorProperties returns the vector index properties of this index. Only set when IsVector is true.
+func (di *doltIndex) VectorProperties() schema.VectorProperties {
+	return di.vectorProps
+}
+
 // IsPrimaryKey implements DoltIndex.
 func (di *doltIndex) IsPrimaryKey() bool {
 	return di.isPk
@@ -874,9 +1118,24 @@ func (di *doltIndex) Comment() string {
 	return di.comment
 }
 
+// Predicate implements sql.PartialIndex
+func (di *doltIndex) Predicate() string {
+	return di.predicate
+}
+
 // PrefixLengths implements sql.Index
 func (di *doltIndex) PrefixLengths() []uint16 {
 	return di.prefixLengths
+}
+
+// OpClasses implements sql.OpClassIndex.
+func (di *doltIndex) OpClasses() []string {
+	return di.opClasses
+}
+
+// NullsNotDistinct implements sql.NullsNotDistinctIndex.
+func (di *doltIndex) NullsNotDistinct() bool {
+	return di.nullsNotDistinct
 }
 
 // IndexType implements sql.Index
@@ -944,12 +1203,12 @@ func keyBuilderForIndex(idx durable.Index) *val.TupleBuilder {
 	return val.NewTupleBuilder(kd, m.NodeStore())
 }
 
-func pruneEmptyRanges(sqlRanges []sql.MySQLRange) (pruned []sql.MySQLRange, err error) {
+func pruneEmptyRanges(ctx context.Context, sqlRanges []sql.MySQLRange) (pruned []sql.MySQLRange, err error) {
 	pruned = make([]sql.MySQLRange, 0, len(sqlRanges))
 	for _, sr := range sqlRanges {
 		empty := false
 		for _, colExpr := range sr {
-			empty, err = colExpr.IsEmpty()
+			empty, err = colExpr.IsEmpty(ctx)
 			if err != nil {
 				return nil, err
 			} else if empty {
@@ -971,28 +1230,38 @@ func pruneEmptyRanges(sqlRanges []sql.MySQLRange) (pruned []sql.MySQLRange, err 
 	return pruned, nil
 }
 
-// trimRangeCutValue will trim the key value retrieved, depending on its type and prefix length
+// trimRangeCutValue will trim the key value retrieved, depending on its type and prefix length. Returns the
+// (possibly) trimmed value, whether it fills the prefix, in which case longer values share its index key, and
+// whether trimming shortened it.
 // TODO: this is just the trimKeyPart in the SecondaryIndexWriters, maybe find a different place
-func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) interface{} {
+func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) (trimmed interface{}, fillsPrefix, shortened bool) {
 	var prefixLength uint16
 	if len(di.prefixLengths) > to {
 		prefixLength = di.prefixLengths[to]
 	}
-	if prefixLength != 0 {
-		switch kp := keyPart.(type) {
-		case string:
-			if prefixLength > uint16(len(kp)) {
-				prefixLength = uint16(len(kp))
-			}
-			keyPart = kp[:prefixLength]
-		case []uint8:
-			if prefixLength > uint16(len(kp)) {
-				prefixLength = uint16(len(kp))
-			}
-			keyPart = kp[:prefixLength]
+	if prefixLength == 0 {
+		return keyPart, false, false
+	}
+
+	switch kp := keyPart.(type) {
+	case string:
+		if int(prefixLength) <= len(kp) {
+			return kp[:prefixLength], true, int(prefixLength) < len(kp)
+		}
+	case []uint8:
+		if int(prefixLength) <= len(kp) {
+			return kp[:prefixLength], true, int(prefixLength) < len(kp)
 		}
 	}
-	return keyPart
+
+	return keyPart, false, false
+}
+
+// isBytewiseField returns whether the |i|th key field compares by byte order, so that no value sorts before its own
+// prefix. Collated strings make no such guarantee.
+func (di *doltIndex) isBytewiseField(i int) bool {
+	enc := di.keyBld.Desc.Types[i].Enc
+	return enc == val.ByteStringEnc || enc == val.BytesAdaptiveEnc
 }
 
 func (di *doltIndex) valueReadWriter() types.ValueReadWriter {
@@ -1029,7 +1298,6 @@ func (di *doltIndex) prollySpatialRanges(ranges []sql.MySQLRange) ([]prolly.Rang
 			prevMinCell = minCell
 			prevMaxCell = maxCell
 			field := prolly.RangeField{
-				TargetIsUnique: false,
 				Lo: prolly.Bound{
 					Binding:   true,
 					Inclusive: true,
@@ -1055,7 +1323,7 @@ func (di *doltIndex) prollySpatialRanges(ranges []sql.MySQLRange) ([]prolly.Rang
 func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.NodeStore, ranges []sql.MySQLRange, tb *val.TupleBuilder) ([]prolly.Range, error) {
 	var err error
 	if !di.spatial {
-		ranges, err = pruneEmptyRanges(ranges)
+		ranges, err = pruneEmptyRanges(ctx, ranges)
 		if err != nil {
 			return nil, err
 		}
@@ -1064,39 +1332,52 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 	if di.spatial {
 		return di.prollySpatialRanges(ranges)
 	}
+	if len(di.columnOrders) > 0 {
+		ranges, err = splitNullsFromRanges(ctx, ranges, di.columnOrders)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	pranges := make([]prolly.Range, len(ranges))
 	for k, rng := range ranges {
 		fields := make([]prolly.RangeField, len(rng))
 		skipRangeMatchCallback := true
 		for j, expr := range rng {
-			if !sqltypes.IsInteger(expr.Typ) {
-				// String, decimal, float, datetime ranges can return
-				// false positive prefix matches. More precise range.Matches
-				// comparison is required.
+			// String, decimal, float, datetime ranges can return
+			// false positive prefix matches. More precise range.Matches
+			// comparison is required.
+			if extTyp, ok := expr.Typ.(sql.ExtendedType); ok {
+				// TODO: is there a better way to tell if this is an INT?
+				if !vttypes.IsIntegral(extTyp.Type()) {
+					skipRangeMatchCallback = false
+				}
+			} else if !sqltypes.IsInteger(expr.Typ) {
 				skipRangeMatchCallback = false
 			}
+
 			if rangeCutIsBinding(expr.LowerBound) {
 				// accumulate bound values in |tb|
 				v, err := getRangeCutValue(ctx, expr.LowerBound, rng[j].Typ)
 				if err != nil {
 					return nil, err
 				}
-				nv := di.trimRangeCutValue(j, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key
+				nv, fillsPrefix, _ := di.trimRangeCutValue(j, v)
 				if err = tree.PutField(ctx, ns, tb, j, nv); err != nil {
 					return nil, err
 				}
 				bound := expr.LowerBound.TypeAsLowerBound()
 				fields[j].Lo = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed,
+					Inclusive: bound == sql.Closed || fillsPrefix,
 				}
 			} else {
 				fields[j].Lo = prolly.Bound{}
 			}
 		}
 		// BuildPermissive() allows nulls in non-null fields
-		tup, err := tb.BuildPermissive(sharePool)
+		tup, err := tb.BuildPermissive(ctx, sharePool)
 		if err != nil {
 			return nil, err
 		}
@@ -1112,46 +1393,46 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				nv := di.trimRangeCutValue(i, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key, unless it was
+				// not shortened and longer values can only sort after it
+				nv, fillsPrefix, shortened := di.trimRangeCutValue(i, v)
 				if err = tree.PutField(ctx, ns, tb, i, nv); err != nil {
 					return nil, err
-				}
-				if vv, ok := v.([]byte); ok {
-					v = string(vv)
-				}
-				if nvv, ok := nv.([]byte); ok {
-					nv = string(nvv)
 				}
 
 				fields[i].Hi = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed || nv != v,
+					Inclusive: bound == sql.Closed || shortened || (fillsPrefix && !di.isBytewiseField(i)),
 				}
 			} else {
 				fields[i].Hi = prolly.Bound{}
 			}
 		}
 
-		tup, err = tb.BuildPermissive(sharePool)
+		tup, err = tb.BuildPermissive(ctx, sharePool)
 		if err != nil {
 			return nil, err
 		}
 		for i := range fields {
 			fields[i].Hi.Value = tup.GetField(i)
 		}
+		for j, colOrder := range di.columnOrders {
+			if j < len(fields) && (colOrder.Descending || colOrder.NullsLast) {
+				fields[j] = physicalRangeField(colOrder, rng[j], fields[j])
+			}
+		}
 
 		order := di.keyBld.Desc.Comparator()
 		var foundDiscontinuity bool
 		var isContiguous bool = true
 		for i, field := range fields {
-			// lookups on non-unique indexes can't be point lookups
 			typ := di.keyBld.Desc.Types[i]
-			cmp := order.CompareValues(ctx, i, field.Hi.Value, field.Lo.Value, typ)
+			cmp, err := order.CompareValues(ctx, i, field.Hi.Value, field.Lo.Value, typ)
+			if err != nil {
+				return nil, err
+			}
 			fields[i].BoundsAreEqual = cmp == 0
 
-			if !di.unique {
-				fields[i].TargetIsUnique = false
-			}
 			if !field.Hi.Binding || !field.Lo.Binding {
 				// infinity bound
 				fields[i].BoundsAreEqual = false
@@ -1159,7 +1440,7 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 
 			nilBound := field.Lo.Value == nil && field.Hi.Value == nil
 			if foundDiscontinuity || nilBound {
-				// A discontinous variable followed by any restriction
+				// A discontinuous variable followed by any restriction
 				// can partition the key space.
 				isContiguous = false
 			}
@@ -1173,6 +1454,17 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 			SkipRangeMatchCallback: skipRangeMatchCallback,
 			IsContiguous:           isContiguous,
 		}
+	}
+	if (len(di.prefixLengths) > 0 || di.hasCellEncodedField()) && len(pranges) > 1 {
+		// Ranges that GMS made disjoint can share keys once their bounds are cut to prefixes or spatial cells.
+		pranges, err = prolly.MergeIntersectingRanges(ctx, pranges)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// GMS orders ranges by value, which is not the physical order of an index with descending or NULLS LAST columns
+	if err = prolly.SortRangesByStart(ctx, pranges); err != nil {
+		return nil, err
 	}
 	return pranges, nil
 }
@@ -1200,24 +1492,72 @@ func getRangeCutValue(ctx context.Context, cut sql.MySQLRangeCut, typ sql.Type) 
 	return ret, err
 }
 
+// physicalRangeField converts the bounds of `field`, which GMS expresses for a column stored ascending with NULLs
+// first, into the bounds of the same values in a column stored with `order`. Ranges over such a column pass through
+// splitNullsFromRanges first, so `expr` either matches only NULL, matches every value, or excludes NULL.
+func physicalRangeField(order sql.IndexColumnOrder, expr sql.MySQLRangeColumnExpr, field prolly.RangeField) prolly.RangeField {
+	if _, ok := expr.LowerBound.(sql.BelowNull); ok {
+		if _, ok = expr.UpperBound.(sql.AboveNull); ok {
+			nullBound := prolly.Bound{Binding: true, Inclusive: true}
+			field.Lo, field.Hi = nullBound, nullBound
+		} else {
+			field.Lo, field.Hi = prolly.Bound{}, prolly.Bound{}
+		}
+		return field
+	}
+	// the non-NULL values begin just after NULL when NULLs are first, and end just before NULL when they are last
+	nonNullStart, nonNullEnd := prolly.Bound{Binding: true}, prolly.Bound{}
+	if order.NullsLast {
+		nonNullStart, nonNullEnd = nonNullEnd, nonNullStart
+	}
+	lo, hi := field.Lo, field.Hi
+	if order.Descending {
+		lo, hi = hi, lo
+	}
+	if lo.Value == nil {
+		lo = nonNullStart
+	}
+	if hi.Value == nil {
+		hi = nonNullEnd
+	}
+	field.Lo, field.Hi = lo, hi
+	return field
+}
+
+// splitNullsFromRanges applies SplitNullsFromRange to every range in `ranges`.
+func splitNullsFromRanges(ctx context.Context, ranges []sql.MySQLRange, orders []sql.IndexColumnOrder) ([]sql.MySQLRange, error) {
+	res := make([]sql.MySQLRange, 0, len(ranges))
+	for _, r := range ranges {
+		split, err := SplitNullsFromRange(ctx, r, orders)
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, split...)
+	}
+	return res, nil
+}
+
 // SplitNullsFromRange given a sql.Range, splits it up into multiple ranges, where each column expr
 // that could be NULL and non-NULL is replaced with two column expressions, one
 // matching only NULL, and one matching the non-NULL component.
 //
-// This is for building physical scans against storage which does not store
-// NULL contiguous and ordered < non-NULL values.
-func SplitNullsFromRange(r sql.MySQLRange) ([]sql.MySQLRange, error) {
+// This is for building physical scans against storage which does not store NULL contiguous and
+// ordered < non-NULL values, which is the case for the columns of `orders` stored descending or
+// with NULLs last. Unrestricted column exprs are left whole.
+func SplitNullsFromRange(ctx context.Context, r sql.MySQLRange, orders []sql.IndexColumnOrder) ([]sql.MySQLRange, error) {
 	res := []sql.MySQLRange{{}}
 
-	for _, rce := range r {
-		if _, ok := rce.LowerBound.(sql.BelowNull); ok {
+	for i, rce := range r {
+		_, lowerIsNull := rce.LowerBound.(sql.BelowNull)
+		_, unrestricted := rce.UpperBound.(sql.AboveAll)
+		if lowerIsNull && !unrestricted && i < len(orders) && (orders[i].Descending || orders[i].NullsLast) {
 			// May include NULL. Split it and add each non-empty range.
-			withnull, nullok, err := rce.TryIntersect(sql.NullRangeColumnExpr(rce.Typ))
+			withnull, nullok, err := rce.TryIntersect(ctx, sql.NullRangeColumnExpr(rce.Typ))
 			if err != nil {
 				return nil, err
 			}
 			fornull := res[:]
-			withoutnull, withoutnullok, err := rce.TryIntersect(sql.NotNullRangeColumnExpr(rce.Typ))
+			withoutnull, withoutnullok, err := rce.TryIntersect(ctx, sql.NotNullRangeColumnExpr(rce.Typ))
 			if err != nil {
 				return nil, err
 			}

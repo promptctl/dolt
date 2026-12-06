@@ -35,10 +35,10 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/gitcmd"
 )
 
-// Close's git runs on its opener's values without its opener's cancellation:
-// with the opener already cancelled, Close still does its work, and the gc its
-// deadline cancels is reported to the observer the opener carried.
-func TestGitBlobstore_Close_ReportsACancelledGCToItsOpener(t *testing.T) {
+// Teardown's git runs on its opener's values without its opener's cancellation:
+// with the opener already cancelled, Teardown still does its work, and the gc
+// its deadline cancels is reported to the observer the opener carried.
+func TestGitBlobstore_Teardown_ReportsACancelledGCToItsOpener(t *testing.T) {
 	requireGitOnPath(t)
 	realGit, err := exec.LookPath("git")
 	require.NoError(t, err)
@@ -62,6 +62,7 @@ exec "`+realGit+`" "$@"
 	cancel()
 
 	start := time.Now()
+	require.NoError(t, bs.Teardown(ctx))
 	require.NoError(t, bs.Close())
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.Len(t, observed, 1)
@@ -75,10 +76,10 @@ exec "`+realGit+`" "$@"
 }
 
 // A gc that fails reaches the opener's GCFailure observer with its exit status
-// and output, and stays owed: a Close within the hour leaves it, one after the
-// hour runs it again. A gc that succeeds reports nothing and is not owed for a
+// and output, and stays owed: a Teardown within the hour leaves it, one after
+// the hour runs it again. A gc that succeeds reports nothing and is not owed for a
 // day.
-func TestGitBlobstore_Close_ReportsAFailedGCAndLeavesItOwed(t *testing.T) {
+func TestGitBlobstore_Teardown_ReportsAFailedGCAndLeavesItOwed(t *testing.T) {
 	requireGitOnPath(t)
 	realGit, err := exec.LookPath("git")
 	require.NoError(t, err)
@@ -97,13 +98,14 @@ exec "`+realGit+`" "$@"
 	var observed []GCFailure
 	opener := WithGCFailureObserver(ctx, func(f GCFailure) { observed = append(observed, f) })
 	marker := filepath.Join(localRepo.GitDir, ".dolt-gc-last")
-	closeOnce := func() {
+	teardownOnce := func() {
 		bs, err := NewGitBlobstoreWithOptions(opener, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
 		require.NoError(t, err)
+		require.NoError(t, bs.Teardown(ctx))
 		require.NoError(t, bs.Close())
 	}
 
-	closeOnce()
+	teardownOnce()
 	require.Len(t, observed, 1)
 	require.Equal(t, localRepo.GitDir, observed[0].Mirror)
 	require.Equal(t, 3, observed[0].ExitCode)
@@ -112,22 +114,22 @@ exec "`+realGit+`" "$@"
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now().Add(gcRetryInterval-gcInterval), info.ModTime(), time.Minute, "owed again an hour from now")
 
-	closeOnce()
+	teardownOnce()
 	require.Len(t, observed, 1, "a gc that failed within the hour is not tried again yet")
 
 	anHourOn := info.ModTime().Add(-gcRetryInterval - time.Minute)
 	require.NoError(t, os.Chtimes(marker, anHourOn, anHourOn))
 	require.NoError(t, os.Remove(failsFlag))
-	closeOnce()
+	teardownOnce()
 	require.Len(t, observed, 1, "a gc that succeeds reports nothing")
 	info, err = os.Stat(marker)
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now(), info.ModTime(), time.Minute, "a gc that completed is not owed for a day")
 }
 
-// A gc lock Close cannot take, for a reason other than another process
-// holding it, is a GCFailure, not a gc skipped in silence on every Close.
-func TestGitBlobstore_Close_ReportsAGCLockItCouldNotTake(t *testing.T) {
+// A gc lock Teardown cannot take, for a reason other than another process
+// holding it, is a GCFailure, not a gc skipped in silence on every Teardown.
+func TestGitBlobstore_Teardown_ReportsAGCLockItCouldNotTake(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	_, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
@@ -138,14 +140,15 @@ func TestGitBlobstore_Close_ReportsAGCLockItCouldNotTake(t *testing.T) {
 	opener := WithGCFailureObserver(ctx, func(f GCFailure) { observed = append(observed, f) })
 	bs, err := NewGitBlobstoreWithOptions(opener, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
 	require.NoError(t, err)
+	require.NoError(t, bs.Teardown(ctx))
 	require.NoError(t, bs.Close())
 	require.Len(t, observed, 1)
 	require.ErrorContains(t, observed[0].Err, "take gc lock")
 }
 
-// A gc marker Close cannot set is a GCFailure: gc then runs on every later
-// Close, and each says so.
-func TestGitBlobstore_Close_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
+// A gc marker Teardown cannot set is a GCFailure: gc then runs on every later
+// Teardown, and each says so.
+func TestGitBlobstore_Teardown_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	_, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
@@ -158,6 +161,7 @@ func TestGitBlobstore_Close_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
 	opener := WithGCFailureObserver(ctx, func(f GCFailure) { observed = append(observed, f) })
 	bs, err := NewGitBlobstoreWithOptions(opener, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
 	require.NoError(t, err)
+	require.NoError(t, bs.Teardown(ctx))
 	require.NoError(t, bs.Close())
 	require.Len(t, observed, 1)
 	require.Equal(t, localRepo.GitDir, observed[0].Mirror)

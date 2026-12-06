@@ -26,10 +26,12 @@ import (
 	"io"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	git "github.com/dolthub/dolt/go/store/blobstore/internal/git"
+	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 )
 
 type fakeGitAPI struct {
@@ -38,6 +40,7 @@ type fakeGitAPI struct {
 	blobReader          func(ctx context.Context, oid git.OID) (io.ReadCloser, error)
 	fetchRef            func(ctx context.Context, remote string, srcRef string, dstRef string) error
 	pushRefWithLease    func(ctx context.Context, remote string, srcRef string, dstRef string, expectedDstOID git.OID) error
+	forcePushRef        func(ctx context.Context, remote, srcRef, dstRef string) error
 }
 
 func (f fakeGitAPI) TryResolveRefCommit(ctx context.Context, ref string) (git.OID, bool, error) {
@@ -84,6 +87,12 @@ func (f fakeGitAPI) PushRefWithLease(ctx context.Context, remote string, srcRef 
 		panic("unexpected call")
 	}
 	return f.pushRefWithLease(ctx, remote, srcRef, dstRef, expectedDstOID)
+}
+func (f fakeGitAPI) ForcePushRef(ctx context.Context, remote, srcRef, dstRef string) error {
+	if f.forcePushRef == nil {
+		return nil
+	}
+	return f.forcePushRef(ctx, remote, srcRef, dstRef)
 }
 
 func TestGitBlobstoreHelpers_validateAndSizeChunkedParts(t *testing.T) {
@@ -238,4 +247,30 @@ func (t *trackedReadCloser) Close() error {
 		t.onClose()
 	}
 	return nil
+}
+
+func requireRemoteManifest(t *testing.T, ctx context.Context, remoteRepo *gitrepo.Repo, want string) {
+	t.Helper()
+
+	got, _, err := GetBytes(ctx, newBlobstoreOnRemote(t, ctx, remoteRepo), "manifest", AllRange)
+	require.NoError(t, err)
+	require.Equal(t, want, string(got))
+}
+
+func newBlobstoreOnRemote(t *testing.T, ctx context.Context, remoteRepo *gitrepo.Repo) *GitBlobstore {
+	t.Helper()
+
+	localRepo, err := gitrepo.InitBare(ctx, t.TempDir()+"/clone.git")
+	require.NoError(t, err)
+	runner, err := git.NewRunner(localRepo.GitDir)
+	require.NoError(t, err)
+	_, err = runner.Run(ctx, git.RunOptions{}, "remote", "add", "origin", remoteRepo.GitDir)
+	require.NoError(t, err)
+	bs, err := NewGitBlobstoreWithOptions(context.Background(), localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{
+		RemoteName:     "origin",
+		SyncForReadTTL: time.Nanosecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, bs.Close()) })
+	return bs
 }

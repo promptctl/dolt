@@ -81,11 +81,6 @@ type Schema interface {
 	// that column will get converted to equivalent types that can. (Example: text -> varchar)
 	GetKeyDescriptor(vs val.ValueStore) *val.TupleDesc
 
-	// GetKeyDescriptorWithNoConversion returns the a descriptor for the columns used in the key.
-	// Unlike `GetKeyDescriptor`, it doesn't attempt to convert columns if they can't appear in a key,
-	// and returns them as they are.
-	GetKeyDescriptorWithNoConversion(vs val.ValueStore) *val.TupleDesc
-
 	// GetValueDescriptor returns the value tuple descriptor for this schema.
 	GetValueDescriptor(vs val.ValueStore) *val.TupleDesc
 
@@ -101,8 +96,23 @@ type Schema interface {
 	// SetComment sets the table's comment.
 	SetComment(comment string)
 
+	// GetTargetRowSize returns the table's target row size in bytes.
+	// Returns the default (2048) if not explicitly set.
+	GetTargetRowSize() uint16
+
+	// SetTargetRowSize sets the table's target row size.
+	SetTargetRowSize(value uint16)
+
 	// Copy returns a copy of this Schema that can be safely modified independently.
 	Copy() Schema
+
+	// ReplaceColumnTags returns a copy of this Schema with column tags replaced
+	// according to |mapping| (old tag to new tag).
+	//
+	// Secondary indexes, check constraints, primary key ordinals, and table
+	// metadata are preserved rather than rebuilt from columns alone so tag
+	// changes do not silently drop table definitions.
+	ReplaceColumnTags(mapping map[uint64]uint64) (Schema, error)
 }
 
 // ColumnOrder is used in ALTER TABLE statements to change the order of inserted / modified columns.
@@ -198,6 +208,10 @@ func SchemasAreEqual(sch1, sch2 Schema) bool {
 		return false
 	}
 
+	if sch1.GetTargetRowSize() != sch2.GetTargetRowSize() {
+		return false
+	}
+
 	if (sch1.Checks() == nil) != (sch2.Checks() == nil) {
 		return false
 	}
@@ -262,51 +276,86 @@ func GetSharedCols(schema Schema, cmpNames []string, cmpKinds []types.NomsKind) 
 	return shared
 }
 
-// ArePrimaryKeySetsDiffable checks if two schemas are diffable. Assumes the
-// passed in schema are from the same table between commits. If __DOLT__, then
-// it also checks if the underlying SQL types of the columns are equal.
-func ArePrimaryKeySetsDiffable(fromSch, toSch Schema) bool {
-	if fromSch == nil && toSch == nil {
-		return false
-		// Empty case
-	} else if fromSch == nil || fromSch.GetAllCols().Size() == 0 ||
-		toSch == nil || toSch.GetAllCols().Size() == 0 {
-		return true
+// PrimaryKeyComparisonType is the result of ComparePrimaryKeys.
+type PrimaryKeyComparisonType int
+
+const (
+	// PrimaryKeysDiffer means rows cannot be matched by key.
+	PrimaryKeysDiffer PrimaryKeyComparisonType = iota
+
+	// PrimaryKeysSameTags means every key column has the same tag.
+	PrimaryKeysSameTags
+
+	// primaryKeysRetagged means every key column has the same SQL type and the
+	// same tag or name, and some tags differ.
+	primaryKeysRetagged
+)
+
+// ComparePrimaryKeys reports how the primary keys of |fromSchema| and
+// |toSchema| compare.
+//
+// Diffs match rows unless the result is PrimaryKeysDiffer. Merges require
+// PrimaryKeysSameTags, because they match rows by column tag.
+//
+// Two keyless schemas return PrimaryKeysSameTags, since neither has key columns
+// that can differ. A keyed schema against a keyless one returns
+// PrimaryKeysDiffer, and [diff.Stat] rejects that pairing. Nil inputs are
+// handled by [diff.StatForTableDelta].
+func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
+	if fromSchema == nil && toSchema == nil {
+		return PrimaryKeysDiffer
+	}
+	if fromSchema == nil || fromSchema.GetAllCols().Size() == 0 ||
+		toSchema == nil || toSchema.GetAllCols().Size() == 0 {
+		return PrimaryKeysSameTags
 	}
 
-	// Keyless case for comparing
-	if IsKeyless(fromSch) && IsKeyless(toSch) {
-		return true
+	fromPrimaryKeyCols := fromSchema.GetPKCols()
+	toPrimaryKeyCols := toSchema.GetPKCols()
+
+	// No key columns on either side, so no tags can differ.
+	if fromPrimaryKeyCols.Size() == 0 && toPrimaryKeyCols.Size() == 0 {
+		return PrimaryKeysSameTags
 	}
 
-	cc1 := fromSch.GetPKCols()
-	cc2 := toSch.GetPKCols()
-
-	if cc1.Size() != cc2.Size() {
-		return false
+	if fromPrimaryKeyCols.Size() != toPrimaryKeyCols.Size() {
+		return PrimaryKeysDiffer
 	}
 
-	for i := 0; i < cc1.Size(); i++ {
-		c1 := cc1.GetByIndex(i)
-		c2 := cc2.GetByIndex(i)
-		if (c1.Tag != c2.Tag) || (c1.IsPartOfPK != c2.IsPartOfPK) {
-			return false
+	comparison := PrimaryKeysSameTags
+	for i := 0; i < fromPrimaryKeyCols.Size(); i++ {
+		// Pointers avoid copying the large Column struct on each iteration.
+		fromCol := &fromPrimaryKeyCols.cols[i]
+		toCol := &toPrimaryKeyCols.cols[i]
+		if !fromCol.TypeInfo.ToSqlType().Equals(toCol.TypeInfo.ToSqlType()) {
+			return PrimaryKeysDiffer
 		}
-		if !c1.TypeInfo.ToSqlType().Equals(c2.TypeInfo.ToSqlType()) {
-			return false
+		if fromCol.Tag == toCol.Tag {
+			continue
 		}
+		if strings.ToLower(fromCol.Name) != strings.ToLower(toCol.Name) {
+			return PrimaryKeysDiffer
+		}
+		// MapSchemaBasedOnTagAndName matches target columns by tag first. A target
+		// column holding fromCol's tag under another name would get its values.
+		if tagCol, ok := toPrimaryKeyCols.GetByTag(fromCol.Tag); ok &&
+			strings.ToLower(tagCol.Name) != strings.ToLower(fromCol.Name) {
+			return PrimaryKeysDiffer
+		}
+		comparison = primaryKeysRetagged
 	}
 
-	return true
+	return comparison
 }
 
 // MapSchemaBasedOnTagAndName can be used to map column values from one schema
 // to another schema. A primary key column in |inSch| is mapped to |outSch| if
-// they share the same tag. A non-primary key column in |inSch| is mapped to
-// |outSch| purely based on the name. It returns ordinal mappings that can be
-// use to map key, value val.Tuple's of schema |inSch| to |outSch|. The first
-// ordinal map is for keys, and the second is for values. If a column of |inSch|
-// is missing in |outSch| then that column's index in the ordinal map holds -1.
+// they share the same tag, or the same name and same type. A non-primary key
+// column in |inSch| is mapped to |outSch| purely based on the name. It returns
+// ordinal mappings that can be used to map key, value val.Tuple's of schema
+// |inSch| to |outSch|. The first ordinal map is for keys, and the second is
+// for values. If a column of |inSch| is missing in |outSch| then that column's
+// index in the ordinal map holds -1.
 func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.OrdinalMapping, error) {
 	keyMapping := make([]int, inSch.GetPKCols().Size())
 
@@ -315,10 +364,18 @@ func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.O
 		return keyMapping, make([]int, inSch.GetNonPKCols().Size()), nil
 	}
 
-	// TAGS: Use of tags here is confined to a single table
+	// Search for the PK by tag first; if not found, search by name, but ensure the type still matches
 	err := inSch.GetPKCols().Iter(func(tag uint64, col Column) (stop bool, err error) {
 		i := inSch.GetPKCols().TagToIdx[tag]
-		if foundCol, ok := outSch.GetPKCols().GetByTag(tag); ok {
+		foundCol, ok := outSch.GetPKCols().GetByTag(tag)
+		if !ok {
+			foundCol, ok = outSch.GetPKCols().GetByNameCaseInsensitive(col.Name)
+			if ok {
+				ok = foundCol.TypeInfo.ToSqlType().Equals(col.TypeInfo.ToSqlType())
+			}
+		}
+
+		if ok {
 			j := outSch.GetPKCols().TagToIdx[foundCol.Tag]
 			keyMapping[i] = j
 		} else {

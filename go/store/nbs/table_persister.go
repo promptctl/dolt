@@ -29,7 +29,6 @@ import (
 	"errors"
 	"io"
 	"sort"
-	"time"
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/chunks"
@@ -39,6 +38,28 @@ import (
 var errCacheMiss = errors.New("index cache miss")
 
 type cleanupFunc func()
+
+// openOpts are the per-open choices a caller can make about how thoroughly a
+// table file is checked on the way in. The zero value is what every read path
+// wants; the extra checks belong to the paths which admit a file into the
+// store, where paying for them once buys a file that is then read many times.
+type openOpts struct {
+	// deepValidate asks for the index checks that the read path does not
+	// itself depend on, on top of the structural ones every parse runs. See
+	// [onHeapTableIndex.deepValidate]: today that is re-deriving the file's
+	// name from the suffixes in its index, and confirming the ordinals are a
+	// permutation rather than merely in range.
+	//
+	// These checks catch some forms of corruption which a reader will
+	// silently tolerate, so they are worth their cost when a file is
+	// entering the store. The cost is currently dominated by the sha512
+	// over the suffixes.
+	//
+	// Archive files honor this option too. They have no checksum over
+	// their index, so they scan it instead. See
+	// [archiveReader.deepValidate].
+	deepValidate bool
+}
 
 // tablePersister allows interaction with persistent storage. It provides
 // primitives for pushing the contents of a memTable to persistent storage,
@@ -56,31 +77,39 @@ type tablePersister interface {
 	// they are no longer needed.
 	ConjoinAll(ctx context.Context, behavior dherrors.FatalBehavior, sources chunkSources, stats *Stats) (chunkSource, cleanupFunc, error)
 
-	// Open a table named |name|, containing |chunkCount| chunks.
-	Open(ctx context.Context, name hash.Hash, chunkCount uint32, stats *Stats) (chunkSource, error)
+	// Open a table named |name|, containing |chunkCount| chunks, checking it
+	// on the way in as |opts| asks.
+	Open(ctx context.Context, name hash.Hash, chunkCount uint32, opts openOpts, stats *Stats) (chunkSource, error)
 
-	// Exists checks if a table named |name| exists.
-	Exists(ctx context.Context, name string, chunkCount uint32, stats *Stats) (bool, error)
+	// Exists checks if a table named |name| exists. If the file exists, the
+	// returned handle keeps it protected from pruning until closed.
+	Exists(ctx context.Context, name string, chunkCount uint32, stats *Stats) (bool, io.Closer, error)
 
-	// PruneTableFiles deletes table files which the persister would normally be responsible for and
-	// which are not in the included |keeper| set and have not be written or modified more recently
-	// than the provided |mtime|.
-	PruneTableFiles(ctx context.Context, keeper func() []hash.Hash, mtime time.Time) error
+	// PruneTableFiles deletes old table files that are no longer referenced.
+	// For fs-backed persisters, it deletes any file in the directory that is
+	// not currently open (in openFiles) and not pending (recently landed but
+	// not yet opened). Callers must not hold any pending file handles across
+	// a PruneTableFiles call.
+	PruneTableFiles(ctx context.Context) error
 
 	AccessMode() chunks.ExclusiveAccessMode
 
 	io.Closer
+
+	Teardown(ctx context.Context) error
 }
 
 type tableFilePersister interface {
 	tablePersister
 
 	// CopyTableFile copies the table file with the given fileId from the reader to the TableFileStore.
+	// It returns a handle that keeps the file alive (protected from pruning) until closed.
+	// The caller must keep the handle open until the file has been Open'd or is no longer needed.
 	//
 	// |splitOffset| is the offset in bytes within the file where the file is split between data and the index/footer.
 	// This is only used for the blob store persister, as it stores the data and index/footer in separate blobs. In the
 	// event that splitOffset is 0, the blob store persister will upload the entire file as a single blob.
-	CopyTableFile(ctx context.Context, r io.Reader, fileId string, fileSz uint64, splitOffset uint64) error
+	CopyTableFile(ctx context.Context, r io.Reader, fileId string, fileSz uint64, splitOffset uint64) (io.Closer, error)
 
 	// Path returns the file system path. Use CopyTableFile instead of Path to
 	// copy a file to the TableFileStore. Path cannot be removed because it's used
@@ -89,8 +118,13 @@ type tableFilePersister interface {
 }
 
 type movingTableFilePersister interface {
-	TryMoveCmpChunkTableWriter(ctx context.Context, filename string, w GenericTableWriter) error
+	TryMoveCmpChunkTableWriter(ctx context.Context, filename string, w GenericTableWriter) (io.Closer, error)
 }
+
+// noopPendingHandle is returned by non-fs persisters that don't need file tracking.
+type noopPendingHandle struct{}
+
+func (noopPendingHandle) Close() error { return nil }
 
 type chunkSourcesByDescendingDataSize struct {
 	sws []sourceWithSize
@@ -116,7 +150,7 @@ type sourceWithSize struct {
 }
 
 func newSourceWithSize(src chunkSource) (res sourceWithSize, isArchive bool, err error) {
-	aSrc, ok := src.(archiveChunkSource)
+	aSrc, ok := src.(*archiveChunkSource)
 	if !ok {
 		index, err := src.index()
 		if err != nil {
@@ -249,13 +283,7 @@ func planTableConjoin(ctx context.Context, sources []sourceWithSize, q MemoryQuo
 			prefixIndexRecs = append(prefixIndexRecs, rec)
 		}
 
-		var cnt uint32
-		cnt, err = sws.source.count()
-		if err != nil {
-			return compactionPlan{}, err
-		}
-
-		ordinalOffset += cnt
+		ordinalOffset += sws.source.count()
 
 		if onHeap, ok := index.(onHeapTableIndex); ok {
 			// TODO: copy the lengths and suffixes as a byte-copy from src BUG #3438

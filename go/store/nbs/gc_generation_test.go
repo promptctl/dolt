@@ -37,7 +37,7 @@ import (
 
 // refsTo reads a test chunk's references off its own bytes: a chunk written
 // as "->" followed by an address references the chunk at that address.
-func refsTo(c chunks.Chunk) chunks.GetAddrsCb {
+func refsTo(c chunks.Chunk) chunks.InsertAddrsCb {
 	return func(ctx context.Context, addrs hash.HashSet, _ chunks.PendingRefExists) error {
 		if target, ok := strings.CutPrefix(string(c.Data()), "->"); ok {
 			addrs.Insert(hash.Parse(target))
@@ -60,9 +60,13 @@ func writeTableOf(t *testing.T, ctx context.Context, st *NomsBlockStore, cs ...c
 	}
 	table, addr, err := buildTable(data)
 	require.NoError(t, err)
-	require.NoError(t, st.WriteTableFile(ctx, addr.String(), 0, len(cs), nil, func() (io.ReadCloser, uint64, error) {
+	pending, err := st.WriteTableFile(ctx, addr.String(), 0, len(cs), nil, func() (io.ReadCloser, uint64, error) {
 		return io.NopCloser(bytes.NewReader(table)), uint64(len(table)), nil
-	}))
+	})
+	require.NoError(t, err)
+	// The handle keeps the written file from being collected before the test
+	// adds it to the manifest.
+	t.Cleanup(func() { require.NoError(t, pending.Close()) })
 	return map[string]int{addr.String(): len(cs)}
 }
 

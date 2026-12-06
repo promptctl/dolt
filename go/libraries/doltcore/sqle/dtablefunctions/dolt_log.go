@@ -15,37 +15,40 @@
 package dtablefunctions
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/mysql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions/commitwalk"
-	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
-	"github.com/dolthub/dolt/go/libraries/utils/gpg"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
 const logTableDefaultRowCount = 10
 
-// LogTableFunctionArgs represents the information derived from arguments to DOLT_LOG(...)
-// It is created once at build time to determine the table schema (ignoring arguments that must be deferred)
-// It is created again at execution time, this time incorporating deferred arguments.
+// LogTableFunctionArgs represents the information derived from arguments to DOLT_LOG(...).
+// The schema is fixed; the parents and signature columns are populated only when --parents
+// and --show-signature are passed.
 type LogTableFunctionArgs struct {
-	decoration      string
 	revisionStrs    []string
 	notRevisionStrs []string
 	tableNames      []string
 	minParents      int
+	decoration      string
 	showParents     bool
 	showSignature   bool
+	allRefs         bool
 }
 
 // Name implements the sql.TableFunction interface
@@ -136,16 +139,25 @@ func (ltfa *LogTableFunctionArgs) addOptions(ctx *sql.Context, expressions []sql
 	}
 
 	ltfa.minParents = minParents
+
 	ltfa.showParents = apr.Contains(cli.ParentsFlag)
 	ltfa.showSignature = apr.Contains(cli.ShowSignatureFlag)
+	ltfa.allRefs = apr.Contains(cli.AllFlag)
 
-	decorateOption := apr.GetValueOrDefault(cli.DecorateFlag, "auto")
-	switch decorateOption {
-	case "short", "full", "auto", "no":
-	default:
-		return sql.ErrInvalidArgumentDetails.New(ltfa.Name(), fmt.Sprintf("invalid --decorate option: %s", decorateOption))
+	// Default to short so ad-hoc SQL callers see refs without an extra flag. auto has no
+	// defined meaning here because the server has no tty signal, so accept it for back
+	// compatibility with older dolt clients but warn and downgrade to short.
+	ltfa.decoration = apr.GetValueOrDefault(cli.DecorateFlag, cli.DecorateShort)
+	if err := cli.ValidateDecorateOption(ltfa.decoration); err != nil {
+		return sql.ErrInvalidArgumentDetails.New(ltfa.Name(), err.Error())
 	}
-	ltfa.decoration = decorateOption
+	if ltfa.decoration == cli.DecorateAuto {
+		// Warn only on the execution pass so deferred-parse callers see exactly one warning.
+		if !deferExpressions {
+			ctx.Warn(mysql.ERWarnDeprecatedSyntax, "--%s=auto has no defined meaning in SQL contexts; defaulting to short", cli.DecorateFlag)
+		}
+		ltfa.decoration = cli.DecorateShort
+	}
 
 	// store revision strs directly from cli parse instead of mapping back exprs
 	// avoid circular conv expr -> str -> expr, downstream
@@ -173,15 +185,6 @@ var _ sql.TableFunction = (*LogTableFunction)(nil)
 var _ sql.ExecSourceRel = (*LogTableFunction)(nil)
 var _ sql.AuthorizationCheckerNode = (*LogTableFunction)(nil)
 
-var logTableSchema = sql.Schema{
-	&sql.Column{Name: "commit_hash", Type: types.Text},
-	&sql.Column{Name: "committer", Type: types.Text},
-	&sql.Column{Name: "email", Type: types.Text},
-	&sql.Column{Name: "date", Type: types.Datetime3},
-	&sql.Column{Name: "message", Type: types.Text},
-	&sql.Column{Name: "commit_order", Type: types.Uint64},
-}
-
 // NewInstance creates a new instance of TableFunction interface
 func (ltf *LogTableFunction) NewInstance(ctx *sql.Context, db sql.Database, expressions []sql.Expression) (sql.Node, error) {
 	newInstance := &LogTableFunction{
@@ -203,7 +206,7 @@ func (ltf *LogTableFunction) Database() sql.Database {
 
 // DataLength estimates total data size for query planning.
 func (ltf *LogTableFunction) DataLength(ctx *sql.Context) (uint64, error) {
-	numBytesPerRow := schema.SchemaAvgLength(ltf.Schema())
+	numBytesPerRow := schema.SchemaAvgLength(ltf.Schema(ctx))
 	numRows, _, err := ltf.RowCount(ctx)
 	if err != nil {
 		return 0, err
@@ -265,12 +268,16 @@ func (ltf *LogTableFunction) getOptionsString() string {
 		options = append(options, fmt.Sprintf("--%s", cli.ParentsFlag))
 	}
 
+	if ltf.decoration != "" && ltf.decoration != cli.DecorateShort {
+		options = append(options, fmt.Sprintf("--%s %s", cli.DecorateFlag, ltf.decoration))
+	}
+
 	if ltf.showSignature {
 		options = append(options, fmt.Sprintf("--%s", cli.ShowSignatureFlag))
 	}
 
-	if len(ltf.decoration) > 0 && ltf.decoration != "auto" {
-		options = append(options, fmt.Sprintf("--%s %s", cli.DecorateFlag, ltf.decoration))
+	if ltf.allRefs {
+		options = append(options, fmt.Sprintf("--%s", cli.AllFlag))
 	}
 
 	if len(ltf.tableNames) > 0 {
@@ -281,20 +288,8 @@ func (ltf *LogTableFunction) getOptionsString() string {
 }
 
 // Schema implements the sql.Node interface.
-func (ltf *LogTableFunction) Schema() sql.Schema {
-	logSchema := logTableSchema
-
-	if ltf.showParents {
-		logSchema = append(logSchema, &sql.Column{Name: "parents", Type: types.Text})
-	}
-	if shouldDecorateWithRefs(ltf.decoration) {
-		logSchema = append(logSchema, &sql.Column{Name: "refs", Type: types.Text})
-	}
-	if ltf.showSignature {
-		logSchema = append(logSchema, &sql.Column{Name: "signature", Type: types.Text})
-	}
-
-	return logSchema
+func (ltf *LogTableFunction) Schema(_ *sql.Context) sql.Schema {
+	return dtables.LogTableSchema
 }
 
 // Children implements the sql.Node interface.
@@ -303,7 +298,7 @@ func (ltf *LogTableFunction) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (ltf *LogTableFunction) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (ltf *LogTableFunction) WithChildren(_ *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) != 0 {
 		return nil, fmt.Errorf("unexpected children")
 	}
@@ -312,6 +307,7 @@ func (ltf *LogTableFunction) WithChildren(children ...sql.Node) (sql.Node, error
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (ltf *LogTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
+	baseDB := plan.CheckPrivilegeNameForDatabase(ltf.database)
 	tblNames, err := ltf.database.GetTableNames(ctx)
 	if err != nil {
 		return false
@@ -319,7 +315,7 @@ func (ltf *LogTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.Privilege
 
 	var operations []sql.PrivilegedOperation
 	for _, tblName := range tblNames {
-		subject := sql.PrivilegeCheckSubject{Database: ltf.database.Name(), Table: tblName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tblName}
 		operations = append(operations, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
 
@@ -343,7 +339,7 @@ func getDoltArgs(ctx *sql.Context, expressions []sql.Expression, tableName strin
 			return nil, err
 		}
 
-		if !types.IsText(expr.Type()) {
+		if !types.IsText(expr.Type(ctx)) {
 			return args, sql.ErrInvalidArgumentDetails.New(tableName, expr.String())
 		}
 
@@ -361,7 +357,7 @@ func getDoltArgs(ctx *sql.Context, expressions []sql.Expression, tableName strin
 }
 
 // WithExpressions returns copy with expressions stored and revision strings cleared.
-func (ltf *LogTableFunction) WithExpressions(exprs ...sql.Expression) (sql.Node, error) {
+func (ltf *LogTableFunction) WithExpressions(_ *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
 	newLtf := *ltf
 	newLtf.argumentExprs = exprs
 	newLtf.revisionStrs = nil
@@ -381,17 +377,13 @@ func isDeferredExpression(expr sql.Expression) bool {
 }
 
 // deferExpressions stores the input expressions for later evaluation during execution.
-// This table function violates SQL analyzer principles by evaluating expressions
-// during analysis. This is necessary because the schema changes based on what
-// arguments are supplied (e.g., --parent), and the schema needs to be known
-// during analysis time. Bind variables are skipped over during the initial analysis
-// of the prepared statement, and get fully resolved when they are bound when the
-// prepared statement is later executed.
+// Literal arguments are parsed during analysis so revision and filter validation can fail early.
+// Bind variables are skipped during analysis and re-parsed at execution time once they are bound.
 func (ltf *LogTableFunction) deferExpressions(ctx *sql.Context, expressions ...sql.Expression) (sql.Node, error) {
 	hasDeferredExpression := false
 	var err error
 	for _, expr := range expressions {
-		sql.Inspect(expr, func(expr sql.Expression) bool {
+		sql.Inspect(ctx, expr, func(ctx *sql.Context, expr sql.Expression) bool {
 			// functions are not allowed as arguments
 			if _, ok := expr.(sql.FunctionExpression); ok {
 				err = ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
@@ -399,6 +391,10 @@ func (ltf *LogTableFunction) deferExpressions(ctx *sql.Context, expressions ...s
 			}
 			// also check for UnresolvedFunction which might not implement FunctionExpression
 			if _, ok := expr.(*expression.UnresolvedFunction); ok {
+				err = ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
+				return false
+			}
+			if _, ok := expr.(*plan.Subquery); ok {
 				err = ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
 				return false
 			}
@@ -412,14 +408,12 @@ func (ltf *LogTableFunction) deferExpressions(ctx *sql.Context, expressions ...s
 		return nil, err
 	}
 
-	node, _ := ltf.WithExpressions(expressions...)
+	node, _ := ltf.WithExpressions(ctx, expressions...)
 	newLtf := *node.(*LogTableFunction)
 
 	// Parse literal arguments for schema determination during analysis phase
-	// getDoltArgs will skip bind variables and GetFields (can't evaluate them yet)
-	// only return errors if no bind variables exist (incomplete args are expected with bind vars)
-	// TODO: schema-affecting flags as bind variables don't add columns to schema
-	// this may be a common problem for dynamic table functions that need execution-time schema changes
+	// getDoltArgs skips bind variables and GetFields since they are not evaluable yet.
+	// Errors are surfaced only when no deferred expressions remain, since incomplete args are expected with bind vars.
 	err = newLtf.addOptions(ctx, newLtf.argumentExprs, nil, true)
 	if err != nil && !hasDeferredExpression {
 		return nil, err
@@ -488,28 +482,33 @@ func (ltf *LogTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter
 		return commit.NumParents() >= ltf.minParents, nil
 	}
 
-	cHashToRefs, err := getCommitHashToRefs(ctx, sqledb.DbData().Ddb, ltf.decoration)
+	cHashToRefs, err := dtables.GetCommitHashToRefs(ctx, sqledb.DbData().Ddb, args.decoration)
 	if err != nil {
 		return nil, err
 	}
 
-	var commits []*doltdb.Commit
-	if len(revisionValStrs) == 0 {
-		// If no revisions given, use session head
-		commit, err = sess.GetHeadCommit(ctx, sqledb.RevisionQualifiedName())
+	// If no revision is specified, default to HEAD. Also include HEAD if --all is specified, like git
+	// log --all, so a detached head is walked even when no ref points to it.
+	var sessionHead *doltdb.Commit
+	if len(revisionValStrs) == 0 || args.allRefs {
+		sessionHead, err = sess.GetHeadCommit(ctx, sqledb.RevisionQualifiedName())
 		if err != nil {
 			return nil, err
 		}
-		commits = append(commits, commit)
+	}
+
+	var commits []*doltdb.Commit
+	if len(revisionValStrs) == 0 {
+		commits = append(commits, sessionHead)
 	}
 
 	dbName := sess.Session.GetCurrentDatabase()
 	headRef, err := sess.CWBHeadRef(ctx, dbName)
-	if err == doltdb.ErrOperationNotSupportedInDetachedHead {
-		// In detached HEAD state, we can still resolve commits without a branch ref
+	if err != nil {
+		if !errors.Is(err, doltdb.ErrOperationNotSupportedInDetachedHead) {
+			return nil, err
+		}
 		headRef = nil
-	} else if err != nil {
-		return nil, err
 	}
 
 	for _, revisionStr := range revisionValStrs {
@@ -549,105 +548,110 @@ func (ltf *LogTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter
 		notCommits = append(notCommits, notCommit)
 	}
 
+	rowOpts := dtables.LogRowOptions{ShowParents: args.showParents, ShowSignature: args.showSignature}
+	ddb := sqledb.DbData().Ddb
+
+	if args.allRefs {
+		refHeads, err := refHeadCommits(ctx, ddb)
+		if err != nil {
+			return nil, err
+		}
+		// Append after the explicit revisions: for A...B, the merge base lookup below reads A and B
+		// from commits[0] and commits[1].
+		commits, err = appendUniqueCommits(commits, append([]*doltdb.Commit{sessionHead}, refHeads...))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var headHash hash.Hash
+	if args.allRefs {
+		headHash, err = sessionHead.HashOf()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if threeDot {
-		mergeBase, err := merge.MergeBase(ctx, commits[0], commits[1])
+		// Like git log A...B, exclude every merge base, so that no commit reachable from both sides is listed.
+		mergeBases, err := doltdb.GetCommitAncestors(ctx, commits[0], commits[1])
 		if err != nil {
 			return nil, err
 		}
-
-		mergeCs, err := doltdb.NewCommitSpec(mergeBase.String())
-		if err != nil {
-			return nil, err
+		for _, optCmt := range mergeBases {
+			mergeCommit, ok := optCmt.ToCommit()
+			if !ok {
+				return nil, doltdb.ErrGhostCommitEncountered
+			}
+			notCommits = append(notCommits, mergeCommit)
 		}
 
-		// Use merge base as excluding commit
-		optCmt, err := sqledb.DbData().Ddb.Resolve(ctx, mergeCs, nil)
-		if err != nil {
-			return nil, err
-		}
-		mergeCommit, ok := optCmt.ToCommit()
-		if !ok {
-			return nil, doltdb.ErrGhostCommitEncountered
-		}
-
-		notCommits = append(notCommits, mergeCommit)
-
-		return ltf.NewDotDotLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames)
+		return ltf.NewDotDotLogTableFunctionRowIter(ctx, ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, rowOpts, headHash)
 	}
 
-	if len(revisionValStrs) <= 1 && len(notRevisionValStrs) == 0 {
-		return ltf.NewLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits[0], matchFunc, cHashToRefs, ltf.tableNames)
+	if len(commits) == 1 && len(notCommits) == 0 {
+		return ltf.NewLogTableFunctionRowIter(ctx, ddb, commits[0], matchFunc, cHashToRefs, ltf.tableNames, rowOpts)
 	}
 
-	return ltf.NewDotDotLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames)
+	return ltf.NewDotDotLogTableFunctionRowIter(ctx, ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, rowOpts, headHash)
 }
 
-// getCommitHashToRefs builds map of commit hashes to branch/tag names for decoration.
-func getCommitHashToRefs(ctx *sql.Context, ddb *doltdb.DoltDB, decoration string) (map[hash.Hash][]string, error) {
-	cHashToRefs := map[hash.Hash][]string{}
-
-	// Get all branches
-	branches, err := ddb.GetBranchesWithHashes(ctx)
+// refHeadCommits returns the commit of each ref in |ddb| that points to a commit, so stashes are skipped.
+func refHeadCommits(ctx *sql.Context, ddb *doltdb.DoltDB) ([]*doltdb.Commit, error) {
+	refs, err := ddb.GetHeadRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, b := range branches {
-		refName := b.Ref.String()
-		if decoration != "full" {
-			refName = b.Ref.GetPath() // trim out "refs/heads/"
+	commits := make([]*doltdb.Commit, 0, len(refs))
+	for _, r := range refs {
+		commit, err := ddb.ResolveCommitRef(ctx, r)
+		if err != nil {
+			return nil, err
 		}
-		cHashToRefs[b.Hash] = append(cHashToRefs[b.Hash], refName)
+		commits = append(commits, commit)
 	}
-
-	// Get all remote branches
-	remotes, err := ddb.GetRemotesWithHashes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range remotes {
-		refName := r.Ref.String()
-		if decoration != "full" {
-			refName = r.Ref.GetPath() // trim out "refs/remotes/"
-		}
-		cHashToRefs[r.Hash] = append(cHashToRefs[r.Hash], refName)
-	}
-
-	// Get all tags
-	tags, err := ddb.GetTagRefsWithHashes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, t := range tags {
-		tagName := t.Ref.String()
-		if decoration != "full" {
-			tagName = t.Ref.GetPath() // trim out "refs/tags/"
-		}
-		tagName = fmt.Sprintf("tag: %s", tagName)
-		cHashToRefs[t.Hash] = append(cHashToRefs[t.Hash], tagName)
-	}
-
-	return cHashToRefs, nil
+	return commits, nil
 }
 
-//------------------------------------
-// logTableFunctionRowIter
-//------------------------------------
+// appendUniqueCommits appends each commit in |toAdd| to |commits| unless a commit with the same hash is
+// already present.
+func appendUniqueCommits(commits []*doltdb.Commit, toAdd []*doltdb.Commit) ([]*doltdb.Commit, error) {
+	seen := make(map[hash.Hash]struct{}, len(commits)+len(toAdd))
+	for _, commit := range commits {
+		h, err := commit.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		seen[h] = struct{}{}
+	}
+	for _, commit := range toAdd {
+		h, err := commit.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		commits = append(commits, commit)
+	}
+	return commits, nil
+}
 
 var _ sql.RowIter = (*logTableFunctionRowIter)(nil)
 
 // logTableFunctionRowIter is a sql.RowIter implementation which iterates over each commit as if it's a row in the table.
 type logTableFunctionRowIter struct {
-	child         doltdb.CommitItr[*sql.Context]
-	cHashToRefs   map[hash.Hash][]string
-	decoration    string
-	tableNames    []string
-	headHash      hash.Hash
-	showParents   bool
-	showSignature bool
+	child       doltdb.CommitItr[*sql.Context]
+	cHashToRefs map[hash.Hash][]string
+	tableNames  []string
+	headHash    hash.Hash
+	rowOpts     dtables.LogRowOptions
 }
 
-// NewLogTableFunctionRowIter creates iterator for single commit history traversal.
-func (ltf *LogTableFunction) NewLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commit *doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string) (*logTableFunctionRowIter, error) {
+// NewLogTableFunctionRowIter creates iterator for single commit history traversal. |rowOpts|
+// selects which opt-in columns the iterator should populate.
+func (ltf *LogTableFunction) NewLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commit *doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string, rowOpts dtables.LogRowOptions) (*logTableFunctionRowIter, error) {
 	h, err := commit.HashOf()
 	if err != nil {
 		return nil, err
@@ -659,18 +663,18 @@ func (ltf *LogTableFunction) NewLogTableFunctionRowIter(ctx *sql.Context, ddb *d
 	}
 
 	return &logTableFunctionRowIter{
-		child:         child,
-		showParents:   ltf.showParents,
-		showSignature: ltf.showSignature,
-		decoration:    ltf.decoration,
-		cHashToRefs:   cHashToRefs,
-		headHash:      h,
-		tableNames:    tableNames,
+		child:       child,
+		cHashToRefs: cHashToRefs,
+		headHash:    h,
+		tableNames:  tableNames,
+		rowOpts:     rowOpts,
 	}, nil
 }
 
-// NewDotDotLogTableFunctionRowIter creates iterator for range queries with inclusion/exclusion commits.
-func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commits []*doltdb.Commit, excludingCommits []*doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string) (*logTableFunctionRowIter, error) {
+// NewDotDotLogTableFunctionRowIter creates iterator for range queries with inclusion/exclusion
+// commits. |rowOpts| selects which opt-in columns the iterator should populate. |headHash| is the
+// commit decorated as HEAD; when it is empty and there is a single start commit, that commit is used.
+func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commits []*doltdb.Commit, excludingCommits []*doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string, rowOpts dtables.LogRowOptions, headHash hash.Hash) (*logTableFunctionRowIter, error) {
 	hashes := make([]hash.Hash, len(commits))
 	for i, commit := range commits {
 		h, err := commit.HashOf()
@@ -694,34 +698,29 @@ func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, 
 		return nil, err
 	}
 
-	var headHash hash.Hash
-
-	if len(hashes) == 1 {
+	if headHash.IsEmpty() && len(hashes) == 1 {
 		headHash = hashes[0]
 	}
 
 	return &logTableFunctionRowIter{
-		child:         child,
-		showParents:   ltf.showParents,
-		showSignature: ltf.showSignature,
-		decoration:    ltf.decoration,
-		cHashToRefs:   cHashToRefs,
-		headHash:      headHash,
-		tableNames:    tableNames,
+		child:       child,
+		cHashToRefs: cHashToRefs,
+		headHash:    headHash,
+		tableNames:  tableNames,
+		rowOpts:     rowOpts,
 	}, nil
 }
 
 // Next retrieves the next row. It will return io.EOF if it's the last row.
 // After retrieving the last row, Close will be automatically closed.
 func (itr *logTableFunctionRowIter) Next(ctx *sql.Context) (sql.Row, error) {
-	var commitHash hash.Hash
 	var commit *doltdb.Commit
 	var optCmt *doltdb.OptionalCommit
 	var meta *datas.CommitMeta
 	var height uint64
 	var err error
 	for {
-		commitHash, optCmt, meta, height, err = itr.child.Next(ctx)
+		_, optCmt, meta, height, err = itr.child.Next(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -808,78 +807,12 @@ func (itr *logTableFunctionRowIter) Next(ctx *sql.Context) (sql.Row, error) {
 		}
 	}
 
-	row := sql.NewRow(commitHash.String(), meta.Name, meta.Email, meta.Time(), meta.Description, height)
-
-	if itr.showParents {
-		prStr, err := getParentsString(ctx, commit)
-		if err != nil {
-			return nil, err
-		}
-		row = append(row, prStr)
-	}
-
-	if shouldDecorateWithRefs(itr.decoration) {
-		branchNames := itr.cHashToRefs[commitHash]
-		isHead := itr.headHash == commitHash
-		row = append(row, getRefsString(branchNames, isHead))
-	}
-
-	if itr.showSignature {
-		if len(meta.Signature) > 0 {
-			out, err := gpg.Verify(ctx, []byte(meta.Signature))
-			if err != nil {
-				return nil, err
-			}
-			row = append(row, string(out))
-		} else {
-			row = append(row, "")
-		}
-	}
-
-	return row, nil
+	return dtables.BuildLogTableRow(ctx, commit, meta, height, itr.cHashToRefs, itr.headHash, itr.rowOpts)
 }
 
 // Close releases any resources held by the iterator.
 func (itr *logTableFunctionRowIter) Close(_ *sql.Context) error {
 	return nil
-}
-
-// getRefsString formats branch names into display string with parentheses.
-func getRefsString(branchNames []string, isHead bool) string {
-	if len(branchNames) == 0 {
-		return ""
-	}
-	var refStr string
-	if isHead {
-		refStr += "HEAD -> "
-	}
-	refStr += strings.Join(branchNames, ", ")
-
-	return refStr
-}
-
-// getParentsString returns space-separated parent commit hashes.
-func getParentsString(ctx *sql.Context, cm *doltdb.Commit) (string, error) {
-	parents, err := cm.ParentHashes(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	var prStr string
-	for i, h := range parents {
-		prStr += h.String()
-		if i < len(parents)-1 {
-			prStr += ", "
-		}
-	}
-
-	return prStr, nil
-}
-
-// Default ("auto") for the dolt_log table function is "no"
-// shouldDecorateWithRefs returns true if decoration setting enables ref display.
-func shouldDecorateWithRefs(decoration string) bool {
-	return decoration == "full" || decoration == "short"
 }
 
 // didTableChangeBetweenRootValues checks if the given table changed between the two given root values.

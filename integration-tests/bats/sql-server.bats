@@ -53,26 +53,24 @@ EOF
     done
 }
 
-@test "sql-server: committer is sql user" {
+@test "sql-server: committer is dolt config user for local dolt client connections" {
   # Start a SQL-server and add a new user "user1"
   cd repo1
   start_sql_server
   dolt sql -q "create user user1@'%';"
   dolt sql -q "grant all privileges on *.* to user1@'%';"
 
-  # By default, commits will be authored by the current sql user (user1)
   dolt -u user1 sql -q "create table t2(pk int primary key);"
   dolt -u user1 sql -q "call dolt_commit('-Am', 'committing as user1');"
-  run dolt -u user1 sql -q "select committer, email, message from dolt_log limit 1;"
-  [ $status -eq 0 ]
-  [[ $output =~ "| user1     | user1@% | committing as user1 |" ]] || false
+  run dolt -u user1 sql -q "select committer, email, message from dolt_log limit 1;" -r csv
+  [ "$status" -eq 0 ]
+  [[ $output =~ "Bats Tests,bats@email.fake,committing as user1" ]] || false
 
-  # If --author is explicitly provided, then always use that, even if dolt_sql_user_is_committer is enabled
   dolt -u user1 sql -q "create table t3(pk int primary key);"
   dolt -u user1 sql -q "call dolt_commit('--author', 'barbie <barbie@plastic.com>', '-Am', 'committing as barbie');"
-  run dolt -u user1 sql -q "select committer, email, message from dolt_log limit 1;"
-  [ $status -eq 0 ]
-  [[ $output =~ "| barbie    | barbie@plastic.com | committing as barbie |" ]] || false
+  run dolt -u user1 sql -q "select author, author_email, message, committer, email from dolt_log limit 1;" -r csv
+  [ "$status" -eq 0 ]
+  [[ $output =~ "barbie,barbie@plastic.com,committing as barbie,barbie,barbie@plastic.com" ]] || false
 }
 
 @test "sql-server: can create savepoint when no database is selected" {
@@ -255,7 +253,11 @@ EOF
     [ "$status" -eq 1 ]
     run grep 'Error authenticating user' log.txt
     [ "$status" -eq 0 ]
-    [ "${#lines[@]}" -eq 1 ]
+    # The dolt client seeds identity session variables at connection setup by
+    # running a SHOW VARIABLES and a SET, so a rejected password can log more
+    # than one auth failure line. The assertion only checks that the server
+    # rejected auth at least once.
+    [ "${#lines[@]}" -ge 1 ]
 }
 
 @test "sql-server: Database specific system variables should be loaded" {
@@ -271,6 +273,17 @@ EOF
     [ $status -eq 0 ]
     [[ $output =~ "@@repo1_default_branch" ]] || false
     [[ $output =~ "dev" ]] || false
+}
+
+@test "sql-server: persist sql_mode across server restart" {
+    cd repo1
+    start_sql_server
+    dolt sql -q "SET PERSIST sql_mode = 'NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES';"
+    stop_sql_server
+    start_sql_server
+    run dolt --use-db repo1 sql -q "SELECT @@GLOBAL.sql_mode;" -r csv
+    [ $status -eq 0 ]
+    [[ "${lines[1]}" =~ "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION" ]] || false
 }
 
 @test "sql-server: user session variables from config" {
@@ -1678,6 +1691,15 @@ data_dir: $DATA_DIR
     ! [[ $output =~ "temp1" ]] || false
 }
 
+@test "sql-server: invalid --max-connections-timeout names the flag in the error" {
+    cd repo1
+    PORT=$( definePORT )
+    run dolt sql-server --port $PORT --max-connections-timeout soon
+    [ $status -ne 0 ]
+    [[ $output =~ "invalid duration value for --max-connections-timeout 'soon'" ]] || false
+    [[ ! $output =~ "max-wait-connections-timeout" ]] || false
+}
+
 # When the deprecated user section is included in a config.yaml file, we expect the server to
 # start up, but emit a warning about the user section not being used anymore.
 #
@@ -2239,19 +2261,19 @@ EOF
 
     run dolt sql -q "SELECT name,dirty FROM dolt_branches"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ "br1  | false" ]] || false
-    [[ "$output" =~ "br2  | true " ]] || false
-    [[ "$output" =~ "br3  | true" ]] || false
-    [[ "$output" =~ "main | false" ]] || false
+    [[ "$output" =~ br1[[:space:]]+\|[[:space:]]+0[[:space:]]+\| ]] || false
+    [[ "$output" =~ br2[[:space:]]+\|[[:space:]]+1[[:space:]]+\| ]] || false
+    [[ "$output" =~ br3[[:space:]]+\|[[:space:]]+1[[:space:]]+\| ]] || false
+    [[ "$output" =~ main[[:space:]]+\|[[:space:]]+0[[:space:]]+\| ]] || false
 
     # Verify that the dolt_branches table show the same output, regardless of the checked out branch.
     dolt checkout br1
     run dolt sql -q "SELECT name,dirty FROM dolt_branches"
     [ "$status" -eq 0 ]
-    [[ "$output" =~ "br1  | false" ]] || false
-    [[ "$output" =~ "br2  | true " ]] || false
-    [[ "$output" =~ "br3  | true" ]] || false
-    [[ "$output" =~ "main | false" ]] || false
+    [[ "$output" =~ br1[[:space:]]+\|[[:space:]]+0[[:space:]]+\| ]] || false
+    [[ "$output" =~ br2[[:space:]]+\|[[:space:]]+1[[:space:]]+\| ]] || false
+    [[ "$output" =~ br3[[:space:]]+\|[[:space:]]+1[[:space:]]+\| ]] || false
+    [[ "$output" =~ main[[:space:]]+\|[[:space:]]+0[[:space:]]+\| ]] || false
 }
 
 @test "sql-server: warning log on forced __dolt_local_user__ drop after restart" {
@@ -2347,4 +2369,44 @@ EOF
 
   start_sql_server > server_log.txt 2>&1 && sleep 0.5
   grep -F "permission denied" server_log.txt
+}
+
+@test "sql-server: chunk journal write buffer and range index memory overhead per open database is bounded" {
+    # https://github.com/dolthub/dolt/issues/12179
+    start_multi_db_server repo1
+
+    create_database() {
+      local name="$1"
+      dolt sql -q "CREATE DATABASE $name;
+USE $name;
+CREATE TABLE t1 (id int primary key, v longtext);
+CREATE TABLE t2 (id int primary key, v longtext);
+INSERT INTO t1 VALUES (1, repeat('$name-a', 2500)), (2, repeat('$name-b', 2500));
+INSERT INTO t2 VALUES (1, repeat('$name-a', 2500)), (2, repeat('$name-b', 2500));
+CALL DOLT_COMMIT('-Am', 'initial');
+CALL DOLT_BRANCH('feature');
+UPDATE t1 SET v = repeat('$name-c', 2500) WHERE id = 1;
+CALL DOLT_COMMIT('-Am', 'update');"
+    }
+
+    # Initialize the first database to establish a post-warmup baseline.
+    create_database db_init
+    mem_start=$(get_memory_kb $SERVER_PID)
+
+    num_dbs=5
+    for i in $(seq 1 $num_dbs); do
+      create_database "db_$i"
+    done
+
+    mem_end=$(get_memory_kb $SERVER_PID)
+    stop_sql_server 1
+
+    [ -n "$mem_start" ]
+    [ -n "$mem_end" ]
+
+    growth_rate=$(( (mem_end - mem_start) / num_dbs ))
+
+    # Without lazy allocation, each database retains a 5MB journalWriterBuffSize.
+    journal_writer_buff_size_kb=$(( 5 * 1024 ))
+    [ "$growth_rate" -lt "$journal_writer_buff_size_kb" ]
 }

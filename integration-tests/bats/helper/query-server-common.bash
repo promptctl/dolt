@@ -1,4 +1,4 @@
-load helper/windows-compat
+source "${BASH_SOURCE[0]%/*}/windows-compat.bash"
 SERVER_REQS_INSTALLED="FALSE"
 SERVER_PID=""
 DEFAULT_DB=""
@@ -20,13 +20,22 @@ wait_for_connection() {
   user=${SQL_USER:-root}
   end_time=$((SECONDS+($timeout/1000)))
 
+  # Probe from an empty data dir. Even with --host, which makes this a pure client,
+  # a dolt command takes the exclusive write lock on every database in its data dir
+  # for the life of the process. Tests that start the server from inside a database
+  # directory would otherwise have this probe fight the server we are waiting on for
+  # that database's lock; the server only waits 100ms for it before exiting with
+  # "database is locked by another dolt process".
+  probe_data_dir="$BATS_TMPDIR/dolt-sql-client-probe"
+  mkdir -p "$probe_data_dir"
+
   while [ $SECONDS -lt $end_time ]; do
-    run dolt -u $user -p "$DOLT_REMOTE_PASSWORD" --host localhost --no-tls --port $port --use-db "$DEFAULT_DB" sql -q "SELECT 1;"
+    run dolt --data-dir "$(nativepath "$probe_data_dir")" -u $user -p "$DOLT_REMOTE_PASSWORD" --host localhost --no-tls --port $port --use-db "$DEFAULT_DB" sql -q "SELECT 1;"
     if [ $status -eq 0 ]; then
       echo "Connected successfully!"
       return 0
     fi
-    sleep 1
+    sleep 0.1
   done
 
   echo "Failed to connect to database $DEFAULT_DB on port $port within $timeout ms."
@@ -151,17 +160,32 @@ stop_sql_server() {
     wait=$1
     if [ ! -z "$SERVER_PID" ]; then
         # ignore failures of kill command in the case the server is already dead
-        run kill $SERVER_PID
+        kill $SERVER_PID || :
         if [ $wait ]; then
-            while ps -p $SERVER_PID > /dev/null; do
-                sleep .1;
-            done
+            wait $SERVER_PID || :
         fi;
     fi
     SERVER_PID=
 }
 
 definePORT() {
+  if [ "$IS_WINDOWS" == true ]; then
+    python - <<'EOF'
+import random
+import socket
+
+for _ in range(100):
+  port = random.randint(2048, 6143)
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.settimeout(0.1)
+  if s.connect_ex(('127.0.0.1', port)) != 0:
+    s.close()
+    print(port)
+    break
+  s.close()
+EOF
+    return
+  fi
   for i in {0..99}
   do
     port=$((RANDOM % 4096 + 2048))

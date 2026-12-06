@@ -35,6 +35,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/untyped/tabular"
@@ -109,6 +110,11 @@ type diffDisplaySettings struct {
 type diffDatasets struct {
 	fromRef string
 	toRef   string
+}
+
+// hasWorkingSet reports whether either side of the diff references the working set or staging area.
+func (d *diffDatasets) hasWorkingSet() bool {
+	return doltdb.IsWorkingSetRef(d.fromRef) || doltdb.IsWorkingSetRef(d.toRef)
 }
 
 type diffArgs struct {
@@ -635,32 +641,39 @@ func (dArgs *diffArgs) applyDiffRoots(queryist cli.Queryist, sqlCtx *sql.Context
 }
 
 // applyMergeBase applies the merge base of two revisions to the |from| root
-// values.
+// values. Like git diff --merge-base, it fails when there are several.
 func (dArgs *diffArgs) applyMergeBase(queryist cli.Queryist, sqlCtx *sql.Context, leftStr, rightStr string) error {
-	mergeBaseStr, err := getCommonAncestor(queryist, sqlCtx, leftStr, rightStr)
+	mergeBases, err := getMergeBases(queryist, sqlCtx, leftStr, rightStr)
 	if err != nil {
 		return err
 	}
+	if len(mergeBases) > 1 {
+		return errors.New("multiple merge bases found")
+	}
 
-	dArgs.fromRef = mergeBaseStr
+	dArgs.fromRef = mergeBases[0]
 
 	return nil
 }
 
-func getCommonAncestor(queryist cli.Queryist, sqlCtx *sql.Context, c1, c2 string) (string, error) {
-	q, err := dbr.InterpolateForDialect("select dolt_merge_base(?, ?)", []interface{}{c1, c2}, dialect.MySQL)
+// getMergeBases returns the merge bases of |c1| and |c2|, newest first.
+func getMergeBases(queryist cli.Queryist, sqlCtx *sql.Context, c1, c2 string) ([]string, error) {
+	q, err := dbr.InterpolateForDialect("select merge_base from dolt_merge_bases(?, ?)", []interface{}{c1, c2}, dialect.MySQL)
 	if err != nil {
-		return "", fmt.Errorf("error interpolating query: %w", err)
+		return nil, fmt.Errorf("error interpolating query: %w", err)
 	}
 	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(rows) != 1 {
-		return "", errors.New("unexpected number of rows returned from dolt_merge_base")
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("no merge base of %s and %s", c1, c2)
 	}
-	ancestor := rows[0][0].(string)
-	return ancestor, nil
+	mergeBases := make([]string, len(rows))
+	for i, row := range rows {
+		mergeBases[i] = row[0].(string)
+	}
+	return mergeBases, nil
 }
 
 // applyDotRevisions applies the appropriate |from| and |to| root values to the
@@ -670,18 +683,23 @@ func (dArgs *diffArgs) applyDotRevisions(queryist cli.Queryist, sqlCtx *sql.Cont
 	if strings.Contains(args[0], "...") {
 		refs := strings.Split(args[0], "...")
 
-		if len(refs[0]) > 0 {
-			right := refs[1]
-			// Use current HEAD if right side of `...` does not exist
-			if len(refs[1]) == 0 {
-				right = "HEAD"
-			}
-
-			err := dArgs.applyMergeBase(queryist, sqlCtx, refs[0], right)
-			if err != nil {
-				return err
-			}
+		// Use current HEAD for an omitted side of `...`
+		left, right := refs[0], refs[1]
+		if len(left) == 0 {
+			left = "HEAD"
 		}
+		if len(right) == 0 {
+			right = "HEAD"
+		}
+
+		mergeBases, err := getMergeBases(queryist, sqlCtx, left, right)
+		if err != nil {
+			return err
+		}
+		if len(mergeBases) > 1 {
+			cli.PrintErrln(fmt.Sprintf("warning: %s...%s: multiple merge bases, using %s", left, right, mergeBases[0]))
+		}
+		dArgs.fromRef = mergeBases[0]
 
 		if len(refs[1]) > 0 {
 			dArgs.toRef = refs[1]
@@ -906,41 +924,34 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 		return printDiffSummary(sqlCtx, deltas, dArgs)
 	}
 
+	// Ignore patterns govern the staging of untracked tables and do not apply to committed history,
+	// so they are only loaded when the diff references the working set or staging area.
+	var ignoredTablePatterns doltdb.IgnorePatterns
+	if dArgs.hasWorkingSet() {
+		ignoredTablePatterns, err = getIgnoredTablePatternsFromSql(queryist, sqlCtx)
+		if err != nil {
+			return errhand.VerboseErrorFromError(fmt.Errorf("couldn't get ignored table patterns, cause: %w", err))
+		}
+	}
+
 	dw, err := newDiffWriter(dArgs.diffOutput)
 	if err != nil {
 		return errhand.VerboseErrorFromError(err)
 	}
 
-	ignoredTablePatterns, err := getIgnoredTablePatternsFromSql(queryist, sqlCtx)
-	if err != nil {
-		return errhand.VerboseErrorFromError(fmt.Errorf("couldn't get ignored table patterns, cause: %w", err))
-	}
-
 	doltSchemasChanged := false
+	var hasdiffErrors bool
 	for _, delta := range deltas {
 		if doltdb.IsFullTextTable(delta.TableName.Name) {
 			continue
 		}
 
-		// Don't print tables if one side of the diff is an ignored table in the working set being added.
-		if len(delta.FromTableName.Name) == 0 {
-			ignoreResult, err := ignoredTablePatterns.IsTableNameIgnored(delta.ToTableName)
-			if err != nil {
-				return errhand.VerboseErrorFromError(err)
-			}
-			if ignoreResult == doltdb.Ignore {
-				continue
-			}
+		ignore, err := ignoredTablePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToTableName, delta.FromTableName)
+		if err != nil {
+			return errhand.VerboseErrorFromError(err)
 		}
-
-		if len(delta.ToTableName.Name) == 0 {
-			ignoreResult, err := ignoredTablePatterns.IsTableNameIgnored(delta.FromTableName)
-			if err != nil {
-				return errhand.VerboseErrorFromError(err)
-			}
-			if ignoreResult == doltdb.Ignore {
-				continue
-			}
+		if ignore {
+			continue
 		}
 
 		if !shouldPrintTableDelta(dArgs.tableSet, delta.ToTableName.Name, delta.FromTableName.Name) {
@@ -971,7 +982,8 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 		} else {
 			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw)
 			if verr != nil {
-				return verr
+				cli.PrintErrln(verr.Verbose())
+				hasdiffErrors = true
 			}
 		}
 	}
@@ -986,6 +998,11 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	err = dw.Close(sqlCtx)
 	if err != nil {
 		return errhand.VerboseErrorFromError(err)
+	}
+
+	if hasdiffErrors {
+		errorBuilder := errhand.BuildDError("error: encountered errors during diff")
+		return errorBuilder.Build()
 	}
 
 	return nil
@@ -1100,7 +1117,7 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 	primaryCols := make(map[string]bool)
 	for _, index := range create.TableSpec.Indexes {
 		if index.Info.Primary {
-			for _, indexCol := range index.Columns {
+			for _, indexCol := range index.Fields {
 				primaryCols[indexCol.Column.Lowered()] = true
 			}
 			break
@@ -1141,9 +1158,9 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 			IsPartOfPK:    primaryCols[col.Name.Lowered()],
 			TypeInfo:      typeInfo,
 			Default:       defBuf.String(),
-			Generated:     "",    // TODO
-			OnUpdate:      "",    // TODO
-			Virtual:       false, // TODO
+			Generated:     genBuf.String(),
+			OnUpdate:      onUpBuf.String(),
+			Virtual:       col.Type.GeneratedExpr != nil && !bool(col.Type.Stored),
 			AutoIncrement: col.Type.Autoincrement == true,
 			Comment:       comment,
 		}
@@ -1506,45 +1523,53 @@ func diffDatabase(
 	return nil
 }
 
-// arePrimaryKeySetsDiffable checks if two schemas are diffable. Assumes the
-// passed in schema are from the same table between commits.
-func arePrimaryKeySetsDiffable(fromTableInfo, toTableInfo *diff.TableInfo) bool {
-	var fromSch schema.Schema = nil
-	var toSch schema.Schema = nil
-	if fromTableInfo != nil {
-		fromSch = fromTableInfo.Sch
-	}
-	if toTableInfo != nil {
-		toSch = toTableInfo.Sch
-	}
-
-	if fromSch == nil && toSch == nil {
-		return false
-		// Empty case
-	} else if fromSch == nil || fromSch.GetAllCols().Size() == 0 ||
+// areValueSetsDiffable checks if it's possible to meaningfully diff the tuples stored in a table
+// between two commits. This is possible for some schema changes but not others.
+func areValueSetsDiffable(fromSch, toSch schema.Schema) bool {
+	if fromSch == nil || fromSch.GetAllCols().Size() == 0 ||
 		toSch == nil || toSch.GetAllCols().Size() == 0 {
+		// If one side doesn't have a schema, the diff is trivial.
 		return true
 	}
 
-	// Keyless case for comparing
-	if schema.IsKeyless(fromSch) && schema.IsKeyless(toSch) {
-		return true
+	fromCols := fromSch.GetNonPKCols()
+	toCols := toSch.GetNonPKCols()
+
+	var sharedCols int
+	if fromCols.Size() < toCols.Size() {
+		sharedCols = fromCols.Size()
+		for i := fromCols.Size(); i < toCols.Size(); i++ {
+			if toCols.GetColumns()[i].Default != "" {
+				// If a column with a default value was added, it is not possible to generate a data diff
+				// without running the schema change in a SQL engine.
+				return false
+			}
+		}
+	} else {
+		sharedCols = toCols.Size()
 	}
 
-	cc1 := fromSch.GetPKCols()
-	cc2 := toSch.GetPKCols()
+	compatChecker := typecompatibility.NewTypeCompatabilityChecker()
+	for i := 0; i < sharedCols; i++ {
+		fromCol := fromCols.GetByIndex(i)
+		toCol := toCols.GetByIndex(i)
+		// TODO: We might get more accurate results from calling MapSchemaBasedOnTagAndName
+		if fromCol.Name != toCol.Name && fromCol.Tag != toCol.Tag {
+			// If fromCol.Tag == toCol.Tag, this will display a rename.
+			// We ought to be able to generate a data diff here, but we currently panic if a row has changed a value in this column.
+			// TODO: Generate SQL data diffs for renamed columns.
 
-	if cc1.Size() != cc2.Size() {
-		return false
-	}
-
-	for i := 0; i < cc1.Size(); i++ {
-		c1 := cc1.GetByIndex(i)
-		c2 := cc2.GetByIndex(i)
-		if c1.IsPartOfPK != c2.IsPartOfPK {
+			// If fromCol.Tag == toCol.Tag, this will display a drop and an add.
+			// In this case, we would need to generate an update statement for every row where this new column is not NULL.
+			// We cannot currently do this for rows whose bytes have not changed.
 			return false
 		}
-		if !c1.TypeInfo.ToSqlType().Equals(c2.TypeInfo.ToSqlType()) {
+		typeChangeInfo := compatChecker.IsTypeChangeCompatible(fromCol.TypeInfo, toCol.TypeInfo)
+		binaryCompatible := typeChangeInfo.Compatible && !typeChangeInfo.RewriteRows
+		if !binaryCompatible {
+			// It is not possible to semantically compare the values of this column at these two commits.
+			// This means that it's possible for the column to have the same bytes at both commits, while not
+			// representing the same value. We do not have enough context to produce a correct data diff.
 			return false
 		}
 	}
@@ -1560,30 +1585,40 @@ func diffRows(
 	dArgs *diffArgs,
 	dw diffWriter,
 ) errhand.VerboseError {
-	diffable := arePrimaryKeySetsDiffable(fromTableInfo, toTableInfo)
-	canSqlDiff := !(toTableInfo == nil || (fromTableInfo != nil && !schema.SchemasAreEqual(fromTableInfo.Sch, toTableInfo.Sch)))
-
-	var toSch, fromSch sql.Schema
+	var fromSch schema.Schema = nil
+	var toSch schema.Schema = nil
 	if fromTableInfo != nil {
-		pkSch, err := sqlutil.FromDoltSchema(sqlCtx.GetCurrentDatabase(), fromTableInfo.Name, fromTableInfo.Sch)
-		if err != nil {
-			return errhand.VerboseErrorFromError(err)
-		}
-		fromSch = pkSch.Schema
+		fromSch = fromTableInfo.Sch
 	}
 	if toTableInfo != nil {
-		pkSch, err := sqlutil.FromDoltSchema(sqlCtx.GetCurrentDatabase(), toTableInfo.Name, toTableInfo.Sch)
+		toSch = toTableInfo.Sch
+	}
+
+	var toSqlSch, fromSqlSch sql.Schema
+	if fromTableInfo != nil {
+		pkSch, err := sqlutil.FromDoltSchema(sqlCtx, sqlCtx.GetCurrentDatabase(), fromTableInfo.Name, fromSch)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
-		toSch = pkSch.Schema
+		fromSqlSch = pkSch.Schema
+	}
+	if toTableInfo != nil {
+		pkSch, err := sqlutil.FromDoltSchema(sqlCtx, sqlCtx.GetCurrentDatabase(), toTableInfo.Name, toSch)
+		if err != nil {
+			return errhand.VerboseErrorFromError(err)
+		}
+		toSqlSch = pkSch.Schema
 	}
 
 	var unionSch sql.Schema
-	if fromSch.Equals(toSch) {
-		unionSch = fromSch
+	if dArgs.diffOutput == SQLDiffOutput {
+		// When generating SQL output, it doesn't make sense to generate a data diff for columns that no longer exist.
+		// Thus, we always use the schema on the target commit.
+		unionSch = toSqlSch
+	} else if fromSqlSch.Equals(toSqlSch) {
+		unionSch = fromSqlSch
 	} else {
-		unionSch = unionSchemas(fromSch, toSch)
+		unionSch = unionSchemas(fromSqlSch, toSqlSch)
 	}
 
 	// We always instantiate a RowWriter in case the diffWriter needs it to close off any work from schema output
@@ -1609,23 +1644,26 @@ func diffRows(
 		rowWriter = realWriter
 	}
 
-	// can't diff
-	if !diffable {
-		// TODO: this messes up some structured output if the user didn't redirect it
-		cli.PrintErrf("Primary key sets differ between revisions for table '%s', skipping data diff\n", tableSummary.ToTableName)
-		err = rowWriter.Close(sqlCtx)
+	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+		err := rowWriter.Close(sqlCtx)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
+		err = fmt.Errorf("Primary key sets differ between revisions for table '%s', skipping data diff", tableSummary.ToTableName)
+		// When outputting SQL, it's an error if we can't generate a data diff. Otherwise we write to stderr and continue.
+		if dArgs.diffOutput == SQLDiffOutput {
+			return errhand.VerboseErrorFromError(err)
+		}
+		cli.PrintErrln(err)
 		return nil
-	} else if dArgs.diffOutput == SQLDiffOutput && !canSqlDiff {
-		// TODO: this is overly broad, we can absolutely do better
-		_, _ = fmt.Fprintf(cli.CliErr, "Incompatible schema change, skipping data diff for table '%s'\n", tableSummary.ToTableName)
-		err = rowWriter.Close(sqlCtx)
+	}
+
+	if dArgs.diffOutput == SQLDiffOutput && !areValueSetsDiffable(fromSch, toSch) {
+		err := rowWriter.Close(sqlCtx)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
-		return nil
+		return errhand.VerboseErrorFromError(fmt.Errorf("Incompatible schema change, skipping data diff for table '%s'", tableSummary.ToTableName))
 	}
 
 	// no data diff requested
@@ -1651,6 +1689,8 @@ func diffRows(
 		}
 		return nil
 	}
+
+	defer rowWriter.Close(sqlCtx)
 
 	columnNames, format := getColumnNames(fromTableInfo, toTableInfo)
 	query := fmt.Sprintf("select %s ? from dolt_diff(?, ?, ?)", format)
@@ -1683,7 +1723,6 @@ func diffRows(
 	}
 
 	defer rowIter.Close(sqlCtx)
-	defer rowWriter.Close(sqlCtx)
 
 	var modifiedColNames map[string]bool
 	if dArgs.skinny {

@@ -22,6 +22,7 @@ import (
 	"log"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/dolthub/go-mysql-server/sql"
@@ -36,6 +37,8 @@ import (
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/val"
 )
+
+var mockableTimeSource func() time.Time = time.Now
 
 const collectBatchSize = 20
 
@@ -68,6 +71,8 @@ func (sc *StatsController) runWorker(ctx context.Context) (err error) {
 		default:
 		}
 
+		wake := sc.newQuiescedAwake()
+
 		gcKv = nil
 		genStart := sc.genCnt.Load()
 
@@ -97,11 +102,33 @@ func (sc *StatsController) runWorker(ctx context.Context) (err error) {
 			} else {
 				sc.descError("swapped stats with flush failure", err)
 			}
-		} else if ok && lastSuccessfulStats != nil && lastSuccessfulStats.hash != newStats.hash {
-			lastSuccessfulStats = newStats
-			sc.logger.Tracef("stats successful swap: %s\n", newStats.String())
+		} else if ok {
+			if lastSuccessfulStats != nil && lastSuccessfulStats.hash == newStats.hash {
+				select {
+				case <-ctx.Done():
+				case <-wake:
+				}
+			} else {
+				lastSuccessfulStats = newStats
+				sc.logger.Tracef("stats successful swap: %s\n", newStats.String())
+			}
 		}
 	}
+}
+
+// Always returns a non-nil chan. Sometimes that channel is already
+// closed, if the worker thread should not quiesce regardless of
+// whether it found novelty in computing stats or not.
+func (sc *StatsController) newQuiescedAwake() chan struct{} {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	ret := make(chan struct{})
+	if len(sc.listeners) == 0 {
+		sc.quiescedAwake = ret
+	} else {
+		close(ret)
+	}
+	return ret
 }
 
 func (sc *StatsController) trySwapStats(ctx context.Context, prevGen uint64, newStats *rootStats, gcKv *memStats) (ok bool, err error) {
@@ -139,6 +166,11 @@ func (sc *StatsController) trySwapStats(ctx context.Context, prevGen uint64, new
 			}
 			sc.doGc = false
 			sc.gcCnt++
+			// Close the current KV's DoltDB before replacing sc.kv with the
+			// in-memory gcKv. rotateStorage below will open a fresh DoltDB, but
+			// by then sc.kv is already the memStats gcKv whose Close is a no-op,
+			// so the old DoltDB's file descriptors would leak without this.
+			sc.kv.Close()
 			sc.kv = gcKv
 			ok = true
 			if !sc.memOnly {
@@ -279,6 +311,7 @@ func (sc *StatsController) newStatsForRoot(ctx *sql.Context, gcKv *memStats, byp
 	}
 
 	newStats.hash = digest.Sum64()
+	newStats.LastUpdate = mockableTimeSource()
 	return newStats, nil
 }
 
@@ -371,7 +404,9 @@ func (sc *StatsController) collectIndexNodes(ctx *sql.Context, prollyMap prolly.
 						keyBuilder.PutRaw(i, keyBytes.GetField(i))
 					}
 
-					updater.add(ctx, keyBuilder.BuildPrefixNoRecycle(prollyMap.Pool(), updater.prefixLen))
+					if err := updater.add(ctx, keyBuilder.BuildPrefixNoRecycle(prollyMap.Pool(), updater.prefixLen)); err != nil {
+						return err
+					}
 					keyBuilder.Recycle()
 				}
 
@@ -455,6 +490,7 @@ func (sc *StatsController) updateTable(ctx *sql.Context, newStats *rootStats, ta
 			return nil
 		}
 	}
+	createdAt := mockableTimeSource()
 
 	var indexes []sql.Index
 	if err := sc.execWithOptionalRateLimit(ctx, bypassRateLimit, openSessionCmds, func() (err error) {
@@ -465,6 +501,40 @@ func (sc *StatsController) updateTable(ctx *sql.Context, newStats *rootStats, ta
 	}
 
 	var newTableStats []*stats.Statistic
+	newTableStats = make([]*stats.Statistic, 0, len(indexes)+1)
+
+	// Create statistic for plain TableScan (no index)
+	err = sc.execWithOptionalRateLimit(ctx, bypassRateLimit, openSessionCmds, func() (err error) {
+		rowCnt, _, err := sqlTable.RowCount(ctx)
+		if err != nil {
+			return err
+		}
+		var avgSize uint64
+		if rowCnt > 0 {
+			dataSize, err := sqlTable.DataLength(ctx)
+			if err != nil {
+				return err
+			}
+			avgSize = dataSize / rowCnt
+		}
+		noIdxStat := &stats.Statistic{
+			Qual: sql.StatQualifier{
+				Database: tableKey.db,
+				Sch:      tableKey.schema,
+				Tab:      tableKey.table,
+			},
+			RowCnt:      rowCnt,
+			DistinctCnt: rowCnt,
+			AvgRowSize:  avgSize,
+			Created:     createdAt,
+		}
+		newTableStats = append(newTableStats, noIdxStat)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
 	for _, sqlIdx := range indexes {
 		if sqlIdx.IsSpatial() || sqlIdx.IsFullText() || sqlIdx.IsGenerated() || sqlIdx.IsVector() {
 			continue
@@ -499,7 +569,10 @@ func (sc *StatsController) updateTable(ctx *sql.Context, newStats *rootStats, ta
 			return fmt.Errorf("failed to creat template for %s/%s/%s/%s", sqlDb.Revision(), sqlDb.AliasedName(), tableName, sqlIdx.ID())
 		}
 
-		template.Qual.Database = sqlDb.AliasedName()
+		// TODO: these should all be the same within, so should be set outside of the loop
+		template.Qual.Database = strings.ToLower(sqlDb.AliasedName())
+		template.Qual.Sch = strings.ToLower(schemaName)
+		template.Created = createdAt
 
 		idxLen := len(sqlIdx.Expressions())
 
@@ -599,7 +672,7 @@ func (sc *StatsController) getTemplate(ctx *sql.Context, sqlTable *sqle.DoltTabl
 	if template, ok := sc.GetTemplate(key); ok {
 		return key, template, nil
 	}
-	fds, colset, err := stats.IndexFds(strings.ToLower(sqlTable.Name()), sqlTable.Schema(), sqlIdx)
+	fds, colset, err := stats.IndexFds(ctx, strings.ToLower(sqlTable.Name()), sqlTable.Schema(ctx), sqlIdx)
 	if err != nil {
 		return templateCacheKey{}, stats.Statistic{}, err
 	}
@@ -615,7 +688,7 @@ func (sc *StatsController) getTemplate(ctx *sql.Context, sqlTable *sqle.DoltTabl
 	}
 
 	var types []sql.Type
-	for _, cet := range sqlIdx.ColumnExpressionTypes() {
+	for _, cet := range sqlIdx.ColumnExpressionTypes(ctx) {
 		types = append(types, cet.Type)
 	}
 

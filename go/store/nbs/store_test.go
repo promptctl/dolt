@@ -58,7 +58,7 @@ func makeTestLocalStore(t *testing.T, maxTableFiles int) (st *NomsBlockStore, no
 	require.NoError(t, err)
 
 	q = NewUnlimitedMemQuotaProvider()
-	st, err = newLocalStore(ctx, types.Format_Default.VersionString(), nomsDir, defaultMemTableSize, maxTableFiles, q, false)
+	st, err = newLocalStore(ctx, types.Format_DOLT.VersionString(), nomsDir, defaultMemTableSize, maxTableFiles, q, false)
 	require.NoError(t, err)
 	return st, nomsDir, q
 }
@@ -79,10 +79,11 @@ func writeLocalTableFiles(t *testing.T, st *NomsBlockStore, numTableFiles, seed 
 		fileID := addr.String()
 		fileToData[fileID] = data
 		fileIDToNumChunks[fileID] = i + 1
-		err = st.WriteTableFile(ctx, fileID, 0, i+1, nil, func() (io.ReadCloser, uint64, error) {
+		pending, err := st.WriteTableFile(ctx, fileID, 0, i+1, nil, func() (io.ReadCloser, uint64, error) {
 			return io.NopCloser(bytes.NewReader(data)), uint64(len(data)), nil
 		})
 		require.NoError(t, err)
+		defer pending.Close()
 	}
 	return fileIDToNumChunks, fileToData
 }
@@ -210,7 +211,7 @@ func TestNBSPruneTableFiles(t *testing.T) {
 	// add a chunk and flush to trigger a conjoin
 	c := chunks.NewChunk([]byte("it's a boy!"))
 	addrs := hash.NewHashSet()
-	ok, err := st.addChunk(ctx, c, func(c chunks.Chunk) chunks.GetAddrsCb {
+	ok, err := st.addChunk(ctx, c, func(c chunks.Chunk) chunks.InsertAddrsCb {
 		return func(ctx context.Context, _ hash.HashSet, _ chunks.PendingRefExists) error {
 			addrs.Insert(c.Hash())
 			return nil
@@ -343,21 +344,23 @@ func TestNBSCopyGC(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	require.NoError(t, st.BeginGC(nil, chunks.GCMode_Full))
+	require.NoError(t, st.BeginGC(t.Context(), nil, chunks.GCMode_Full))
 	noopFilter := func(ctx context.Context, hashes hash.HashSet) (hash.HashSet, error) {
 		return hashes, nil
 	}
-	sweeper, err := st.MarkAndSweepChunks(ctx, noopGetAddrs, noopFilter, nil, chunks.GCMode_Full, chunks.NoArchive)
+	gcConfig := chunks.NewGCConfig(chunks.GCMode_Full, chunks.NoArchive, chunks.IncrementalGCTablesDisabled)
+	sweeper, err := st.MarkAndSweepChunks(ctx, noopWalkAddrs, noopFilter, nil, gcConfig, false)
 	require.NoError(t, err)
 	keepersSlice := make([]hash.Hash, 0, len(keepers))
 	for h := range keepers {
 		keepersSlice = append(keepersSlice, h)
 	}
-	require.NoError(t, sweeper.SaveHashes(ctx, keepersSlice))
+	require.NoError(t, sweeper.SaveHashes(ctx, hash.NewHashSet(keepersSlice...)))
 	finalizer, err := sweeper.Finalize(ctx)
 	require.NoError(t, err)
 	require.NoError(t, sweeper.Close(ctx))
 	require.NoError(t, finalizer.SwapChunksInStore(ctx))
+	require.NoError(t, finalizer.Close())
 	st.EndGC(chunks.GCMode_Full)
 
 	for h, c := range keepers {
@@ -682,11 +685,57 @@ func TestWaitForGC(t *testing.T) {
 			defer wg.Done()
 			nbs.mu.Lock()
 			defer nbs.mu.Unlock()
-			nbs.waitForGC(ctx)
+			nbs.waitForGC(ctx, nbs.gcCycleCounter)
 		}()
 	}
 	for _, c := range cancels {
 		c()
 	}
 	wg.Wait()
+}
+
+func TestAddTableFilesChecksChunkHashes(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := makeTestLocalStore(t, defaultMaxTables)
+	defer st.Close()
+
+	// The ref check, and with it the hash check, only runs against a
+	// store with a root.
+	root := chunks.NewChunk([]byte("root"))
+	require.NoError(t, st.Put(ctx, root, noopGetAddrs))
+	ok, err := st.Commit(ctx, root.Hash(), hash.Hash{})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	addTableFile := func(t *testing.T, cs ...chunks.Chunk) error {
+		name, data, _, err := WriteChunks(cs)
+		require.NoError(t, err)
+		pending, err := st.WriteTableFile(ctx, name, 0, len(cs), nil, func() (io.ReadCloser, uint64, error) {
+			return io.NopCloser(bytes.NewReader(data)), uint64(len(data)), nil
+		})
+		require.NoError(t, err)
+		defer pending.Close()
+		return st.AddTableFilesToManifest(ctx, map[string]int{name: len(cs)}, noopGetAddrs)
+	}
+
+	t.Run("Valid", func(t *testing.T) {
+		require.NoError(t, addTableFile(t, chunks.NewChunk([]byte("valid"))))
+	})
+	t.Run("ForgedRoot", func(t *testing.T) {
+		before, err := st.Sources(ctx)
+		require.NoError(t, err)
+
+		// A table file's name derives from its chunk addresses alone,
+		// and |root| already landed in a table file of its own. Add a
+		// second chunk so that the forged file gets a new name.
+		forged := chunks.NewChunkWithHash(root.Hash(), []byte("forged"))
+		require.ErrorIs(t, addTableFile(t, forged, chunks.NewChunk([]byte("other"))), ErrChunkHashMismatch)
+
+		after, err := st.Sources(ctx)
+		require.NoError(t, err)
+		require.Equal(t, len(before.TableFiles), len(after.TableFiles))
+		got, err := st.Get(ctx, root.Hash())
+		require.NoError(t, err)
+		require.Equal(t, root.Data(), got.Data())
+	})
 }

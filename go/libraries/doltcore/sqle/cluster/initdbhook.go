@@ -64,7 +64,7 @@ func NewInitDatabaseHook(controller *Controller, bt *sql.BackgroundThreads) sqle
 			}
 
 			remoteDBs = append(remoteDBs, func(ctx context.Context) (*doltdb.DoltDB, error) {
-				return er.GetRemoteDBWithoutCaching(ctx, types.Format_Default, dialprovider)
+				return er.GetRemoteDBWithoutCaching(ctx, types.Format_DOLT, dialprovider)
 			})
 			remoteUrls = append(remoteUrls, remoteUrl)
 		}
@@ -85,8 +85,7 @@ func NewInitDatabaseHook(controller *Controller, bt *sql.BackgroundThreads) sqle
 			}
 			commitHook := newCommitHook(controller.lgr, r.Name(), remoteUrls[i], name, role, remoteDBs[i], denv.DoltDB(ctx), ttfdir)
 			denv.DoltDB(ctx).PrependCommitHooks(ctx, commitHook)
-			controller.registerCommitHook(commitHook)
-			if err := commitHook.Run(bt, controller.sqlCtxFactory); err != nil {
+			if err := controller.registerCommitHook(commitHook, bt); err != nil {
 				// XXX: An error here means we are not replicating to every standby.
 				return err
 			}

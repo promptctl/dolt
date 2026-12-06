@@ -23,11 +23,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
 	sqle "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	"github.com/dolthub/sqllogictest/go/logictest"
 	"github.com/dolthub/vitess/go/vt/proto/query"
-	"github.com/shopspring/decimal"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/gcctx"
@@ -54,7 +55,7 @@ type DoltHarness struct {
 }
 
 func (h *DoltHarness) Close() {
-	dbs := h.sess.Provider().AllDatabases(sql.NewEmptyContext())
+	dbs := h.sess.Provider().AllDatabases(sql.NewContextWithVariables(context.Background(), h.engine.Variables(), sql.WithSession(h.sess)))
 	for _, db := range dbs {
 		// Close the sql-layer database resources (global state, background threads, etc).
 		// Do NOT close the underlying DoltDB here; this harness reuses a shared *env.DoltEnv
@@ -73,23 +74,31 @@ func (h *DoltHarness) Init() error {
 }
 
 func (h *DoltHarness) ExecuteStatement(statement string) error {
-	ctx := sql.NewContext(
-		context.Background(),
+	return h.ExecuteStatementContext(context.Background(), statement)
+}
+
+func (h *DoltHarness) ExecuteQuery(statement string) (schema string, results []string, err error) {
+	return h.ExecuteQueryContext(context.Background(), statement)
+}
+
+func (h *DoltHarness) ExecuteStatementContext(ctx context.Context, statement string) error {
+	sqlCtx := sql.NewContext(
+		ctx,
 		sql.WithPid(rand.Uint64()),
 		sql.WithSession(h.sess))
 
-	_, rowIter, _, err := h.engine.Query(ctx, statement)
+	_, rowIter, _, err := h.engine.Query(sqlCtx, statement)
 	if err != nil {
 		return err
 	}
 
-	return drainIterator(ctx, rowIter)
+	return drainIterator(sqlCtx, rowIter)
 }
 
-func (h *DoltHarness) ExecuteQuery(statement string) (schema string, results []string, err error) {
+func (h *DoltHarness) ExecuteQueryContext(ctx context.Context, statement string) (schema string, results []string, err error) {
 	pid := rand.Uint32()
-	ctx := sql.NewContext(
-		context.Background(),
+	sqlCtx := sql.NewContext(
+		ctx,
 		sql.WithPid(uint64(pid)),
 		sql.WithSession(h.sess))
 
@@ -103,7 +112,7 @@ func (h *DoltHarness) ExecuteQuery(statement string) (schema string, results []s
 		}
 	}()
 
-	sch, rowIter, _, err = h.engine.Query(ctx, statement)
+	sch, rowIter, _, err = h.engine.Query(sqlCtx, statement)
 	if err != nil {
 		return "", nil, err
 	}
@@ -113,7 +122,7 @@ func (h *DoltHarness) ExecuteQuery(statement string) (schema string, results []s
 		return "", nil, err
 	}
 
-	results, err = rowsToResultStrings(ctx, rowIter)
+	results, err = rowsToResultStrings(sqlCtx, rowIter)
 	if err != nil {
 		return "", nil, err
 	}
@@ -128,12 +137,12 @@ func (h *DoltHarness) GetTimeout() int64 {
 func innerInit(h *DoltHarness, dEnv *env.DoltEnv) error {
 	ctx := context.Background()
 	if !dEnv.HasDoltDir() {
-		err := dEnv.InitRepoWithTime(context.Background(), types.Format_Default, name, email, env.DefaultInitBranch, time.Now())
+		err := dEnv.InitRepoWithTime(context.Background(), types.Format_DOLT, name, email, env.DefaultInitBranch, time.Now())
 		if err != nil {
 			return err
 		}
 	} else {
-		err := dEnv.InitDBAndRepoState(context.Background(), types.Format_Default, name, email, env.DefaultInitBranch, time.Now())
+		err := dEnv.InitDBAndRepoState(context.Background(), types.Format_DOLT, name, email, env.DefaultInitBranch, time.Now())
 		if err != nil {
 			return err
 		}
@@ -141,7 +150,8 @@ func innerInit(h *DoltHarness, dEnv *env.DoltEnv) error {
 
 	var err error
 	var pro dsess.DoltDatabaseProvider
-	h.engine, pro, err = sqlNewEngine(ctx, dEnv)
+	vars := dsql.NewEngineVariables()
+	h.engine, pro, err = sqlNewEngine(ctx, dEnv, vars)
 
 	if err != nil {
 		return err
@@ -150,7 +160,7 @@ func innerInit(h *DoltHarness, dEnv *env.DoltEnv) error {
 	gcSafepointController := gcctx.NewGCSafepointController()
 
 	config, _ := dEnv.Config.GetConfig(env.GlobalConfig)
-	sqlCtx := dsql.NewTestSQLCtxWithProvider(ctx, pro, config, statspro.StatsNoop{}, gcSafepointController)
+	sqlCtx := dsql.NewTestSQLCtxWithProvider(ctx, pro, config, statspro.StatsNoop{}, gcSafepointController, vars)
 	h.sess = sqlCtx.Session.(*dsess.DoltSession)
 
 	dbs := h.engine.Analyzer.Catalog.AllDatabases(sqlCtx)
@@ -243,7 +253,7 @@ func toSqlString(ctx *sql.Context, val interface{}) (string, error) {
 	case float32, float64:
 		// exactly 3 decimal points for floats
 		return fmt.Sprintf("%.3f", v), nil
-	case decimal.Decimal:
+	case *apd.Decimal:
 		// exactly 3 decimal points for floats
 		res, _ := v.Float64()
 		return fmt.Sprintf("%.3f", res), nil
@@ -300,13 +310,13 @@ func schemaToSchemaString(sch sql.Schema) (string, error) {
 	return b.String(), nil
 }
 
-func sqlNewEngine(ctx context.Context, dEnv *env.DoltEnv) (*sqle.Engine, dsess.DoltDatabaseProvider, error) {
+func sqlNewEngine(ctx context.Context, dEnv *env.DoltEnv, vars *sql.EngineVariables) (*sqle.Engine, dsess.DoltDatabaseProvider, error) {
 	db, err := dsql.NewDatabase(context.Background(), "dolt", dEnv.DbData(ctx), editor.Options{})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	mrEnv, err := env.MultiEnvForDirectory(context.Background(), dEnv.Config.WriteableConfig(), dEnv.FS, dEnv.Version, dEnv)
+	mrEnv, err := env.MultiEnvForDirectory(context.Background(), dEnv.FS, dEnv)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -319,7 +329,7 @@ func sqlNewEngine(ctx context.Context, dEnv *env.DoltEnv) (*sqle.Engine, dsess.D
 
 	pro = pro.WithDbFactoryUrl(doltdb.InMemDoltDB)
 
-	engine := sqle.NewDefault(pro)
+	engine := sqle.New(analyzer.NewDefault(pro), &sqle.Config{EngineVariables: vars})
 
 	return engine, pro, nil
 }

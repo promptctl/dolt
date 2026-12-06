@@ -16,6 +16,7 @@ package dtables
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -26,16 +27,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
-	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/val"
 )
-
-type commitInfo struct {
-	date    *types.Timestamp
-	name    types.String
-	nameTag uint64
-	dateTag uint64
-}
 
 type commitInfo2 struct {
 	ts   *time.Time
@@ -131,12 +124,12 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 		nodeStore = dp.from.NodeStore()
 	}
 
-	fromConverter, err := NewProllyRowConverter(fsch, targetFromSchema, ctx.Warn, nodeStore)
+	fromConverter, err := NewProllyRowConverter(ctx, fsch, targetFromSchema, ctx.Warn, nodeStore)
 	if err != nil {
 		return prollyDiffIter{}, err
 	}
 
-	toConverter, err := NewProllyRowConverter(tsch, targetToSchema, ctx.Warn, nodeStore)
+	toConverter, err := NewProllyRowConverter(ctx, tsch, targetToSchema, ctx.Warn, nodeStore)
 	if err != nil {
 		return prollyDiffIter{}, err
 	}
@@ -162,10 +155,24 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 	}
 
 	go func() {
+		defer sendRecoveredPanic(child, iter.errChan)
 		iter.queueRows(child)
 	}()
 
 	return iter, nil
+}
+
+// sendRecoveredPanic recovers a panic in a goroutine that produces diff rows and sends it to |errChan| as an error.
+// It must be deferred directly by the goroutine. Panics in these goroutines are not caught by the query handler's
+// panic recovery, so an unrecovered panic here would bring down the entire server.
+func sendRecoveredPanic(ctx context.Context, errChan chan<- error) {
+	if r := recover(); r != nil {
+		err := fmt.Errorf("panic while computing diff: %v", r)
+		select {
+		case <-ctx.Done():
+		case errChan <- err:
+		}
+	}
 }
 
 // copyIndexLookupWithoutCommitRanges returns a copy of the specified |lookup|, with the lookup ranges for to_commit
@@ -242,7 +249,15 @@ func (itr prollyDiffIter) queueRows(ctx context.Context) {
 	for _, rng := range itr.ranges {
 		var err error
 		// if the filter can match all NILs, then we need to return every added/removed diff
-		if rng.Matches(ctx, val.EmptyTuple) {
+		matches, mErr := rng.Matches(ctx, val.EmptyTuple)
+		if mErr != nil {
+			select {
+			case <-ctx.Done():
+			case itr.errChan <- mErr:
+			}
+			return
+		}
+		if matches {
 			err = prolly.DiffMaps(ctx, itr.from, itr.to, false, cb)
 		} else {
 			err = prolly.RangeDiffMaps(ctx, itr.from, itr.to, rng, cb)

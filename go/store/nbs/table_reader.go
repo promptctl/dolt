@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"sync/atomic"
@@ -65,6 +66,9 @@ var _ ToChunker = CompressedChunk{}
 
 // NewCompressedChunk creates a CompressedChunk
 func NewCompressedChunk(h hash.Hash, buff []byte) (CompressedChunk, error) {
+	if len(buff) < checksumSize {
+		return CompressedChunk{}, errors.New("compressed chunk is too short")
+	}
 	dataLen := uint64(len(buff)) - checksumSize
 
 	chksum := binary.BigEndian.Uint32(buff[dataLen:])
@@ -262,8 +266,8 @@ func (tr tableReader) hasMany(addrs []hasRecord, keeper keeperF) (bool, gcBehavi
 	return remaining, gcBehavior_Continue, nil
 }
 
-func (tr tableReader) count() (uint32, error) {
-	return tr.idx.chunkCount(), nil
+func (tr tableReader) count() uint32 {
+	return tr.idx.chunkCount()
 }
 
 func (tr tableReader) uncompressedLen() (uint64, error) {
@@ -485,28 +489,55 @@ func (s readBatch) ExtractChunkFromRead(buff []byte, idx int) (CompressedChunk, 
 	return NewCompressedChunk(hash.Hash(*rec.a), buff[chunkStart:chunkStart+uint64(rec.length)])
 }
 
-func toReadBatches(offsets offsetRecSlice, blockSize uint64) []readBatch {
-	res := make([]readBatch, 0)
-	var batch readBatch
-	for i := 0; i < len(offsets); {
-		rec := offsets[i]
-		if batch == nil {
-			batch = readBatch{rec}
-			i++
-			continue
+// spanRun is a run of byte spans which one read can cover. |first| and |count|
+// index the sorted span list the run was built from.
+type spanRun struct {
+	start uint64
+	end   uint64
+	first int
+	count int
+}
+
+// groupSpans partitions |count| byte spans, read through |spanAt| and sorted by
+// offset, into the runs a reader should fetch. Spans join a run while
+// canReadAhead judges the gap between them worth reading over.
+//
+// Both table files and archives group their reads with this. They differ in what
+// a span belongs to, not in when two of them are worth fetching together.
+func groupSpans(count int, spanAt func(int) byteSpan, blockSize uint64) []spanRun {
+	runs := make([]spanRun, 0, count)
+	for i := 0; i < count; i++ {
+		span := spanAt(i)
+		rec := offsetRec{offset: span.offset, length: uint32(span.length)}
+
+		if n := len(runs); n > 0 {
+			cur := &runs[n-1]
+			if newEnd, canRead := canReadAhead(rec, cur.start, cur.end, blockSize); canRead {
+				// canReadAhead leaves the end alone for a span which starts inside
+				// the run. Take the furthest end so a span contained in an earlier
+				// one cannot shorten the read below what a member needs.
+				if end := span.offset + span.length; end > newEnd {
+					newEnd = end
+				}
+				cur.end = newEnd
+				cur.count++
+				continue
+			}
 		}
 
-		if _, canRead := canReadAhead(rec, batch.Start(), batch.End(), blockSize); canRead {
-			batch = append(batch, rec)
-			i++
-			continue
-		}
-
-		res = append(res, batch)
-		batch = nil
+		runs = append(runs, spanRun{start: span.offset, end: span.offset + span.length, first: i, count: 1})
 	}
-	if batch != nil {
-		res = append(res, batch)
+	return runs
+}
+
+func toReadBatches(offsets offsetRecSlice, blockSize uint64) []readBatch {
+	runs := groupSpans(len(offsets), func(i int) byteSpan {
+		return byteSpan{offset: offsets[i].offset, length: uint64(offsets[i].length)}
+	}, blockSize)
+
+	res := make([]readBatch, 0, len(runs))
+	for _, run := range runs {
+		res = append(res, readBatch(offsets[run.first:run.first+run.count]))
 	}
 	return res
 }
@@ -782,6 +813,12 @@ func (tr tableReader) clone() (tableReader, error) {
 	}, nil
 }
 
+type chunkRecord struct {
+	offset uint64
+	length uint32
+	hash   hash.Hash
+}
+
 func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk), stats *Stats) error {
 	count := tr.idx.chunkCount()
 	if count == 0 {
@@ -790,11 +827,6 @@ func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks
 
 	// Collect all chunk info then sort by offset.
 	// The index is sorted by prefix, but we need to process chunkRecs in storage order (by offset)
-	type chunkRecord struct {
-		offset uint64
-		length uint32
-		hash   hash.Hash
-	}
 	chunkRecs := make([]chunkRecord, 0, count)
 	for i := uint32(0); i < count; i++ {
 		var h hash.Hash
@@ -851,4 +883,73 @@ func (tr tableReader) iterateAllChunks(ctx context.Context, cb func(chunk chunks
 	}
 
 	return nil
+}
+
+func (tr tableReader) tolerantIterateAllChunks(ctx context.Context, cb func(chunk chunks.Chunk), errCb func(error), stats *Stats) {
+	count := tr.idx.chunkCount()
+	if count == 0 {
+		return
+	}
+
+	chunkRecs := make([]chunkRecord, 0, count)
+	for i := uint32(0); i < count; i++ {
+		var h hash.Hash
+		ie, err := tr.idx.indexEntry(i, &h)
+		if err != nil {
+			errCb(fmt.Errorf("chunk index entry %d: %w", i, err))
+			continue
+		}
+		chunkRecs = append(chunkRecs, chunkRecord{
+			offset: ie.Offset(),
+			length: ie.Length(),
+			hash:   h,
+		})
+	}
+	if len(chunkRecs) == 0 {
+		return
+	}
+	sort.Slice(chunkRecs, func(i, j int) bool {
+		return chunkRecs[i].offset < chunkRecs[j].offset
+	})
+
+	lastChunk := chunkRecs[len(chunkRecs)-1]
+	totalDataSize := lastChunk.offset + uint64(lastChunk.length)
+
+	dataReader := io.NewSectionReader(&bridgeReaderAt{
+		rdr:   tr.r,
+		ctx:   ctx,
+		stats: stats,
+	}, int64(0), int64(totalDataSize))
+	bufReader := bufio.NewReader(dataReader)
+
+	buf := make([]byte, 4*1024*1024)
+	for _, chunk := range chunkRecs {
+		if ctx.Err() != nil {
+			return
+		}
+
+		_, readErr := io.ReadFull(bufReader, buf[:chunk.length])
+		chunkData := buf[:chunk.length]
+
+		if readErr != nil {
+			// Stream position is unknown after a read failure; cannot safely continue sequential read.
+			errCb(fmt.Errorf("chunk %s: read error: %w", chunk.hash.String(), readErr))
+			return
+		}
+
+		cchk, err := NewCompressedChunk(chunk.hash, chunkData)
+		if err != nil {
+			// Bytes were already consumed from the stream, so we can continue to the next chunk.
+			errCb(fmt.Errorf("chunk %s: %w", chunk.hash.String(), err))
+			continue
+		}
+
+		chk, err := cchk.ToChunk()
+		if err != nil {
+			errCb(fmt.Errorf("chunk %s: decompress error: %w", chunk.hash.String(), err))
+			continue
+		}
+
+		cb(chk)
+	}
 }

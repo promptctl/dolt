@@ -41,6 +41,9 @@ import (
 // BinlogBranch specifies the branch used for generating binlog events.
 var BinlogBranch = "main"
 
+// A table ID occupies six bytes on the wire. The all-ones value is reserved.
+const maxBinlogTableID = 1<<48 - 2
+
 // binlogProducer implements the doltdb.DatabaseUpdateListener interface so that it can listen for updates to Dolt
 // databases and generate binlog events describing them. Those binlog events are sent to the binlogStreamerManager,
 // which is responsible for delivering them to each connected replica.
@@ -52,7 +55,10 @@ type binlogProducer struct {
 	mu              *sync.Mutex
 	gtidPosition    *mysql.Position
 	logManager      *logManager
+	tableIDs        map[string]map[string]uint64
+	tableIDMu       sync.Mutex // locks access to the tableIDs map
 	gtidSequence    int64
+	lastTableID     uint64
 	binlogEventMeta mysql.BinlogEventMetadata
 }
 
@@ -62,7 +68,7 @@ var _ doltdb.DatabaseUpdateListener = (*binlogProducer)(nil)
 // returned binlogProducer as a DatabaseUpdateListener before it will start receiving database updates and start
 // producing binlog events.
 func NewBinlogProducer(ctx *sql.Context, fs filesys.Filesys) (*binlogProducer, error) {
-	binlogFormat := createBinlogFormat()
+	binlogFormat := createBinlogFormat(ctx)
 	binlogEventMeta, err := createBinlogEventMetadata(ctx)
 	if err != nil {
 		return nil, err
@@ -72,9 +78,11 @@ func NewBinlogProducer(ctx *sql.Context, fs filesys.Filesys) (*binlogProducer, e
 		binlogEventMeta: *binlogEventMeta,
 		binlogFormat:    binlogFormat,
 		mu:              &sync.Mutex{},
+		tableIDs:        make(map[string]map[string]uint64),
+		lastTableID:     2,
 	}
 
-	if err = b.initializeGtidPosition(fs); err != nil {
+	if err = b.initializeGtidPosition(ctx, fs); err != nil {
 		return nil, err
 	}
 
@@ -114,6 +122,8 @@ func (b *binlogProducer) WorkingRootUpdated(ctx *sql.Context, databaseName strin
 		return err
 	}
 
+	hasSchemaChanges := len(binlogEvents) > 0
+
 	// Process data changes...
 	if hasDataChanges {
 		// GTID
@@ -144,7 +154,13 @@ func (b *binlogProducer) WorkingRootUpdated(ctx *sql.Context, databaseName strin
 		binlogEvents = append(binlogEvents, b.newXIDEvent())
 	}
 
-	return b.logManager.WriteEvents(ctx, binlogEvents...)
+	if err := b.logManager.WriteEvents(ctx, binlogEvents...); err != nil {
+		return err
+	}
+	if hasSchemaChanges {
+		b.forgetDroppedTableIDs(databaseName, tableDeltas)
+	}
+	return nil
 }
 
 // DatabaseCreated implements the doltdb.DatabaseUpdateListener interface.
@@ -182,14 +198,27 @@ func (b *binlogProducer) DatabaseDropped(ctx *sql.Context, databaseName string) 
 	dropDatabaseStatement := fmt.Sprintf("drop database `%s`;", databaseName)
 	binlogEvents = append(binlogEvents, b.newQueryEvent(databaseName, dropDatabaseStatement))
 
-	return b.logManager.WriteEvents(ctx, binlogEvents...)
+	if err := b.logManager.WriteEvents(ctx, binlogEvents...); err != nil {
+		return err
+	}
+
+	// A DROP statement can spell the database differently than its name in a table map.
+	b.tableIDMu.Lock()
+	defer b.tableIDMu.Unlock()
+	databaseKey := strings.ToLower(databaseName)
+	for name := range b.tableIDs {
+		if strings.ToLower(name) == databaseKey {
+			delete(b.tableIDs, name)
+		}
+	}
+	return nil
 }
 
 // initializeGtidPosition loads the persisted GTID position from disk and initializes it
 // in this binlogStreamerManager instance. If the gtidPosition has already been loaded
 // from disk and initialized, this method simply returns. If any problems were encountered
 // loading the GTID position from disk, or parsing its value, an error is returned.
-func (b *binlogProducer) initializeGtidPosition(fs filesys.Filesys) error {
+func (b *binlogProducer) initializeGtidPosition(ctx *sql.Context, fs filesys.Filesys) error {
 	if b.gtidPosition != nil {
 		return nil
 	}
@@ -241,7 +270,7 @@ func (b *binlogProducer) initializeGtidPosition(fs filesys.Filesys) error {
 	b.gtidSequence = int64(i + 1)
 
 	logrus.Tracef("setting @@gtid_executed to %s", b.gtidPosition.GTIDSet.String())
-	return sql.SystemVariables.AssignValues(map[string]any{
+	return ctx.SystemVariables().AssignValues(ctx, map[string]any{
 		"gtid_executed": b.gtidPosition.GTIDSet.String()})
 }
 
@@ -271,7 +300,7 @@ func (b *binlogProducer) createGtidEvent(ctx *sql.Context) (mysql.BinlogEvent, e
 		return nil, fmt.Errorf("unable to store GTID executed metadata to disk: %s", err.Error())
 	}
 
-	err = sql.SystemVariables.AssignValues(map[string]any{
+	err = ctx.SystemVariables().AssignValues(ctx, map[string]any{
 		"gtid_executed": b.gtidPosition.GTIDSet.String()})
 	if err != nil {
 		return nil, err
@@ -330,7 +359,6 @@ func (b *binlogProducer) createSchemaChangeQueryEvents(
 // table name to the table IDs used for that table in the generated TableMap events, so that callers can look up
 // the correct table ID to use in Row events.
 func (b *binlogProducer) createTableMapEvents(ctx *sql.Context, databaseName string, tableDeltas []diff.TableDelta) (events []mysql.BinlogEvent, tablesToId map[string]uint64, err error) {
-	tableId := uint64(02)
 	tablesToId = make(map[string]uint64)
 	for _, tableDelta := range tableDeltas {
 		dataChanged, err := tableDelta.HasDataChanged(ctx)
@@ -342,8 +370,6 @@ func (b *binlogProducer) createTableMapEvents(ctx *sql.Context, databaseName str
 			continue
 		}
 
-		// For every table with data changes, we need to send a TableMap event over the stream.
-		tableId++
 		tableName := tableDelta.ToName
 		if tableName.Name == "" {
 			tableName = tableDelta.FromName
@@ -354,13 +380,18 @@ func (b *binlogProducer) createTableMapEvents(ctx *sql.Context, databaseName str
 			return nil, nil, err
 		}
 
-		tablesToId[tableName.Name] = tableId
 		tableMap, err := createTableMapFromDoltTable(ctx, databaseName,
 			tableName.Name, tableDelta.ToTable, isFullRowMetadata)
 		if err != nil {
 			return nil, nil, err
 		}
 
+		// Emit a fresh table map for every transaction, including after a schema change or log rotation.
+		tableId, err := b.tableID(databaseName, tableName.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		tablesToId[tableName.Name] = tableId
 		tableMapEvent, err := b.newTableMapEvent(tableId, tableMap)
 		if err != nil {
 			return nil, nil, err
@@ -411,7 +442,27 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 			return nil, err
 		}
 
-		columns := sch.GetAllCols().GetColumns()
+		// Grab the schema of the "from" table, if it isn't null (e.g. when
+		// creating a new table, the "from" table is not set). If it is null,
+		// just use the "to" schema so simplify nil checking.
+		fromSch := sch
+		if tableDelta.FromTable != nil {
+			fromSch, err = tableDelta.FromTable.GetSchema(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		resolved, err := resolveBinlogSchema(ctx, tableName.Name, sch)
+		if err != nil {
+			return nil, err
+		}
+		toSerializer := newBinlogRowSerializer(sch, sch, resolved)
+		fromSerializer := toSerializer
+		if !schema.SchemasAreEqual(fromSch, sch) {
+			fromSerializer = newBinlogRowSerializer(fromSch, sch, resolved)
+		}
+		nonSystemHiddenCols := sch.GetAllCols().GetNonSystemHiddenCols()
 		tableId := tablesToId[tableName.Name]
 
 		var tableRowsToWrite []mysql.Row
@@ -422,15 +473,16 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 			// Keyless tables encode their fields differently than tables with primary keys, notably, they
 			// include an extra field indicating how many duplicate rows they represent, so we need to
 			// extract that information here before we can serialize these changes to the binlog.
-			rowCount, diffType, err := extractRowCountAndDiffType(sch, diff)
+			rowCount, diffType, err := extractRowCountAndDiffType(ctx, sch, diff)
 			if err != nil {
 				return err
 			}
 
 			switch diffType {
 			case tree.AddedDiff:
-				data, nullBitmap, err := serializeRowToBinlogBytes(ctx,
-					sch, diff.Key, diff.To, tableDelta.ToTable.NodeStore())
+				// For inserted rows, there's no existing row to be identified, so
+				// we don't need to use the from schema.
+				data, nullBitmap, err := toSerializer.serialize(ctx, diff.Key, diff.To, tableDelta.ToTable.NodeStore())
 				if err != nil {
 					return err
 				}
@@ -442,13 +494,19 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 				}
 
 			case tree.ModifiedDiff:
-				data, nullColumns, err := serializeRowToBinlogBytes(ctx,
-					sch, diff.Key, diff.To, tableDelta.ToTable.NodeStore())
+				// For an updated row, we don't need to use the "from" schema for the
+				// new values being updated.
+				data, nullColumns, err := toSerializer.serialize(ctx, diff.Key, diff.To, tableDelta.ToTable.NodeStore())
 				if err != nil {
 					return err
 				}
-				identify, nullIdentifyColumns, err := serializeRowToBinlogBytes(ctx,
-					sch, diff.Key, diff.From, tableDelta.FromTable.NodeStore())
+
+				// We DO need to use the "from" schema to build the row identity information.
+				// This information must match the current values in the row to be updated, so
+				// we need the "from" schema to properly extract the values from the tuple, in
+				// case there have been any schema/type changes, and we need the "to" schema so
+				// that we can assemble and serialize the row information to the current schema.
+				identify, nullIdentifyColumns, err := fromSerializer.serialize(ctx, diff.Key, diff.From, tableDelta.FromTable.NodeStore())
 				if err != nil {
 					return err
 				}
@@ -462,8 +520,12 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 				}
 
 			case tree.RemovedDiff:
-				identifyData, nullBitmap, err := serializeRowToBinlogBytes(ctx,
-					sch, diff.Key, diff.From, tableDelta.FromTable.NodeStore())
+				// When removing a row, we must supply row identity information that exactly matches
+				// the current values in the row to be deleted. Because of schema changes that may have
+				// occurred in the transaction we're recording, we must use the "from" schema to
+				// correctly extract the values from the "from" diff, but also use the "to" schema to
+				// assemble and encode the values to the current schema.
+				identifyData, nullBitmap, err := fromSerializer.serialize(ctx, diff.Key, diff.From, tableDelta.FromTable.NodeStore())
 				if err != nil {
 					return err
 				}
@@ -486,11 +548,10 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 
 		if tableRowsToWrite != nil {
 			rows := mysql.Rows{
-				DataColumns: mysql.NewServerBitmap(len(columns)),
+				DataColumns: mysql.NewServerBitmap(len(nonSystemHiddenCols)),
 				Rows:        tableRowsToWrite,
 			}
-			// All columns are included
-			for i := 0; i < len(columns); i++ {
+			for i := range nonSystemHiddenCols {
 				rows.DataColumns.Set(i, true)
 			}
 			events = append(events, b.newWriteRowsEvent(tableId, rows))
@@ -498,11 +559,10 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 
 		if tableRowsToDelete != nil {
 			rows := mysql.Rows{
-				IdentifyColumns: mysql.NewServerBitmap(len(columns)),
+				IdentifyColumns: mysql.NewServerBitmap(len(nonSystemHiddenCols)),
 				Rows:            tableRowsToDelete,
 			}
-			// All identity columns are included
-			for i := 0; i < len(columns); i++ {
+			for i := range nonSystemHiddenCols {
 				rows.IdentifyColumns.Set(i, true)
 			}
 			events = append(events, b.newDeleteRowsEvent(tableId, rows))
@@ -510,15 +570,12 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 
 		if tableRowsToUpdate != nil {
 			rows := mysql.Rows{
-				DataColumns:     mysql.NewServerBitmap(len(columns)),
-				IdentifyColumns: mysql.NewServerBitmap(len(columns)),
+				DataColumns:     mysql.NewServerBitmap(len(nonSystemHiddenCols)),
+				IdentifyColumns: mysql.NewServerBitmap(len(nonSystemHiddenCols)),
 				Rows:            tableRowsToUpdate,
 			}
-			// All columns are included for data and identify fields
-			for i := 0; i < len(columns); i++ {
+			for i := range nonSystemHiddenCols {
 				rows.DataColumns.Set(i, true)
-			}
-			for i := 0; i < len(columns); i++ {
 				rows.IdentifyColumns.Set(i, true)
 			}
 			events = append(events, b.newUpdateRowsEvent(tableId, rows))
@@ -582,6 +639,46 @@ func (b *binlogProducer) newUpdateRowsEvent(tableId uint64, rows mysql.Rows) mys
 	return mysql.NewUpdateRowsEvent(*b.binlogFormat, b.binlogEventMeta, tableId, rows)
 }
 
+// tableID assigns a stable ID to the exact database and table names sent on the wire. The counter
+// never reassigns an ID, even when its table is dropped. A server restart starts a new
+// producer and rotates the log, which signals readers to clear cached table mappings.
+func (b *binlogProducer) tableID(databaseName, tableName string) (uint64, error) {
+	b.tableIDMu.Lock()
+	defer b.tableIDMu.Unlock()
+
+	databaseIDs := b.tableIDs[databaseName]
+	if id, ok := databaseIDs[tableName]; ok {
+		return id, nil
+	}
+	if b.lastTableID == maxBinlogTableID {
+		return 0, fmt.Errorf("binlog table ID space exhausted")
+	}
+	if databaseIDs == nil {
+		databaseIDs = make(map[string]uint64)
+		b.tableIDs[databaseName] = databaseIDs
+	}
+	b.lastTableID++
+	databaseIDs[tableName] = b.lastTableID
+	return b.lastTableID, nil
+}
+
+// forgetDroppedTableIDs releases mappings for table names removed by a DROP or RENAME.
+// A rename can change whether a consumer includes the table, so its new name has its own ID.
+func (b *binlogProducer) forgetDroppedTableIDs(databaseName string, tableDeltas []diff.TableDelta) {
+	b.tableIDMu.Lock()
+	defer b.tableIDMu.Unlock()
+
+	databaseIDs := b.tableIDs[databaseName]
+	for _, tableDelta := range tableDeltas {
+		if tableDelta.IsDrop() || tableDelta.IsRename() {
+			delete(databaseIDs, tableDelta.FromName.Name)
+		}
+	}
+	if len(databaseIDs) == 0 {
+		delete(b.tableIDs, databaseName)
+	}
+}
+
 // isDatabaseFilteredOut returns true if |dbName| is listed in the @@binlog_ignore_dbs
 // system variable, meaning it should not be replicated.
 func isDatabaseFilteredOut(ctx *sql.Context, dbName string) bool {
@@ -627,7 +724,7 @@ func isFullRowMetadata(ctx *sql.Context) (bool, error) {
 // row was updated, but if the rowCount for the keyless row in diff.To is 4 and the rowCount
 // for the keyless row in diff.From is 2, then it is translated to a deletion of 2 rows, by
 // returning a |rowCount| of 2 and a |diffType| of tree.RemovedDiff.
-func extractRowCountAndDiffType(sch schema.Schema, diff tree.Diff) (rowCount uint64, diffType tree.DiffType, err error) {
+func extractRowCountAndDiffType(ctx *sql.Context, sch schema.Schema, diff tree.Diff) (rowCount uint64, diffType tree.DiffType, err error) {
 	// For tables with primary keys, we don't have to worry about duplicate rows or
 	// translating the diff type, so just return immediately
 	if schema.IsKeyless(sch) == false {
@@ -692,10 +789,11 @@ func createTableMapFromDoltTable(ctx *sql.Context, databaseName, tableName strin
 		return nil, err
 	}
 
-	columns := sch.GetAllCols().GetColumns()
-	types := make([]byte, len(columns))
-	metadata := make([]uint16, len(columns))
-	canBeNullMap := mysql.NewServerBitmap(len(columns))
+	// Include all non-system-hidden columns, matching the full row images.
+	nonSystemHiddenCols := sch.GetAllCols().GetNonSystemHiddenCols()
+	types := make([]byte, len(nonSystemHiddenCols))
+	metadata := make([]uint16, len(nonSystemHiddenCols))
+	canBeNullMap := mysql.NewServerBitmap(len(nonSystemHiddenCols))
 
 	var columnNames []string
 	var columnCollationIds []uint64
@@ -703,11 +801,11 @@ func createTableMapFromDoltTable(ctx *sql.Context, databaseName, tableName strin
 	var setValues [][]string
 	var enumAndSetCollationIds []uint64
 	if includeOptionalMetadata {
-		columnNames = make([]string, len(columns))
-		columnCollationIds = make([]uint64, len(columns))
+		columnNames = make([]string, len(nonSystemHiddenCols))
+		columnCollationIds = make([]uint64, len(nonSystemHiddenCols))
 	}
 
-	for i, col := range columns {
+	for i, col := range nonSystemHiddenCols {
 		if includeOptionalMetadata {
 			columnNames[i] = col.Name
 			columnCollationIds[i] = uint64(schema.Collation_Unspecified)
@@ -761,10 +859,10 @@ func createTableMapFromDoltTable(ctx *sql.Context, databaseName, tableName strin
 
 // createBinlogFormat returns a new BinlogFormat that describes the format of this binlog stream, which will always
 // be a MySQL 5.6+ compatible binlog format.
-func createBinlogFormat() *mysql.BinlogFormat {
+func createBinlogFormat(ctx *sql.Context) *mysql.BinlogFormat {
 	binlogFormat := mysql.NewMySQL56BinlogFormat()
 
-	_, value, ok := sql.SystemVariables.GetGlobal("binlog_checksum")
+	_, value, ok := ctx.SystemVariables().GetGlobal("binlog_checksum")
 	if !ok {
 		panic("unable to read binlog_checksum system variable")
 	}

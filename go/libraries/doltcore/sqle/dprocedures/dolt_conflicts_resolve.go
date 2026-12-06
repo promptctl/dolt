@@ -22,7 +22,6 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -148,6 +147,11 @@ func resolveProllyConflicts(ctx *sql.Context, tbl *doltdb.Table, tblName doltdb.
 			return nil, err
 		}
 
+		// Both branches deleted a keyless row, or the row was deleted after the merge.
+		if len(ourRow) == 0 && len(theirRow) == 0 {
+			continue
+		}
+
 		// update row data
 		if len(theirRow) == 0 {
 			err = mutMap.Delete(ctx, cnfArt.Key)
@@ -195,6 +199,14 @@ func resolveProllyConflicts(ctx *sql.Context, tbl *doltdb.Table, tblName doltdb.
 			return nil, err
 		}
 	}
+
+	// Vector indexes cannot be incrementally updated; rebuild them from scratch
+	// using the resolved row data.
+	idxSet, err = merge.RebuildVectorIndexes(ctx, tbl.ValueReadWriter(), tbl.NodeStore(), sch, tblName.Name, newMap, idxSet)
+	if err != nil {
+		return nil, err
+	}
+
 	newTbl, err = newTbl.SetIndexSet(ctx, idxSet)
 	if err != nil {
 		return nil, err
@@ -375,7 +387,7 @@ func ResolveDataConflicts(ctx *sql.Context, dSess *dsess.DoltSession, root doltd
 }
 
 func DoDoltConflictsResolve(ctx *sql.Context, args []string) (int, error) {
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+	if err := dsess.CheckAccessOrMergeActive(ctx); err != nil {
 		return 1, err
 	}
 	dbName := ctx.GetCurrentDatabase()

@@ -49,34 +49,35 @@ func TestSchemaSerializationIntegration(t *testing.T) {
 
 func testSchemaSerializationNoms(t *testing.T, sch schema.Schema) {
 	ctx := context.Background()
-	nbf := types.Format_Default
+	nbf := types.Format_DOLT
 	vrw := getTestVRW(nbf)
 	v, err := encoding.MarshalSchema(ctx, vrw, sch)
 	require.NoError(t, err)
 	s, err := encoding.UnmarshalSchema(ctx, nbf, v)
 	require.NoError(t, err)
-	assert.Equal(t, sch, s)
+	assert.True(t, schema.SchemasAreEqual(sch, s))
 }
 
 func testSchemaSerializationFlatbuffers(t *testing.T, sch schema.Schema) {
 	ctx := context.Background()
-	nbf := types.Format_Default
+	nbf := types.Format_DOLT
 	vrw := getTestVRW(nbf)
 	v, err := encoding.SerializeSchema(ctx, vrw, sch)
 	require.NoError(t, err)
 	s, err := encoding.DeserializeSchema(ctx, nbf, v)
 	require.NoError(t, err)
-	assert.Equal(t, sch, s)
+	assert.True(t, schema.SchemasAreEqual(sch, s))
 }
 
 func parseSchemaString(t *testing.T, s string) schema.Schema {
 	ctx := context.Background()
 	dEnv := dtestutils.CreateTestEnv()
-	defer dEnv.DoltDB(ctx).Close()
+	defer dEnv.Close()
 	root, err := dEnv.WorkingRoot(ctx)
 	require.NoError(t, err)
 	eng, db, err := engine.NewSqlEngineForEnv(ctx, dEnv)
 	require.NoError(t, err)
+	defer eng.Close()
 	sqlCtx, err := eng.NewDefaultContext(ctx)
 	require.NoError(t, err)
 	defer sql.SessionEnd(sqlCtx.Session)

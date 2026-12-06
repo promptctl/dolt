@@ -19,12 +19,7 @@
 package blobstore
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"io"
-	"os"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -145,7 +140,7 @@ func TestGitBlobstore_AWriteBeneathAFileFailsAtItsPut(t *testing.T) {
 	require.NoError(t, err)
 	_, err = PutBytes(ctx, bs, "x/y", []byte("under a file"))
 	require.ErrorContains(t, err, `"x/y" lies beneath the file "x"`)
-	_, err = bs.CheckAndPut(ctx, manifestVer, "manifest", 3, bytes.NewReader([]byte("m2\n")))
+	_, err = bs.CheckAndPutManifest(ctx, manifestVer, []byte("m2\n"))
 	require.NoError(t, err)
 }
 
@@ -167,7 +162,7 @@ func TestGitBlobstore_APushedChunkedWriteHasTheRemotesVersion(t *testing.T) {
 	want := []byte("0123456789")
 	_, err = PutBytes(ctx, bs, "big", want)
 	require.NoError(t, err)
-	_, err = bs.CheckAndPut(ctx, manifestVer, "manifest", 3, bytes.NewReader([]byte("m2\n")))
+	_, err = bs.CheckAndPutManifest(ctx, manifestVer, []byte("m2\n"))
 	require.NoError(t, err)
 
 	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
@@ -180,67 +175,6 @@ func TestGitBlobstore_APushedChunkedWriteHasTheRemotesVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, entryAt(t, ctx, remoteAPI, head, "big").OID.String(), ver)
-}
-
-// doneSignalingCtx closes |waiting| the first time anyone asks for its Done
-// channel, which a reader does exactly when it starts waiting on another's
-// materialization.
-type doneSignalingCtx struct {
-	context.Context
-	once    sync.Once
-	waiting chan struct{}
-}
-
-func (c *doneSignalingCtx) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
-}
-
-type readerFunc func(p []byte) (int, error)
-
-func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
-
-// A reader waiting on a blob another reader started materializing still gets
-// the blob when the starter's context ends mid-copy.
-func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter(t *testing.T) {
-	want := []byte("the blob's bytes")
-	ctxA, cancelA := context.WithCancel(context.Background())
-	defer cancelA()
-	started := make(chan struct{})
-	ctxB := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
-
-	var calls atomic.Int32
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
-		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
-			if calls.Add(1) > 1 {
-				return io.NopCloser(bytes.NewReader(want)), nil
-			}
-			close(started)
-			// The starter's copy runs until the other reader is waiting on
-			// it, then the starter's context ends.
-			return io.NopCloser(readerFunc(func([]byte) (int, error) {
-				<-ctxB.waiting
-				cancelA()
-				return 0, ctxA.Err()
-			})), nil
-		},
-	}}
-	t.Cleanup(gbs.removeMaterializeDir)
-
-	startErr := make(chan error, 1)
-	go func() {
-		_, err := gbs.materializeBlob(ctxA, "oid")
-		startErr <- err
-	}()
-	<-started
-
-	mb, err := gbs.materializeBlob(ctxB, "oid")
-	require.NoError(t, err)
-	got, err := os.ReadFile(mb.path)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	require.ErrorIs(t, <-startErr, context.Canceled)
-	require.Equal(t, int32(2), calls.Load())
 }
 
 // gatedListGitAPI holds the first listing until |release| closes, having
@@ -293,7 +227,7 @@ func TestGitBlobstore_AnOlderHeadLandingAfterAWriteDoesNotUndoIt(t *testing.T) {
 	<-api.listing
 
 	// The write runs to completion while the read is held.
-	ver, err := bs.CheckAndPut(ctx, seedVer, "manifest", 3, bytes.NewReader([]byte("m2\n")))
+	ver, err := bs.CheckAndPutManifest(ctx, seedVer, []byte("m2\n"))
 	require.NoError(t, err)
 	close(api.release)
 	r := <-readDone
@@ -335,7 +269,7 @@ func TestGitBlobstore_AReadDuringAPushNeitherWaitsNorHidesTheCommit(t *testing.T
 	require.NoError(t, err)
 	_, err = PutBytes(ctx, bs, "t1", []byte("table"))
 	require.NoError(t, err)
-	ver, err := bs.CheckAndPut(ctx, manifestVer, "manifest", 3, bytes.NewReader([]byte("m2\n")))
+	ver, err := bs.CheckAndPutManifest(ctx, manifestVer, []byte("m2\n"))
 	require.NoError(t, err)
 	require.NoError(t, midErr)
 	require.Equal(t, "m1\n", string(midRead))
@@ -349,60 +283,10 @@ func TestGitBlobstore_AReadDuringAPushNeitherWaitsNorHidesTheCommit(t *testing.T
 	require.Equal(t, "table", string(got))
 }
 
-// closeErrReadCloser reads |Reader| and fails on Close, as a git stream whose
-// process exited nonzero does.
-type closeErrReadCloser struct {
-	io.Reader
-	err error
-}
-
-func (c closeErrReadCloser) Close() error { return c.err }
-
-// A blob whose git failed is not materialized as the empty file it read as;
-// the next read of it materializes the blob.
-func TestGitBlobstore_ABlobWhoseGitFailedIsNotMaterialized(t *testing.T) {
-	ctx := context.Background()
-	want := []byte("the blob's bytes")
-	gitFailed := errors.New("git cat-file: exit status 128")
-	var calls atomic.Int32
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
-		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
-			if calls.Add(1) == 1 {
-				return closeErrReadCloser{Reader: bytes.NewReader(nil), err: gitFailed}, nil
-			}
-			return io.NopCloser(bytes.NewReader(want)), nil
-		},
-	}}
-	t.Cleanup(gbs.removeMaterializeDir)
-
-	_, err := gbs.materializeBlob(ctx, "oid")
-	require.ErrorIs(t, err, gitFailed)
-	mb, err := gbs.materializeBlob(ctx, "oid")
-	require.NoError(t, err)
-	got, err := os.ReadFile(mb.path)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-}
-
-// A ranged read after Close fails, rather than leaving behind a materialized
-// copy nothing will remove.
-func TestGitBlobstore_MaterializingAfterCloseFails(t *testing.T) {
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
-		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader([]byte("bytes"))), nil
-		},
-	}}
-	gbs.removeMaterializeDir()
-
-	_, err := gbs.materializeBlob(context.Background(), "oid")
-	require.ErrorContains(t, err, "after Close")
-	require.Empty(t, gbs.materializeDir)
-}
-
-// A CheckAndPut that loses its race to another instance's write leaves the
+// A CheckAndPutManifest that loses its race to another instance's write leaves the
 // cache where its error says the remote is: the next read, within the sync
 // window, returns the manifest at the version the error reported.
-func TestGitBlobstore_ALostCheckAndPutLeavesTheCacheAtTheVersionItReported(t *testing.T) {
+func TestGitBlobstore_ALostCheckAndPutManifestLeavesTheCacheAtTheVersionItReported(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	remoteRepo, localRepo, _ := newRemoteAndLocalRepos(t, ctx)
@@ -418,10 +302,10 @@ func TestGitBlobstore_ALostCheckAndPutLeavesTheCacheAtTheVersionItReported(t *te
 
 	_, seedVer, err := GetBytes(ctx, a, "manifest", AllRange)
 	require.NoError(t, err)
-	_, err = b.CheckAndPut(ctx, seedVer, "manifest", 3, bytes.NewReader([]byte("m2\n")))
+	_, err = b.CheckAndPutManifest(ctx, seedVer, []byte("m2\n"))
 	require.NoError(t, err)
 
-	_, err = a.CheckAndPut(ctx, seedVer, "manifest", 3, bytes.NewReader([]byte("m3\n")))
+	_, err = a.CheckAndPutManifest(ctx, seedVer, []byte("m3\n"))
 	var lost CheckAndPutError
 	require.ErrorAs(t, err, &lost)
 	got, ver, err := GetBytes(ctx, a, "manifest", AllRange)

@@ -17,19 +17,30 @@ package remotesrv
 import (
 	"context"
 	"crypto/tls"
+	"log"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/sirupsen/logrus"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 
 	remotesapi "github.com/dolthub/dolt/go/gen/proto/dolt/services/remotesapi/v1alpha1"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 )
+
+// disabledFeaturesEnvVar is an undocumented internal test hook. If
+// set, its value is parsed as a comma-separated list of
+// remotesapi.Feature enum names; each resolved feature is appended to
+// ServerArgs.DisabledFeatures before the server starts. Used by
+// integration tests to force clients down legacy-RPC fallback paths
+// against a server that actually supports the new RPC. Unknown names
+// cause NewServer to log.Fatalln — loud failure on typos is the right
+// default for a test hook.
+const disabledFeaturesEnvVar = "DOLT_REMOTESAPI_DISABLED_FEATURES"
 
 // MaxGRPCMessageSize is the maximum gRPC message size used for chunk store
 // operations. This applies to both send and receive directions.
@@ -45,7 +56,16 @@ type Server struct {
 	grpcSrv *grpc.Server
 	httpSrv http.Server
 
-	grpcHttpReqsWG sync.WaitGroup
+	// In the multiplexed case, tracks in-flight gRPC requests being
+	// served through httpSrv so that shutdown can wait for them.
+	// httpSrv keeps accepting requests until it is shut down, so
+	// once grpcHttpReqsStopping is set we stop handing new requests
+	// to grpcSrv. That keeps grpcHttpReqsWG.Add from racing with
+	// grpcHttpReqsWG.Wait, and keeps a steady stream of new requests
+	// from holding up grpcSrv.Stop().
+	grpcHttpReqsMu       sync.Mutex
+	grpcHttpReqsStopping bool
+	grpcHttpReqsWG       sync.WaitGroup
 
 	tlsConfig *tls.Config
 }
@@ -69,6 +89,15 @@ type ServerArgs struct {
 
 	ConcurrencyControl remotesapi.PushConcurrencyControl
 
+	// Feature flags this server implements but will not advertise in
+	// GetRepoMetadataResponse.features. Internal test hook — used by
+	// integration tests to force clients down the older-RPC fallback
+	// against a server that actually supports the new RPC. Go-level
+	// tests set this directly; process-level tests set it indirectly
+	// via the DOLT_REMOTESAPI_DISABLED_FEATURES env var, which
+	// NewServer appends to this field at startup.
+	DisabledFeatures []remotesapi.Feature
+
 	HttpInterceptor func(http.Handler) http.Handler
 
 	// If supplied, the listener(s) returned from Listeners() will be TLS
@@ -78,6 +107,20 @@ type ServerArgs struct {
 }
 
 func NewServer(args ServerArgs) (*Server, error) {
+	if v := os.Getenv(disabledFeaturesEnvVar); v != "" {
+		for _, name := range strings.Split(v, ",") {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			id, ok := remotesapi.Feature_value[name]
+			if !ok {
+				log.Fatalln(disabledFeaturesEnvVar + ": unknown feature name: " + name)
+			}
+			args.DisabledFeatures = append(args.DisabledFeatures, remotesapi.Feature(id))
+		}
+	}
+
 	if args.Logger == nil {
 		args.Logger = logrus.NewEntry(logrus.StandardLogger())
 	}
@@ -99,7 +142,7 @@ func NewServer(args ServerArgs) (*Server, error) {
 	s.wg.Add(2)
 	s.grpcListenAddr = args.GrpcListenAddr
 	s.grpcSrv = grpc.NewServer(append([]grpc.ServerOption{grpc.MaxRecvMsgSize(MaxGRPCMessageSize)}, args.Options...)...)
-	var chnkSt remotesapi.ChunkStoreServiceServer = NewHttpFSBackedChunkStore(args.Logger, args.HttpHost, args.DBCache, args.FS, scheme, args.ConcurrencyControl, sealer)
+	var chnkSt remotesapi.ChunkStoreServiceServer = NewHttpFSBackedChunkStore(args.Logger, args.HttpHost, args.DBCache, args.FS, scheme, args.ConcurrencyControl, sealer, args.DisabledFeatures)
 
 	if args.ReadOnly {
 		chnkSt = ReadOnlyChunkStore{chnkSt}
@@ -110,11 +153,6 @@ func NewServer(args ServerArgs) (*Server, error) {
 	if args.HttpInterceptor != nil {
 		handler = args.HttpInterceptor(handler)
 	}
-	if args.HttpListenAddr == args.GrpcListenAddr {
-		handler = s.grpcMultiplexHandler(s.grpcSrv, handler)
-	} else {
-		s.wg.Add(2)
-	}
 
 	s.httpListenAddr = args.HttpListenAddr
 	s.httpSrv = http.Server{
@@ -122,21 +160,64 @@ func NewServer(args ServerArgs) (*Server, error) {
 		Handler: handler,
 	}
 
+	if args.HttpListenAddr == args.GrpcListenAddr {
+		s.httpSrv.Handler = s.grpcMultiplexHandler(s.grpcSrv, handler)
+		// gRPC clients speak HTTP/2 with prior knowledge on a cleartext
+		// listener, so we have to accept h2c in addition to HTTP/1 and
+		// h2-over-TLS on this listener.
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(true)
+		s.httpSrv.Protocols = protocols
+		if s.tlsConfig != nil {
+			s.tlsConfig = withH2ALPN(s.tlsConfig)
+		}
+	} else {
+		s.wg.Add(2)
+	}
+
 	return s, nil
 }
 
+// withH2ALPN returns cfg with "h2" advertised for ALPN, preferred
+// over HTTP/1.1. This is necessary because net/http only serves
+// HTTP/2 over TLS connections which negotiated it.
+func withH2ALPN(cfg *tls.Config) *tls.Config {
+	if slices.Contains(cfg.NextProtos, "h2") {
+		return cfg
+	}
+	protos := make([]string, 0, len(cfg.NextProtos)+2)
+	protos = append(protos, "h2")
+	protos = append(protos, cfg.NextProtos...)
+	if !slices.Contains(protos, "http/1.1") {
+		protos = append(protos, "http/1.1")
+	}
+	cfg = cfg.Clone()
+	cfg.NextProtos = protos
+	return cfg
+}
+
 func (s *Server) grpcMultiplexHandler(grpcSrv *grpc.Server, handler http.Handler) http.Handler {
-	h2s := &http2.Server{}
-	newHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
-			s.grpcHttpReqsWG.Add(1)
+			s.grpcHttpReqsMu.Lock()
+			stopping := s.grpcHttpReqsStopping
+			if !stopping {
+				s.grpcHttpReqsWG.Add(1)
+			}
+			s.grpcHttpReqsMu.Unlock()
+			if stopping {
+				// gRPC clients see this as codes.Unavailable.
+				http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+				return
+			}
 			defer s.grpcHttpReqsWG.Done()
 			grpcSrv.ServeHTTP(w, r)
 		} else {
 			handler.ServeHTTP(w, r)
 		}
 	})
-	return h2c.NewHandler(newHandler, h2s)
 }
 
 type Listeners struct {
@@ -219,21 +300,28 @@ func (s *Server) Serve(listeners Listeners) {
 	go func() {
 		defer s.wg.Done()
 		<-s.stopChan
-		logrus.Traceln("Calling httpSrv.Shutdown")
-		s.httpSrv.Shutdown(context.Background())
-		logrus.Traceln("Finished calling httpSrv.Shutdown")
 
 		// If we are multiplexing HTTP and gRPC requests on the same
 		// listener, we need to stop the gRPC server here as well. We
 		// cannot stop it gracefully, but if we stop it forcefully
 		// here, we guarantee all the handler threads are cleaned up
-		// before we return.
+		// before we return. This has to happen before the Shutdown
+		// below, since the gRPC handlers run on connections owned by
+		// httpSrv and Shutdown will not return while they are still
+		// in flight.
 		if listeners.grpc == nil {
+			s.grpcHttpReqsMu.Lock()
+			s.grpcHttpReqsStopping = true
+			s.grpcHttpReqsMu.Unlock()
 			logrus.Traceln("Calling grpcSrv.Stop")
 			s.grpcSrv.Stop()
 			s.grpcHttpReqsWG.Wait()
 			logrus.Traceln("Finished calling grpcSrv.Stop")
 		}
+
+		logrus.Traceln("Calling httpSrv.Shutdown")
+		s.httpSrv.Shutdown(context.Background())
+		logrus.Traceln("Finished calling httpSrv.Shutdown")
 	}()
 
 	s.wg.Wait()

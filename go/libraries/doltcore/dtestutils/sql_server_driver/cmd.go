@@ -27,7 +27,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -209,11 +208,19 @@ type SqlServer struct {
 	Name        string
 	Done        chan struct{}
 	Cmd         *exec.Cmd
+	CmdWaitErr  error
 	Port        int
 	DebugPort   int
 	Output      *bytes.Buffer
 	DBName      string
 	RecreateCmd func(args ...string) *exec.Cmd
+
+	// Where to write server log output for display. If nil,
+	// defaults to os.Stdout.
+	LogWriter io.Writer
+
+	// If non-nil, called with each complete line of server output.
+	OutputVisitor func(string)
 }
 
 type SqlServerOpt func(s *SqlServer)
@@ -239,6 +246,18 @@ func WithEnvs(envs ...string) SqlServerOpt {
 func WithPort(port int) SqlServerOpt {
 	return func(s *SqlServer) {
 		s.Port = port
+	}
+}
+
+func WithOutputVisitor(f func(string)) SqlServerOpt {
+	return func(s *SqlServer) {
+		s.OutputVisitor = f
+	}
+}
+
+func WithLogWriter(w io.Writer) SqlServerOpt {
+	return func(s *SqlServer) {
+		s.LogWriter = w
 	}
 }
 
@@ -278,13 +297,7 @@ func runSqlServerCommand(dc DoltCmdable, opts []SqlServerOpt, cmd *exec.Cmd) (*S
 	}
 	cmd.Stderr = cmd.Stdout
 	output := new(bytes.Buffer)
-	var wg sync.WaitGroup
-	wg.Add(1)
 	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
 
 	server := &SqlServer{
 		Done:   done,
@@ -295,11 +308,6 @@ func runSqlServerCommand(dc DoltCmdable, opts []SqlServerOpt, cmd *exec.Cmd) (*S
 	for _, o := range opts {
 		o(server)
 	}
-
-	go func() {
-		defer wg.Done()
-		multiCopyWithNamePrefix(os.Stdout, output, stdout, server.Name)
-	}()
 
 	server.RecreateCmd = func(args ...string) *exec.Cmd {
 		if server.DebugPort > 0 {
@@ -313,21 +321,36 @@ func runSqlServerCommand(dc DoltCmdable, opts []SqlServerOpt, cmd *exec.Cmd) (*S
 		}
 	}
 
-	err = server.Cmd.Start()
-	if err != nil {
+	// Start before launching the wait goroutine: Cmd.Wait must not run
+	// concurrently with Cmd.Start.
+	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
+
+	go func() {
+		defer func() {
+			server.CmdWaitErr = cmd.Wait()
+			close(done)
+		}()
+		logw := server.LogWriter
+		if logw == nil {
+			logw = os.Stdout
+		}
+		multiCopyWithNamePrefix(logw, output, stdout, server.Name, server.OutputVisitor)
+	}()
+
 	return server, nil
 }
 
 func (s *SqlServer) ErrorStop() error {
 	<-s.Done
-	return s.Cmd.Wait()
+	return s.CmdWaitErr
 }
 
-func multiCopyWithNamePrefix(stdout, captured io.Writer, in io.Reader, name string) {
+func multiCopyWithNamePrefix(stdout, captured io.Writer, in io.Reader, name string, visitor func(string)) {
 	reader := bufio.NewReader(in)
 	multiOut := io.MultiWriter(stdout, captured)
+	var lineBuf []byte
 	wantsPrefix := true
 	for {
 		line, isPrefix, err := reader.ReadLine()
@@ -341,9 +364,21 @@ func multiCopyWithNamePrefix(stdout, captured io.Writer, in io.Reader, name stri
 		}
 		multiOut.Write(line)
 		if isPrefix {
+			if visitor != nil {
+				lineBuf = append(lineBuf, line...)
+			}
 			wantsPrefix = false
 		} else {
 			multiOut.Write([]byte("\n"))
+			if visitor != nil {
+				if lineBuf != nil {
+					lineBuf = append(lineBuf, line...)
+					visitor(string(lineBuf))
+					lineBuf = nil
+				} else {
+					visitor(string(line))
+				}
+			}
 			wantsPrefix = true
 		}
 	}
@@ -354,31 +389,78 @@ func (s *SqlServer) Restart(newargs *[]string, newenvs *[]string) error {
 	if err != nil {
 		return err
 	}
+	return s.respawn(newargs, newenvs)
+}
+
+// KillStop hard-kills the running server process (SIGKILL on unix,
+// TerminateProcess on windows) and waits for it to exit. It reports whether the
+// process had already exited before we killed it: if exitedEarly is true,
+// waitErr is that exit's status (non-nil means the process crashed); otherwise
+// waitErr is the expected kill-induced status and should be ignored.
+func (s *SqlServer) KillStop() (exitedEarly bool, waitErr error) {
+	select {
+	case <-s.Done:
+		return true, s.CmdWaitErr
+	default:
+	}
+	if err := s.Cmd.Process.Kill(); err != nil {
+		// Kill errors only if the process has already finished.
+		<-s.Done
+		return true, s.CmdWaitErr
+	}
+	<-s.Done
+	return false, s.CmdWaitErr
+}
+
+// KillRestart is like Restart but hard-kills the current process (see KillStop)
+// instead of stopping it gracefully. It returns an error only if the killed
+// process had already crashed on its own, or the replacement failed to start.
+func (s *SqlServer) KillRestart(newargs *[]string, newenvs *[]string) error {
+	exitedEarly, waitErr := s.KillStop()
+	if exitedEarly && waitErr != nil {
+		return waitErr
+	}
+	return s.respawn(newargs, newenvs)
+}
+
+// respawn recreates and starts the server command, reusing the previous args
+// (or newargs/newenvs when provided).
+func (s *SqlServer) respawn(newargs *[]string, newenvs *[]string) error {
 	args := s.Cmd.Args[1:]
 	if newargs != nil {
 		args = append([]string{"sql-server"}, (*newargs)...)
 	}
-	s.Cmd = s.RecreateCmd(args...)
+	cmd := s.RecreateCmd(args...)
 	if newenvs != nil {
-		s.Cmd.Env = append(s.Cmd.Env, (*newenvs)...)
+		cmd.Env = append(cmd.Env, (*newenvs)...)
 	}
-	stdout, err := s.Cmd.StdoutPipe()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
-	s.Cmd.Stderr = s.Cmd.Stdout
-	var wg sync.WaitGroup
-	wg.Add(1)
+	cmd.Stderr = cmd.Stdout
+	// Start before launching the wait goroutine: Cmd.Wait must not run
+	// concurrently with Cmd.Start. cmd/done are captured as locals so the
+	// goroutine never touches s.Cmd/s.Done, which a later respawn reassigns.
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	s.Cmd = cmd
+	s.CmdWaitErr = nil
+	s.Done = done
 	go func() {
-		defer wg.Done()
-		multiCopyWithNamePrefix(os.Stdout, s.Output, stdout, s.Name)
+		defer func() {
+			s.CmdWaitErr = cmd.Wait()
+			close(done)
+		}()
+		logw := s.LogWriter
+		if logw == nil {
+			logw = os.Stdout
+		}
+		multiCopyWithNamePrefix(logw, s.Output, stdout, s.Name, s.OutputVisitor)
 	}()
-	s.Done = make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(s.Done)
-	}()
-	return s.Cmd.Start()
+	return nil
 }
 
 func (s *SqlServer) DB(c Connection) (*sql.DB, error) {

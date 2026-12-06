@@ -46,14 +46,11 @@ push_helper() {
 }
 
 teardown() {
-    stop_sql_server
+    stop_sql_server 1
     teardown_common
     rm -rf $TMPDIRS
     cd $BATS_TMPDIR
-
-    if ! [ "$DOLT_DEFAULT_BIN_FORMAT" = "__DOLT__" ]; then
-      dolt config --list | awk '{ print $1 }' | grep sqlserver.global | xargs -r dolt config --global --unset
-    fi
+    dolt config --list | awk '{ print $1 }' | grep sqlserver.global | xargs -r dolt config --global --unset
 }
 
 @test "replication-multidb: load global vars" {
@@ -104,7 +101,7 @@ teardown() {
 
 @test "replication-multidb: push newly created database" {
     dolt config --global --add sqlserver.global.dolt_replicate_to_remote remote1
-    dolt sql -q "set @@persist.dolt_replication_remote_url_template = 'file://$TMPDIRS/rem1/{database}'"
+    dolt sql -q "set @@persist.dolt_replication_remote_url_template = '$(fileurl "$TMPDIRS/rem1")/{database}'"
 
     dolt --data-dir=dbs1 sql <<SQL
 create database newdb;
@@ -144,15 +141,15 @@ SQL
     popd
 
     dolt config --global --add sqlserver.global.dolt_replicate_to_remote remote2
-    dolt sql -q "set @@persist.dolt_replication_remote_url_template = 'file://$TMPDIRS/rem2/{database}'"
+    dolt sql -q "set @@persist.dolt_replication_remote_url_template = '$(fileurl "$TMPDIRS/rem2")/{database}'"
 
     mkdir -p "${TMPDIRS}/dbs2"
     dolt --data-dir=dbs2 sql <<SQL
-call dolt_clone('file://${TMPDIRS}/rem1/repo1', 'repo1');
+call dolt_clone('$(fileurl "$TMPDIRS/rem1/repo1")', 'repo1');
 use repo1;
 create table new_table (b int primary key);
 call dolt_commit('-Am', 'new table');
-call dolt_clone('file://${TMPDIRS}/rem1/repo2', 'repo2');
+call dolt_clone('$(fileurl "$TMPDIRS/rem1/repo2")', 'repo2');
 SQL
 
     mkdir -p "${TMPDIRS}/dbs3"
@@ -178,7 +175,7 @@ SQL
 
 @test "replication-multidb: push newly created database with no commits" {
     dolt config --global --add sqlserver.global.dolt_replicate_to_remote remote1
-    dolt sql -q "set @@persist.dolt_replication_remote_url_template = 'file://$TMPDIRS/rem1/{database}'"
+    dolt sql -q "set @@persist.dolt_replication_remote_url_template = '$(fileurl "$TMPDIRS/rem1")/{database}'"
 
     dolt --data-dir=dbs1 sql -q "create database newdb;"
 
@@ -238,7 +235,7 @@ SQL
 
 @test "replication-multidb: pull newly created database" {
     dolt config --global --add sqlserver.global.dolt_replicate_to_remote remote1
-    dolt sql -q "set @@persist.dolt_replication_remote_url_template = 'file://$TMPDIRS/rem1/{database}'"
+    dolt sql -q "set @@persist.dolt_replication_remote_url_template = '$(fileurl "$TMPDIRS/rem1")/{database}'"
 
     dolt --data-dir=dbs1 sql <<SQL
 create database newdb;
@@ -348,7 +345,7 @@ SQL
     cd "${TMPDIRS}/readReplicaServer"
     dolt config --global --add sqlserver.global.dolt_read_replica_remote remote1
     dolt config --global --add sqlserver.global.dolt_replicate_heads main
-    dolt sql -q "set @@persist.dolt_replication_remote_url_template = 'file://$TMPDIRS/rem1/{database}'"
+    dolt sql -q "set @@persist.dolt_replication_remote_url_template = '$(fileurl "$TMPDIRS/rem1")/{database}'"
     start_multi_db_server information_schema
 
     # Unset the global config so that the other databases don't pick up

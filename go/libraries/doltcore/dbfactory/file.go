@@ -32,7 +32,9 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
+	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
@@ -81,6 +83,11 @@ const (
 	// lock, so the open neither waits on a writer nor keeps one out, and writes nothing to the database's files.
 	// It contradicts FailOnJournalLockTimeoutParam; an open given both fails.
 	JournalReadOnlyParam = "journal_read_only"
+
+	// Immediatly proceed with opening the database or failing the open (based on FailOnJournalLockTimeoutParam) as
+	// soon as a non-blocking file lock call indicates that the LOCK is unavailable. Do not spend a short timeout
+	// waiting for it to become available.
+	SkipJournalLockTimeoutParam = "skip_journal_lock_timeout"
 )
 
 // DoltDataDir is the directory where noms files will be stored
@@ -108,7 +115,14 @@ func CloseAllLocalDatabases() (err error) {
 			err = fmt.Errorf("error closing DB %s (%s)", name, cerr)
 		}
 	}
+	singletons = make(map[string]singletonDB)
 	return
+}
+
+// SingletonCacheKeyForDatabaseDir returns the key the singleton cache uses for the local database rooted at
+// |dbDir|, which must be an absolute path to the database directory (the one holding .dolt).
+func SingletonCacheKeyForDatabaseDir(dbDir string) string {
+	return filepath.ToSlash(filepath.Join(dbDir, DoltDataDir))
 }
 
 func DeleteFromSingletonCache(path string, closeIt bool) error {
@@ -170,7 +184,23 @@ func (fact FileFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, 
 	defer singletonLock.Unlock()
 
 	if s, ok := singletons[urlObj.Path]; ok {
-		return s.ddb, s.vrw, s.ns, nil
+		// Callers to CreateDB are expecting to see the database as newly
+		// opened with any novelty present. This is potentially a little
+		// sketchy for any concurrent accessors, but this whole mechanism
+		// has already made callers reliquinish any notion that they are
+		// the sole owners of the Database they opened.
+		err := datas.ChunkStoreFromDatabase(s.ddb).Rebase(ctx)
+		if err == nil {
+			if os.Getenv(dconfig.EnvTestPanicOnSingletonHit) != "" {
+				panic(fmt.Sprintf("singleton cache hit opening %s", urlObj.Path))
+			}
+			return s.ddb, s.vrw, s.ns, nil
+		}
+		if !errors.Is(err, chunks.ErrStoreClosed) {
+			return nil, nil, nil, err
+		}
+		// A holder closed this store, so open a new one in its place.
+		delete(singletons, urlObj.Path)
 	}
 
 	ddb, vrw, ns, err := fact.CreateDbNoCache(ctx, nbf, urlObj, params, warningsCb)
@@ -231,9 +261,10 @@ func (fact FileFactory) CreateDbNoCache(ctx context.Context, nbf *types.NomsBinF
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		newGenSt, err = nbs.NewLocalJournalingStoreWithOptions(ctx, nbf.VersionString(), path, q, mmapArchiveIndexes, recCb, nbs.JournalingStoreOptions{Lock: lock})
+		_, skipLockTimeout := params[SkipJournalLockTimeoutParam]
+		newGenSt, err = nbs.NewLocalJournalingStoreWithOptions(ctx, nbf.VersionString(), path, q, mmapArchiveIndexes, recCb, nbs.JournalingStoreOptions{Lock: lock, SkipLockFileTimeout: skipLockTimeout})
 	} else {
-		newGenSt, err = nbs.NewLocalStore(ctx, nbf.VersionString(), path, defaultMemTableSize, q, mmapArchiveIndexes)
+		newGenSt, err = nbs.NewLocalStore(ctx, nbf.VersionString(), path, memlimit.MemtableSize(), q, mmapArchiveIndexes)
 	}
 
 	if err != nil {
@@ -244,23 +275,23 @@ func (fact FileFactory) CreateDbNoCache(ctx context.Context, nbf *types.NomsBinF
 	err = validateDir(oldgenPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil, err
+			return nil, nil, nil, errors.Join(err, newGenSt.Close())
 		}
 
 		err = os.Mkdir(oldgenPath, os.ModePerm)
 		if err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, nil, nil, err
+			return nil, nil, nil, errors.Join(err, newGenSt.Close())
 		}
 	}
 
-	oldGenSt, err := nbs.NewLocalStore(ctx, newGenSt.Version(), oldgenPath, defaultMemTableSize, q, mmapArchiveIndexes)
+	oldGenSt, err := nbs.NewLocalStore(ctx, newGenSt.Version(), oldgenPath, memlimit.MemtableSize(), q, mmapArchiveIndexes)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, errors.Join(err, newGenSt.Close())
 	}
 
 	ghostGen, err := nbs.NewGhostBlockStore(path)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, errors.Join(err, oldGenSt.Close(), newGenSt.Close())
 	}
 
 	st := nbs.NewGenerationalCS(oldGenSt, newGenSt, ghostGen)

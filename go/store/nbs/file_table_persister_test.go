@@ -24,9 +24,11 @@ package nbs
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
@@ -78,7 +80,7 @@ func TestFSTablePersisterPersist(t *testing.T) {
 	src, err := persistTableData(fts, testChunks...)
 	require.NoError(t, err)
 	defer src.close()
-	if assert.True(mustUint32(src.count()) > 0) {
+	if assert.True(src.count() > 0) {
 		buff, err := os.ReadFile(filepath.Join(dir, src.hash().String()))
 		require.NoError(t, err)
 		ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
@@ -117,10 +119,95 @@ func TestFSTablePersisterPersistNoData(t *testing.T) {
 
 	src, _, err := fts.Persist(context.Background(), dherrors.FatalBehaviorError, mt, existingTable, nil, &Stats{})
 	require.NoError(t, err)
-	assert.True(mustUint32(src.count()) == 0)
+	assert.True(src.count() == 0)
 
 	_, err = os.Stat(filepath.Join(dir, src.hash().String()))
 	assert.True(os.IsNotExist(err), "%v", err)
+}
+
+func TestFSTablePersisterPruneTableFilesKeepsOpenFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := makeTempDir(t)
+	defer file.RemoveAll(dir)
+	ftp := newFSTablePersister(dir, &UnlimitedQuotaProvider{}, false)
+
+	// Persist two separate table files.
+	src1, err := persistTableData(ftp, testChunks[0:1]...)
+	require.NoError(t, err)
+	src1Hash := src1.hash()
+	src1Count := src1.count()
+
+	src2, err := persistTableData(ftp, testChunks[1:2]...)
+	require.NoError(t, err)
+	src2Hash := src2.hash()
+
+	// Close both sources returned by Persist so neither is tracked.
+	require.NoError(t, src1.close())
+	require.NoError(t, src2.close())
+
+	// Re-open only src1 through the persister so it's tracked.
+	opened, err := ftp.Open(ctx, src1Hash, src1Count, openOpts{}, &Stats{})
+	require.NoError(t, err)
+	defer opened.close()
+
+	// Prune — neither file is a keeper, but src1 is still open.
+	err = ftp.PruneTableFiles(ctx)
+	require.NoError(t, err)
+
+	// The opened file should still exist on disk.
+	_, err = os.Stat(filepath.Join(dir, src1Hash.String()))
+	assert.NoError(t, err, "opened table file should not have been pruned")
+
+	// The unopened file should have been deleted.
+	_, err = os.Stat(filepath.Join(dir, src2Hash.String()))
+	assert.True(t, os.IsNotExist(err), "unopened table file should have been pruned")
+}
+
+// TestFSTablePersisterConjoinAllPruneRace asserts that no race exists
+// between landing the new table file after ConjoinAll and running
+// PruneTableFiles before it is opened.
+//
+// In a previous version of fileTablePersister, there was a window of
+// time where the newly landed file was subject to removal by
+// PruneTableFiles.
+func TestFSTablePersisterConjoinAllPruneRace(t *testing.T) {
+	ctx := context.Background()
+
+	dir := makeTempDir(t)
+	defer file.RemoveAll(dir)
+	ftp := newFSTablePersister(dir, &UnlimitedQuotaProvider{}, false).(*fsTablePersister)
+
+	// Create two table files with distinct chunks so ConjoinAll has work to do.
+	sources := make(chunkSources, 2)
+	for i := range 2 {
+		randChunk := make([]byte, 64)
+		_, err := rand.Read(randChunk)
+		require.NoError(t, err)
+		name, err := writeTableData(dir, testChunks[i], randChunk)
+		require.NoError(t, err)
+		sources[i], err = ftp.Open(ctx, name, 2, openOpts{}, nil)
+		require.NoError(t, err)
+	}
+	defer func() {
+		for _, s := range sources {
+			s.close()
+		}
+	}()
+
+	// The hook fires between ConjoinAll's Rename (file exists on disk) and
+	// its Open (which would add the file to openFiles). We run
+	// PruneTableFiles in this window to ensure the newly landed file does
+	// not disappear.
+	ftp._testFtpConjoinAfterRenameHook = func() {
+		// Run PruneTableFiles synchronously inside the hook so the
+		// interleaving is deterministic.
+		err := ftp.PruneTableFiles(ctx)
+		require.NoError(t, err)
+	}
+
+	src, _, err := ftp.ConjoinAll(ctx, dherrors.FatalBehaviorError, sources, &Stats{})
+	require.NoError(t, err)
+	src.close()
 }
 
 func TestFSTablePersisterConjoinAll(t *testing.T) {
@@ -139,7 +226,7 @@ func TestFSTablePersisterConjoinAll(t *testing.T) {
 		require.NoError(t, err)
 		name, err := writeTableData(dir, c, randChunk)
 		require.NoError(t, err)
-		sources[i], err = fts.Open(ctx, name, 2, nil)
+		sources[i], err = fts.Open(ctx, name, 2, openOpts{}, nil)
 		require.NoError(t, err)
 	}
 	defer func() {
@@ -152,7 +239,7 @@ func TestFSTablePersisterConjoinAll(t *testing.T) {
 	require.NoError(t, err)
 	defer src.close()
 
-	if assert.True(mustUint32(src.count()) > 0) {
+	if assert.True(src.count() > 0) {
 		buff, err := os.ReadFile(filepath.Join(dir, src.hash().String()))
 		require.NoError(t, err)
 		ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
@@ -197,7 +284,7 @@ func TestFSTablePersisterConjoinAllDups(t *testing.T) {
 	}
 	cleanup()
 
-	if assert.True(mustUint32(src.count()) > 0) {
+	if assert.True(src.count() > 0) {
 		buff, err := os.ReadFile(filepath.Join(dir, src.hash().String()))
 		require.NoError(t, err)
 		ti, err := parseTableIndexByCopy(ctx, buff, &UnlimitedQuotaProvider{})
@@ -206,6 +293,51 @@ func TestFSTablePersisterConjoinAllDups(t *testing.T) {
 		require.NoError(t, err)
 		defer tr.close()
 		assertChunksInReader(testChunks, tr, assert)
-		assert.EqualValues(reps*len(testChunks), mustUint32(tr.count()))
+		assert.EqualValues(reps*len(testChunks), tr.count())
+	}
+}
+
+// TestFSTablePersisterWriteAndProtectCleansUpTempOnError asserts that the
+// inflight temp file is removed when writeFn fails. This is the I/O-error
+// case for ConjoinAll: when copying a source under FatalBehaviorError fails,
+// the partially written conjoined table/archive file must not be left behind.
+func TestFSTablePersisterWriteAndProtectCleansUpTempOnError(t *testing.T) {
+	hasTempFile := func(t *testing.T, dir string) bool {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), tempTablePrefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	addr := computeAddr([]byte("conjoined"))
+	cases := []struct {
+		name      string
+		finalName string
+	}{
+		{"table file", addr.String()},
+		{"archive file", addr.String() + ArchiveFileSuffix},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := makeTempDir(t)
+			defer file.RemoveAll(dir)
+			ftp := newFSTablePersister(dir, &UnlimitedQuotaProvider{}, false).(*fsTablePersister)
+
+			wantErr := errors.New("simulated I/O error during conjoin")
+			_, err := ftp.writeAndProtect(c.finalName, func(temp *os.File) error {
+				// Write a partial result, as a conjoin copy would before
+				// hitting an I/O error part way through.
+				_, _ = temp.Write([]byte("partial conjoined data"))
+				return wantErr
+			})
+			require.ErrorIs(t, err, wantErr)
+			assert.False(t, hasTempFile(t, dir), "inflight temp file was not cleaned up after writeFn error")
+		})
 	}
 }

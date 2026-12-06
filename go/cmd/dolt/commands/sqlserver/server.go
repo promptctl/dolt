@@ -46,6 +46,7 @@ import (
 	remotesapi "github.com/dolthub/dolt/go/gen/proto/dolt/services/remotesapi/v1alpha1"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/gcctx"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/remotesrv"
 	"github.com/dolthub/dolt/go/libraries/doltcore/servercfg"
@@ -80,13 +81,31 @@ var ErrCouldNotLockDatabase = goerrors.NewKind("database \"%s\" is locked by ano
 
 type Config struct {
 	ServerConfig            servercfg.ServerConfig
+	EngineVariables         *sql.EngineVariables
 	DoltEnv                 *env.DoltEnv
 	SkipRootUserInit        bool
 	Version                 string
 	Controller              *svcs.Controller
 	ProtocolListenerFactory server.ProtocolListenerFunc
 	MCP                     *MCPConfig
+
+	// ProviderFactory controls how the DatabaseProvider is instantiated
+	ProviderFactory sqle.ProviderFactory
+
+	// EngineInitializer, if non-nil, is invoked once the SqlEngine has been
+	// created, before the server begins accepting connections.
+	EngineInitializer EngineInitializer
 }
+
+// EngineInitializer performs one-time initialization of a SqlEngine during
+// server startup, after the engine is constructed but before the server
+// accepts any connections. Returning an error aborts server startup.
+type EngineInitializer interface {
+	InitializeEngine(ctx context.Context, engine *engine.SqlEngine) error
+}
+
+// ErrNilEngineVariables is the startup error of a server configured without an engine variable bundle.
+var ErrNilEngineVariables = errors.New("sqlserver: Config.EngineVariables is required")
 
 // Serve starts a MySQL-compatible server. Returns any errors that were encountered.
 func Serve(
@@ -97,7 +116,6 @@ func Serve(
 	if cfg.Controller == nil {
 		cfg.Controller = svcs.NewController()
 	}
-
 	ConfigureServices(cfg)
 
 	go cfg.Controller.Start(ctx)
@@ -112,12 +130,22 @@ func ConfigureServices(
 	cfg *Config,
 ) {
 	controller := cfg.Controller
+	if cfg.EngineVariables == nil {
+		controller.Register(&svcs.AnonService{InitF: func(context.Context) error {
+			return ErrNilEngineVariables
+		}})
+		return
+	}
+	vars := cfg.EngineVariables.System
 	ValidateConfigStep := &svcs.AnonService{
 		InitF: func(context.Context) error {
 			return servercfg.ValidateConfig(cfg.ServerConfig)
 		},
 	}
 	controller.Register(ValidateConfigStep)
+	controller.Register(&svcs.AnonService{InitF: func(ctx context.Context) error {
+		return servercfg.ApplySystemVariables(sql.NewContextWithVariables(ctx, cfg.EngineVariables), cfg.ServerConfig, vars)
+	}})
 
 	lgr := logrus.StandardLogger()
 	lgr.SetOutput(cli.CliErr)
@@ -137,7 +165,7 @@ func ConfigureServices(
 				return fmt.Errorf("unknown log format: %s", cfg.ServerConfig.LogFormat())
 			}
 
-			sql.SystemVariables.AddSystemVariables([]sql.SystemVariable{
+			vars.AddSystemVariables([]sql.SystemVariable{
 				&sql.MysqlSystemVariable{
 					Name:              dsess.DoltLogLevel,
 					Scope:             sql.GetMysqlScope(sql.SystemVariableScope_Global),
@@ -183,14 +211,31 @@ func ConfigureServices(
 	var mrEnv *env.MultiRepoEnv
 	InitMultiEnv := &svcs.AnonService{
 		InitF: func(ctx context.Context) (err error) {
-			mrEnv, err = env.MultiEnvForDirectory(ctx, cfg.DoltEnv.Config.WriteableConfig(), fs, cfg.DoltEnv.Version, cfg.DoltEnv)
-			return err
+			mrEnv, err = env.MultiEnvForDirectory(ctx, fs, cfg.DoltEnv)
+			if err != nil {
+				return err
+			}
+			return mrEnv.Iter(func(name string, _ *env.DoltEnv) (bool, error) {
+				dsess.DefineSystemVariablesForDBInRegistry(vars, name)
+				return false, nil
+			})
+		},
+		// Registered before every service that uses |mrEnv|, so it stops after them.
+		StopF: func(_ svcs.RunState) error {
+			return mrEnv.Close(context.Background())
 		},
 	}
 	controller.Register(InitMultiEnv)
 
+	// The server's sessions, including the ones the engine creates, all share this controller.
+	gcSafepointController := gcctx.NewGCSafepointController()
+
 	AssertNoDatabasesInAccessModeReadOnly := &svcs.AnonService{
 		InitF: func(ctx context.Context) (err error) {
+			ctx = gcctx.WithGCSafepointController(ctx, gcSafepointController)
+			defer gcctx.SessionEnd(ctx)
+			gcctx.SessionCommandBegin(ctx)
+			defer gcctx.SessionCommandEnd(ctx)
 			return mrEnv.Iter(func(name string, dEnv *env.DoltEnv) (stop bool, err error) {
 				readOnly, err := dEnv.IsAccessModeReadOnly(ctx)
 				if err != nil {
@@ -205,18 +250,32 @@ func ConfigureServices(
 	}
 	controller.Register(AssertNoDatabasesInAccessModeReadOnly)
 
-	var localCreds *LocalCreds
-	InitServerLocalCreds := &svcs.AnonService{
-		InitF: func(context.Context) (err error) {
-			localCreds, err = persistServerLocalCreds(cfg.ServerConfig.Port(), cfg.DoltEnv)
-			return err
-		},
-		StopF: func() error {
-			RemoveLocalCreds(cfg.DoltEnv.FS)
+	localCreds := NewLocalCreds(cfg.ServerConfig.Port())
+
+	// Persist any system variables that have a non-deterministic default value (i.e. @@server_uuid)
+	// We only do this on sql-server startup initially since we want to keep the persisted server_uuid
+	// in the configuration files for a sql-server, and not global for the whole host.
+	//
+	// This load can set global variables that will be read by services which are started later. Those
+	// services may be running background threads of their own. This load should be done early to
+	// prevent races and to prevent different components seeing different configured variables.
+	PersistNondeterministicSystemVarDefaults := &svcs.AnonService{
+		InitF: func(ctx context.Context) error {
+			err := dsess.PersistSystemVarDefaultsWithRegistry(vars, cfg.DoltEnv)
+			if err != nil {
+				logrus.Errorf("unable to persist system variable defaults: %v", err)
+			}
+			err = dsess.InitPersistedSystemVarsWithRegistry(vars, cfg.DoltEnv)
+			if err != nil {
+				cli.Printf("error: failed to load persisted global variables: %s\n", err.Error())
+				logrus.Errorf("unable to init persisted system variables: %v", err)
+			}
+			// Always return nil, because we don't want an invalid config value to prevent
+			// the server from starting up.
 			return nil
 		},
 	}
-	controller.Register(InitServerLocalCreds)
+	controller.Register(PersistNondeterministicSystemVarDefaults)
 
 	var clusterController *cluster.Controller
 	InitClusterController := &svcs.AnonService{
@@ -230,7 +289,7 @@ func ConfigureServices(
 	var serverConf server.Config
 	LoadServerConfig := &svcs.AnonService{
 		InitF: func(context.Context) (err error) {
-			serverConf, err = getConfigFromServerConfig(cfg.ServerConfig, cfg.ProtocolListenerFactory)
+			serverConf, err = getConfigFromServerConfigWithVariables(cfg.ServerConfig, cfg.ProtocolListenerFactory, cfg.EngineVariables)
 			return err
 		},
 	}
@@ -253,10 +312,13 @@ func ConfigureServices(
 				BranchActivityTracking:     cfg.ServerConfig.BranchActivityTracking(),
 				JwksConfig:                 cfg.ServerConfig.JwksConfig(),
 				SystemVariables:            cfg.ServerConfig.SystemVars(),
+				EngineVariables:            cfg.EngineVariables,
 				ClusterController:          clusterController,
 				BinlogReplicaController:    binlogreplication.DoltBinlogReplicaController,
 				SkipRootUserInitialization: cfg.SkipRootUserInit,
 				EngineOverrides:            cfg.ServerConfig.Overrides(),
+				ProviderFactory:            cfg.ProviderFactory,
+				GCSafepointController:      gcSafepointController,
 			}
 			return nil
 		},
@@ -276,17 +338,19 @@ func ConfigureServices(
 	}
 	controller.Register(InitEventSchedulerStatus)
 
+	gcSch := os.Getenv(dconfig.EnvDoltGCScheduler)
 	InitAutoGCController := &svcs.AnonService{
 		InitF: func(context.Context) error {
 			// Having AutoGCBehavior == nil means that they are using default behavior, which is enabled.
 			if cfg.ServerConfig.AutoGCBehavior() == nil {
-				config.AutoGCController = sqle.NewAutoGCController(chunks.SimpleArchive, lgr)
+				config.AutoGCController = sqle.NewAutoGCController(chunks.SimpleArchive, chunks.IncrementalGCTablesDisabled, sqle.NewGCScheduler(gcSch), lgr)
 			} else if cfg.ServerConfig.AutoGCBehavior().Enable() {
 				cmp := chunks.GCArchiveLevel(cfg.ServerConfig.AutoGCBehavior().ArchiveLevel())
 				if cmp < chunks.NoArchive || cmp > chunks.MaxArchiveLevel {
 					return fmt.Errorf("invalid value for %s: %d", cli.ArchiveLevelParam, cmp)
 				}
-				config.AutoGCController = sqle.NewAutoGCController(cmp, lgr)
+				incrementalArchiveSize := cfg.ServerConfig.AutoGCBehavior().IncrementalFileSize()
+				config.AutoGCController = sqle.NewAutoGCController(cmp, incrementalArchiveSize, sqle.NewGCScheduler(gcSch), lgr)
 			}
 			return nil
 		},
@@ -306,7 +370,7 @@ func ConfigureServices(
 	// all inflight queries.
 	var mySQLServer *server.Server
 	DrainClientConnectionsOnShutdown := &svcs.AnonService{
-		StopF: func() error {
+		StopF: func(_ svcs.RunState) error {
 			if mySQLServer != nil {
 				mySQLServer.SessionManager().WaitForClosedConnections()
 			}
@@ -320,8 +384,8 @@ func ConfigureServices(
 		InitF: func(ctx context.Context) (err error) {
 			if _, err := mrEnv.Config().GetString(env.SqlServerGlobalsPrefix + "." + dsess.DoltStatsPaused); err != nil {
 				// unless otherwise specified, run stats writer alongside server
-				sqlCtx := sql.NewEmptyContext()
-				sql.SystemVariables.SetGlobal(sqlCtx, dsess.DoltStatsPaused, 0)
+				sqlCtx := sql.NewContextWithVariables(ctx, cfg.EngineVariables)
+				vars.SetGlobal(sqlCtx, dsess.DoltStatsPaused, 0)
 			}
 			sqlEngine, err = engine.NewSqlEngine(
 				ctx,
@@ -338,19 +402,35 @@ func ConfigureServices(
 				return nil
 			}
 
-			sqlCtx := sql.NewEmptyContext()
+			sqlCtx := sql.NewContextWithVariables(ctx, cfg.EngineVariables)
 			readOnlyValue := int8(0)
 			if config.IsReadOnly {
 				readOnlyValue = int8(1)
 			}
-			return sql.SystemVariables.SetGlobal(sqlCtx, "read_only", readOnlyValue)
+			if err := vars.SetGlobal(sqlCtx, "read_only", readOnlyValue); err != nil {
+				// A failed InitF never gets its StopF, so close the engine here.
+				return errors.Join(err, sqlEngine.Close())
+			}
+			return nil
 		},
-		StopF: func() error {
+		StopF: func(_ svcs.RunState) error {
 			sqlEngine.Close()
 			return nil
 		},
 	}
 	controller.Register(InitSqlEngine)
+
+	// Run any application-provided engine initialization immediately after the
+	// engine itself is initialized. This runs during the controller's Init
+	// phase, so it completes before the server's accept loop starts running.
+	if cfg.EngineInitializer != nil {
+		RunEngineInitializer := &svcs.AnonService{
+			InitF: func(ctx context.Context) error {
+				return cfg.EngineInitializer.InitializeEngine(ctx, sqlEngine)
+			},
+		}
+		controller.Register(RunEngineInitializer)
+	}
 
 	// Closing the connections on shutdown attempts to prevent
 	// them from creating new work after we cancel their running
@@ -359,7 +439,7 @@ func ConfigureServices(
 	// after they are killed, but it is not currently set up that
 	// way.
 	CloseClientConnectionsOnShutdown := &svcs.AnonService{
-		StopF: func() error {
+		StopF: func(_ svcs.RunState) error {
 			if mySQLServer != nil {
 				sm := mySQLServer.SessionManager()
 				return sm.Iter(func(s sql.Session) (bool, error) {
@@ -372,22 +452,6 @@ func ConfigureServices(
 	}
 	controller.Register(CloseClientConnectionsOnShutdown)
 
-	// Persist any system variables that have a non-deterministic default value (i.e. @@server_uuid)
-	// We only do this on sql-server startup initially since we want to keep the persisted server_uuid
-	// in the configuration files for a sql-server, and not global for the whole host.
-	PersistNondeterministicSystemVarDefaults := &svcs.AnonService{
-		InitF: func(ctx context.Context) error {
-			err := dsess.PersistSystemVarDefaults(cfg.DoltEnv)
-			if err != nil {
-				logrus.Errorf("unable to persist system variable defaults: %v", err)
-			}
-			// Always return nil, because we don't want an invalid config value to prevent
-			// the server from starting up.
-			return nil
-		},
-	}
-	controller.Register(PersistNondeterministicSystemVarDefaults)
-
 	InitStatsController := &svcs.AnonService{
 		InitF: func(ctx context.Context) error {
 			return sqlEngine.InitStats(ctx)
@@ -397,14 +461,14 @@ func ConfigureServices(
 
 	InitBinlogging := &svcs.AnonService{
 		InitF: func(ctx context.Context) error {
-			sqlCtx := sql.NewContext(ctx)
+			sqlCtx := sqlEngine.GetUnderlyingEngine().NewContext(ctx)
 			primaryController := sqlEngine.GetUnderlyingEngine().Analyzer.Catalog.BinlogPrimaryController
 			doltBinlogPrimaryController, ok := primaryController.(*binlogreplication.DoltBinlogPrimaryController)
 			if !ok {
 				return fmt.Errorf("unexpected type of binlog controller: %T", primaryController)
 			}
 
-			_, logBinValue, ok := sql.SystemVariables.GetGlobal("log_bin")
+			_, logBinValue, ok := vars.GetGlobal("log_bin")
 			if !ok {
 				return fmt.Errorf("unable to load @@log_bin system variable")
 			}
@@ -413,7 +477,7 @@ func ConfigureServices(
 				return fmt.Errorf("unexpected type for @@log_bin system variable: %T", logBinValue)
 			}
 
-			_, logBinBranchValue, ok := sql.SystemVariables.GetGlobal("log_bin_branch")
+			_, logBinBranchValue, ok := vars.GetGlobal("log_bin_branch")
 			if !ok {
 				return fmt.Errorf("unable to load @@log_bin_branch system variable")
 			}
@@ -536,10 +600,11 @@ func ConfigureServices(
 				path = ""
 			}
 
-			metListener, err = newMetricsListener(labels, cfg.Version, path, clusterController)
+			metricsExposed := cfg.ServerConfig.MetricsHost() != "" && cfg.ServerConfig.MetricsPort() > 0
+			metListener, err = newMetricsListener(labels, cfg.Version, path, clusterController, metricsExposed)
 			return err
 		},
-		StopF: func() error {
+		StopF: func(_ svcs.RunState) error {
 			metListener.Close()
 			return nil
 		},
@@ -607,16 +672,16 @@ func ConfigureServices(
 	controller.Register(DisableMySQLDbIfRequired)
 
 	type SQLMetricsService struct {
-		state svcs.ServiceState
-		lis   net.Listener
-		srv   *http.Server
+		enabled bool
+		lis     net.Listener
+		srv     *http.Server
 	}
 
 	var metSrv SQLMetricsService
 	RunMetricsServer := &svcs.AnonService{
 		InitF: func(context.Context) (err error) {
 			if cfg.ServerConfig.MetricsHost() != "" && cfg.ServerConfig.MetricsPort() > 0 {
-				metSrv.state.Swap(svcs.ServiceState_Init)
+				metSrv.enabled = true
 
 				addr := fmt.Sprintf("%s:%d", cfg.ServerConfig.MetricsHost(), cfg.ServerConfig.MetricsPort())
 				metSrv.lis, err = net.Listen("tcp", addr)
@@ -684,7 +749,7 @@ func ConfigureServices(
 			return nil
 		},
 		RunF: func(context.Context) {
-			if metSrv.state.CompareAndSwap(svcs.ServiceState_Init, svcs.ServiceState_Run) {
+			if metSrv.enabled {
 				if metSrv.srv.TLSConfig != nil {
 					_ = metSrv.srv.ServeTLS(metSrv.lis, "", "")
 				} else {
@@ -692,11 +757,13 @@ func ConfigureServices(
 				}
 			}
 		},
-		StopF: func() error {
-			state := metSrv.state.Swap(svcs.ServiceState_Stopped)
-			if state == svcs.ServiceState_Run {
+		StopF: func(rs svcs.RunState) error {
+			if !metSrv.enabled {
+				return nil
+			}
+			if rs == svcs.RunInvoked {
 				metSrv.srv.Close()
-			} else if state == svcs.ServiceState_Init {
+			} else {
 				metSrv.lis.Close()
 			}
 			return nil
@@ -705,9 +772,9 @@ func ConfigureServices(
 	controller.Register(RunMetricsServer)
 
 	type RemoteSrvService struct {
-		state svcs.ServiceState
-		lis   remotesrv.Listeners
-		srv   *remotesrv.Server
+		enabled bool
+		lis     remotesrv.Listeners
+		srv     *remotesrv.Server
 	}
 	var remoteSrv RemoteSrvService
 	RunRemoteSrv := &svcs.AnonService{
@@ -715,7 +782,7 @@ func ConfigureServices(
 			if cfg.ServerConfig.RemotesapiPort() == nil {
 				return nil
 			}
-			remoteSrv.state.Swap(svcs.ServiceState_Init)
+			remoteSrv.enabled = true
 
 			port := *cfg.ServerConfig.RemotesapiPort()
 
@@ -739,7 +806,7 @@ func ConfigureServices(
 			}
 			var err error
 			args.FS = sqlEngine.FileSystem()
-			args.DBCache, err = sqle.RemoteSrvDBCache(sqle.GetInterceptorSqlContext, sqle.DoNotCreateUnknownDatabases)
+			args.DBCache, err = sqle.RemoteSrvDBCache(sqle.GetInterceptorSqlContext, sqle.DoNotCreateUnknownDatabases, sqle.IsNotReplicaWrite)
 			if err != nil {
 				lgr.Errorf("error creating SQL engine context for remotesapi server: %v", err)
 				return err
@@ -762,15 +829,17 @@ func ConfigureServices(
 			return nil
 		},
 		RunF: func(ctx context.Context) {
-			if remoteSrv.state.CompareAndSwap(svcs.ServiceState_Init, svcs.ServiceState_Run) {
+			if remoteSrv.enabled {
 				remoteSrv.srv.Serve(remoteSrv.lis)
 			}
 		},
-		StopF: func() error {
-			state := remoteSrv.state.Swap(svcs.ServiceState_Stopped)
-			if state == svcs.ServiceState_Run {
+		StopF: func(rs svcs.RunState) error {
+			if !remoteSrv.enabled {
+				return nil
+			}
+			if rs == svcs.RunInvoked {
 				remoteSrv.srv.GracefulStop()
-			} else if state == svcs.ServiceState_Init {
+			} else {
 				remoteSrv.lis.Close()
 			}
 			return nil
@@ -784,7 +853,7 @@ func ConfigureServices(
 			if clusterController == nil {
 				return nil
 			}
-			clusterRemoteSrv.state.Swap(svcs.ServiceState_Init)
+			clusterRemoteSrv.enabled = true
 
 			args, err := clusterController.RemoteSrvServerArgs(sqlEngine.NewDefaultContext, remotesrv.ServerArgs{
 				Logger: logrus.NewEntry(lgr),
@@ -817,21 +886,30 @@ func ConfigureServices(
 			return nil
 		},
 		RunF: func(context.Context) {
-			if clusterRemoteSrv.state.CompareAndSwap(svcs.ServiceState_Init, svcs.ServiceState_Run) {
+			if clusterRemoteSrv.enabled {
 				clusterRemoteSrv.srv.Serve(clusterRemoteSrv.lis)
 			}
 		},
-		StopF: func() error {
-			state := clusterRemoteSrv.state.Swap(svcs.ServiceState_Stopped)
-			if state == svcs.ServiceState_Run {
+		StopF: func(rs svcs.RunState) error {
+			if !clusterRemoteSrv.enabled {
+				return nil
+			}
+			if rs == svcs.RunInvoked {
 				clusterRemoteSrv.srv.GracefulStop()
-			} else if state == svcs.ServiceState_Init {
+			} else {
 				clusterRemoteSrv.lis.Close()
 			}
 			return nil
 		},
 	}
 	controller.Register(RunClusterRemoteSrv)
+
+	StartClusterReplication := &svcs.AnonService{
+		InitF: func(context.Context) error {
+			return clusterController.RunCommitHooks(sqlEngine.GetUnderlyingEngine().BackgroundThreads)
+		},
+	}
+	controller.Register(StartClusterReplication)
 
 	// We still have some startup to do from this point, and we do not run
 	// the SQL server until we are fully booted. We also want to stop the
@@ -871,7 +949,7 @@ func ConfigureServices(
 			}
 			return err
 		},
-		StopF: func() (err error) {
+		StopF: func(_ svcs.RunState) (err error) {
 			if !sqlServerClosed {
 				sqlServerClosed = true
 				return mySQLServer.Close()
@@ -880,6 +958,16 @@ func ConfigureServices(
 		},
 	}
 	controller.Register(InitSQLServer)
+	InitServerLocalCreds := &svcs.AnonService{
+		InitF: func(context.Context) (err error) {
+			return WriteLocalCreds(cfg.DoltEnv.FS, localCreds)
+		},
+		StopF: func(_ svcs.RunState) error {
+			RemoveLocalCreds(cfg.DoltEnv.FS)
+			return nil
+		},
+	}
+	controller.Register(InitServerLocalCreds)
 
 	// Automatically restart binlog replication if replication was enabled when the server was last shut down
 	AutoStartBinlogReplica := &svcs.AnonService{
@@ -917,7 +1005,7 @@ func ConfigureServices(
 			}
 			clusterController.Run()
 		},
-		StopF: func() error {
+		StopF: func(_ svcs.RunState) error {
 			if clusterController == nil {
 				return nil
 			}
@@ -927,15 +1015,21 @@ func ConfigureServices(
 	}
 	controller.Register(RunClusterController)
 
+	runDone := make(chan struct{})
 	RunSQLServer := &svcs.AnonService{
 		RunF: func(context.Context) {
+			defer close(runDone)
 			sqlserver.SetRunningServer(mySQLServer)
 			defer sqlserver.UnsetRunningServer()
 			mySQLServer.Start()
 		},
-		StopF: func() error {
+		StopF: func(rs svcs.RunState) error {
 			sqlServerClosed = true
-			return mySQLServer.Close()
+			closeErr := mySQLServer.Close()
+			if rs == svcs.RunInvoked {
+				<-runDone
+			}
+			return closeErr
 		},
 	}
 	controller.Register(RunSQLServer)
@@ -991,7 +1085,7 @@ func newHeartbeatService(version string, dEnv *env.DoltEnv) *heartbeatService {
 
 func (h *heartbeatService) Init(ctx context.Context) error { return nil }
 
-func (h *heartbeatService) Stop() error {
+func (h *heartbeatService) Stop(_ svcs.RunState) error {
 	if h.closer != nil {
 		return h.closer()
 	}
@@ -1032,15 +1126,6 @@ func (h *heartbeatService) Run(ctx context.Context) {
 
 var _ svcs.Service = &heartbeatService{}
 
-func persistServerLocalCreds(port int, dEnv *env.DoltEnv) (*LocalCreds, error) {
-	creds := NewLocalCreds(port)
-	err := WriteLocalCreds(dEnv.FS, creds)
-	if err != nil {
-		return nil, err
-	}
-	return creds, err
-}
-
 // remotesapiAuth facilitates the implementation remotesrv.AccessControl for the remotesapi server.
 type remotesapiAuth struct {
 	// ctxFactory is a function that returns a new sql.Context. This will create a new context every time it is called,
@@ -1061,17 +1146,19 @@ func (r *remotesapiAuth) ApiAuthenticate(ctx context.Context) (context.Context, 
 		return nil, err
 	}
 
-	err = commands.ValidatePasswordWithAuthResponse(r.rawDb, creds.Username, creds.Password)
-	if err != nil {
-		return nil, fmt.Errorf("API Authentication Failure: %v", err)
-	}
-
 	address := creds.Address
 	if strings.Index(address, ":") > 0 {
 		address, _, err = net.SplitHostPort(creds.Address)
 		if err != nil {
 			return nil, fmt.Errorf("Invalid Host string for authentication: %s", creds.Address)
 		}
+	}
+
+	// Validate against the account for the address the request came from, not a fixed one. The account this
+	// resolves to is the same one ApiAuthorize goes on to check privileges for.
+	err = commands.ValidatePasswordWithAuthResponse(r.rawDb, creds.Username, creds.Password, address)
+	if err != nil {
+		return nil, fmt.Errorf("API Authentication Failure: %v", err)
 	}
 
 	sqlCtx, err := r.ctxFactory(ctx)
@@ -1142,11 +1229,15 @@ func LoadClusterTLSConfig(cfg servercfg.ClusterConfig) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
+	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{
 			c,
 		},
-	}, nil
+	}
+	if err := servercfg.ApplyTLSPolicy(tlsCfg, "cluster: remotesapi", rcfg.TLSMinVersion(), rcfg.TLSCipherSuites()); err != nil {
+		return nil, err
+	}
+	return tlsCfg, nil
 }
 
 func newSessionBuilder(se *engine.SqlEngine, config servercfg.ServerConfig) server.SessionBuilder {
@@ -1157,37 +1248,36 @@ func newSessionBuilder(se *engine.SqlEngine, config servercfg.ServerConfig) serv
 	}
 
 	return func(ctx context.Context, conn *mysql.Conn, addr string) (sql.Session, error) {
-		baseSession, err := sql.BaseSessionFromConnection(ctx, conn, addr)
+		baseSession, err := sql.BaseSessionFromConnectionWithVariables(ctx, conn, addr, se.GetUnderlyingEngine().Variables())
 		if err != nil {
 			return nil, err
 		}
 
-		dsess, err := se.NewDoltSession(ctx, baseSession)
+		dSess, err := se.NewDoltSession(ctx, baseSession)
 		if err != nil {
 			return nil, err
 		}
 
 		varsForUser := userToSessionVars[conn.User]
 		if len(varsForUser) > 0 {
-			sqlCtx, err := se.NewContext(ctx, dsess)
+			sqlCtx, err := se.NewContext(ctx, dSess)
 			if err != nil {
 				return nil, err
 			}
 
 			for key, val := range varsForUser {
-				err = dsess.InitSessionVariable(sqlCtx, key, val)
-				if err != nil {
+				if err = dSess.InitSessionVariable(sqlCtx, key, val); err != nil {
 					return nil, err
 				}
 			}
 		}
 
-		return dsess, nil
+		return dSess, nil
 	}
 }
 
 // getConfigFromServerConfig processes ServerConfig and returns server.Config for sql-server.
-func getConfigFromServerConfig(serverConfig servercfg.ServerConfig, plf server.ProtocolListenerFunc) (server.Config, error) {
+func getConfigFromServerConfigWithVariables(serverConfig servercfg.ServerConfig, plf server.ProtocolListenerFunc, vars *sql.EngineVariables) (server.Config, error) {
 	serverConf, err := handleProtocolAndAddress(serverConfig)
 	if err != nil {
 		return server.Config{}, err
@@ -1203,13 +1293,15 @@ func getConfigFromServerConfig(serverConfig servercfg.ServerConfig, plf server.P
 		return server.Config{}, err
 	}
 
-	serverConf, err = serverConf.NewConfig()
+	serverConf, err = serverConf.NewConfigWithVariables(vars)
 	if err != nil {
 		return server.Config{}, err
 	}
 
-	// Do not set the value of Version.  Let it default to what go-mysql-server uses.  This should be equivalent
-	// to the value of mysql that we support.
+	// An explicitly configured version takes precedence over the registry default.
+	if versionString, hasVersionString := serverConfig.SystemVars()["version"]; hasVersionString {
+		serverConf.Version = fmt.Sprint(versionString)
+	}
 	serverConf.ConnReadTimeout = readTimeout
 	serverConf.ConnWriteTimeout = writeTimeout
 	serverConf.MaxConnections = serverConfig.MaxConnections()

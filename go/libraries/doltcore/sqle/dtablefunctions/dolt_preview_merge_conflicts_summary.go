@@ -21,6 +21,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
@@ -56,7 +57,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) NewInstance(ctx *sql.Contex
 		database: db,
 	}
 
-	node, err := newInstance.WithExpressions(expressions...)
+	node, err := newInstance.WithExpressions(ctx, expressions...)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +66,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) NewInstance(ctx *sql.Contex
 }
 
 func (pm *PreviewMergeConflictsSummaryTableFunction) DataLength(ctx *sql.Context) (uint64, error) {
-	numBytesPerRow := schema.SchemaAvgLength(pm.Schema())
+	numBytesPerRow := schema.SchemaAvgLength(pm.Schema(ctx))
 	numRows, _, err := pm.RowCount(ctx)
 	if err != nil {
 		return 0, err
@@ -109,7 +110,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) String() string {
 }
 
 // Schema implements the sql.Node interface.
-func (pm *PreviewMergeConflictsSummaryTableFunction) Schema() sql.Schema {
+func (pm *PreviewMergeConflictsSummaryTableFunction) Schema(ctx *sql.Context) sql.Schema {
 	return previewMergeConflictsSummarySchema
 }
 
@@ -119,7 +120,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (pm *PreviewMergeConflictsSummaryTableFunction) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (pm *PreviewMergeConflictsSummaryTableFunction) WithChildren(ctx *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) != 0 {
 		return nil, fmt.Errorf("unexpected children")
 	}
@@ -128,6 +129,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) WithChildren(children ...sq
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (pm *PreviewMergeConflictsSummaryTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
+	baseDB := plan.CheckPrivilegeNameForDatabase(pm.database)
 	tblNames, err := pm.database.GetTableNames(ctx)
 	if err != nil {
 		return false
@@ -135,7 +137,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) CheckAuth(ctx *sql.Context,
 
 	var operations []sql.PrivilegedOperation
 	for _, tblName := range tblNames {
-		subject := sql.PrivilegeCheckSubject{Database: pm.database.Name(), Table: tblName}
+		subject := sql.PrivilegeCheckSubject{Database: baseDB, Table: tblName}
 		operations = append(operations, sql.NewPrivilegedOperation(subject, sql.PrivilegeType_Select))
 	}
 
@@ -148,7 +150,7 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) Expressions() []sql.Express
 }
 
 // WithExpressions implements the sql.Expressioner interface.
-func (pm *PreviewMergeConflictsSummaryTableFunction) WithExpressions(exprs ...sql.Expression) (sql.Node, error) {
+func (pm *PreviewMergeConflictsSummaryTableFunction) WithExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
 	if len(exprs) != 2 {
 		return nil, sql.ErrInvalidArgumentNumber.New(pm.Name(), "2", len(exprs))
 	}
@@ -161,6 +163,9 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) WithExpressions(exprs ...sq
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
+		}
 	}
 
 	newPmcs := *pm
@@ -168,10 +173,10 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) WithExpressions(exprs ...sq
 	newPmcs.rightBranchExpr = exprs[1]
 
 	// validate the expressions
-	if !types.IsText(newPmcs.leftBranchExpr.Type()) && !expression.IsBindVar(newPmcs.leftBranchExpr) {
+	if !types.IsText(newPmcs.leftBranchExpr.Type(ctx)) && !expression.IsBindVar(newPmcs.leftBranchExpr) {
 		return nil, sql.ErrInvalidArgumentDetails.New(newPmcs.Name(), newPmcs.leftBranchExpr.String())
 	}
-	if !types.IsText(newPmcs.rightBranchExpr.Type()) && !expression.IsBindVar(newPmcs.rightBranchExpr) {
+	if !types.IsText(newPmcs.rightBranchExpr.Type(ctx)) && !expression.IsBindVar(newPmcs.rightBranchExpr) {
 		return nil, sql.ErrInvalidArgumentDetails.New(newPmcs.Name(), newPmcs.rightBranchExpr.String())
 	}
 
@@ -306,14 +311,9 @@ func resolveBranchesToRoots(ctx *sql.Context, db dsess.SqlDatabase, leftBranch, 
 		return rootInfo{}, err
 	}
 
-	optCm, err := doltdb.GetCommitAncestor(ctx, leftCm, rightCm)
+	ancCm, err := merge.ResolveMergeBaseRootish(ctx, leftCm, rightCm)
 	if err != nil {
 		return rootInfo{}, err
-	}
-
-	ancCm, ok := optCm.ToCommit()
-	if !ok {
-		return rootInfo{}, doltdb.ErrGhostCommitEncountered
 	}
 
 	rightRoot, err := rightCm.GetRootValue(ctx)
@@ -324,7 +324,7 @@ func resolveBranchesToRoots(ctx *sql.Context, db dsess.SqlDatabase, leftBranch, 
 	if err != nil {
 		return rootInfo{}, err
 	}
-	baseRoot, err := ancCm.GetRootValue(ctx)
+	baseRoot, err := ancCm.ResolveRootValue(ctx)
 	if err != nil {
 		return rootInfo{}, err
 	}
@@ -347,7 +347,7 @@ func getTablesWithConflicts(ctx *sql.Context, db dsess.SqlDatabase, baseBranch, 
 		return nil, err
 	}
 
-	merger, err := merge.NewMerger(ri.leftRoot, ri.rightRoot, ri.baseRoot, ri.rightRoot, ri.baseRoot, ri.leftRoot.VRW(), ri.leftRoot.NodeStore())
+	merger, err := merge.NewMerger(ctx, ri.leftRoot, ri.rightRoot, ri.baseRoot, ri.rightRoot, ri.ancCm, ri.leftRoot.VRW(), ri.leftRoot.NodeStore())
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +373,14 @@ func getTablesWithConflicts(ctx *sql.Context, db dsess.SqlDatabase, baseBranch, 
 
 		// short-circuit here if we can
 		finished, _, stats, err := merger.MaybeShortCircuit(ctx, tm, mergeOpts)
-		if err != nil {
+		if errors.Is(err, merge.ErrTableDeletedAndModified) || errors.Is(err, merge.ErrTableDeletedAndSchemaModified) {
+			// As in merge.MergeRoots, a table deleted on one side and modified on the other is a schema conflict,
+			// except for a Full-Text table, whose parent table reports any conflict.
+			if !doltdb.IsFullTextTable(tblName.Name) {
+				conflicted = append(conflicted, tableConflict{tableName: tblName, numSchemaConflicts: 1})
+			}
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 		if finished != nil || stats != nil {
@@ -423,7 +430,7 @@ func getDataConflictsForTable(ctx *sql.Context, tm *merge.TableMerger, tblName d
 		return nil, err
 	}
 
-	valueMerger := tm.GetNewValueMerger(mergeSch, leftRows)
+	valueMerger := tm.GetNewValueMerger(ctx, mergeSch, leftRows)
 
 	differ, err := tree.NewThreeWayDiffer(
 		ctx,
@@ -432,6 +439,7 @@ func getDataConflictsForTable(ctx *sql.Context, tm *merge.TableMerger, tblName d
 		rightRows.Tuples(),
 		ancRows.Tuples(),
 		valueMerger.TryMerge,
+		nil,
 		keyless,
 		diffInfo,
 		leftRows.Tuples().Order,
@@ -440,12 +448,16 @@ func getDataConflictsForTable(ctx *sql.Context, tm *merge.TableMerger, tblName d
 		return nil, err
 	}
 
+	cellChecker := tm.NewVirtualBaseConflictChecker(valueMerger, ancRows)
 	var numDataConflicts uint64 = 0
 	for {
 		diff, err := differ.Next(ctx)
 		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
+			return nil, err
+		}
+		if diff, err = cellChecker.Check(ctx, diff); err != nil {
 			return nil, err
 		}
 		switch diff.Op {

@@ -15,71 +15,86 @@
 package gitauth
 
 import (
+	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 )
 
-func TestNormalizeError_WrapsCommonAuthPromptFailures(t *testing.T) {
-	tests := []struct {
+func TestNormalizeError_AlwaysWrapsAndAppendsHints(t *testing.T) {
+	cases := []struct {
 		name   string
 		output string
-		errMsg string
 	}{
-		{"terminal prompts disabled", "fatal: could not read Username for 'https://example.com': terminal prompts disabled", "git failed"},
-		{"could not read Username", "fatal: could not read Username for 'https://example.com': No such device or address", "git failed"},
-		{"could not read Password", "fatal: could not read Password for 'https://example.com': No such device or address", "git failed"},
-		{"Authentication failed", "remote: Invalid username or password.\nfatal: Authentication failed for 'https://example.com/'", "git failed"},
-		{"Enter passphrase for key", "Enter passphrase for key '/tmp/fake_key': ", "git failed"},
-		{"Permission denied (publickey)", "Permission denied (publickey).", "git failed"},
-		{"could not read from remote repository", "fatal: could not read from remote repository.", "git failed"},
-		// If output is empty, Normalize should still match patterns in err.Error().
-		{"match from err text", "", "fatal: could not read Username for 'https://example.com': terminal prompts disabled"},
+		{"terminal prompts disabled", "fatal: could not read Username for 'https://example.com': terminal prompts disabled"},
+		{"permission denied publickey", "Permission denied (publickey)."},
+		{"permission denied keyboard-interactive", "Permission denied (publickey,keyboard-interactive)."},
+		{"enter passphrase", "Enter passphrase for key '/tmp/fake_key': "},
+		{"connection closed", "Connection closed by UNKNOWN port 65535\nfatal: Could not read from remote repository."},
+		{"empty output", ""},
 	}
 
-	for _, tt := range tests {
+	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			base := errors.New(tt.errMsg)
-			got := NormalizeError(base, []byte(tt.output))
+			got := NormalizeError(context.Background(), errors.New("git failed"), []byte(tt.output))
 
 			var niae *NonInteractiveAuthError
 			if !errors.As(got, &niae) {
 				t.Fatalf("expected NonInteractiveAuthError, got %T: %v", got, got)
 			}
-			if niae.Cause == nil {
-				t.Fatalf("expected Cause to be set")
-			}
 			msg := got.Error()
-			if !strings.Contains(msg, "interactive prompting is disabled") {
-				t.Fatalf("expected normalized message, got: %q", msg)
+			if !strings.Contains(msg, "hint:") {
+				t.Fatalf("expected hint lines, got: %q", msg)
 			}
-			if !strings.Contains(msg, "Hints:") {
-				t.Fatalf("expected hints, got: %q", msg)
-			}
-			if !strings.Contains(msg, "HTTPS:") || !strings.Contains(msg, "SSH:") {
-				t.Fatalf("expected HTTPS and SSH hints, got: %q", msg)
-			}
-			// Ensure output is preserved in the error message when provided.
-			if strings.TrimSpace(tt.output) != "" && !strings.Contains(msg, "Git output:") {
-				t.Fatalf("expected git output section, got: %q", msg)
+			if tt.output != "" && !strings.Contains(msg, strings.TrimSpace(tt.output)) {
+				t.Fatalf("expected output preserved, got: %q", msg)
 			}
 		})
 	}
 }
 
-func TestNormalizeError_NoMatch_ReturnsOriginalError(t *testing.T) {
-	base := errors.New("some other failure")
-	got := NormalizeError(base, []byte("unrelated output"))
-	if got != base {
-		t.Fatalf("expected original error, got %T: %v", got, got)
+func TestNormalizeError_Idempotent(t *testing.T) {
+	base := errors.New("git failed")
+	authOutput := []byte("Permission denied (publickey).")
+	got1 := NormalizeError(context.Background(), base, authOutput)
+	got2 := NormalizeError(context.Background(), got1, authOutput)
+	if got1 != got2 {
+		t.Fatalf("expected NormalizeError to be idempotent when already normalized")
 	}
 }
 
-func TestNormalizeError_Idempotent(t *testing.T) {
-	base := errors.New("fatal: could not read Username for 'https://example.com': terminal prompts disabled")
-	got1 := NormalizeError(base, nil)
-	got2 := NormalizeError(got1, []byte("different output"))
-	if got1 != got2 {
-		t.Fatalf("expected NormalizeError to be idempotent when already normalized")
+// A cancelled command is not an auth failure: the caller's ctx error has to be
+// visible, and the credential hints have to stay off.
+func TestNormalizeError_CancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	base := errors.New("signal: killed")
+	got := NormalizeError(ctx, base, []byte("Permission denied (publickey)."))
+
+	if !errors.Is(got, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", got)
+	}
+	if !errors.Is(got, base) {
+		t.Fatalf("expected the command error preserved, got %v", got)
+	}
+	var niae *NonInteractiveAuthError
+	if errors.As(got, &niae) {
+		t.Fatalf("expected no credential hints for a cancelled command, got: %v", got)
+	}
+}
+
+// Nor is a Wait that gave up on pipes a process outliving git still holds.
+func TestNormalizeError_WaitDelayExpired(t *testing.T) {
+	base := errors.New("git failed: " + exec.ErrWaitDelay.Error())
+	got := NormalizeError(context.Background(), errors.Join(base, exec.ErrWaitDelay), nil)
+
+	if !errors.Is(got, exec.ErrWaitDelay) {
+		t.Fatalf("expected ErrWaitDelay preserved, got %v", got)
+	}
+	var niae *NonInteractiveAuthError
+	if errors.As(got, &niae) {
+		t.Fatalf("expected no credential hints for an expired wait, got: %v", got)
 	}
 }

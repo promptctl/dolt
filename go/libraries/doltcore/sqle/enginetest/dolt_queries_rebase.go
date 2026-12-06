@@ -17,11 +17,11 @@ package enginetest
 import (
 	"regexp"
 
-	"github.com/dolthub/go-mysql-server/enginetest"
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/go-mysql-server/testutils"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/rebase"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
@@ -30,7 +30,7 @@ import (
 // editPauseMessageValidator validates edit pause message format
 type editPauseMessageValidator struct{}
 
-var _ enginetest.CustomValueValidator = &editPauseMessageValidator{}
+var _ testutils.CustomValueValidator = &editPauseMessageValidator{}
 var editPauseRegex = regexp.MustCompile(`^edit action paused at commit [0-9a-v]{32} \(.+\)\.\s+You can now modify the working directory and stage changes\. When ready, continue the rebase by calling dolt_rebase\('--continue'\)$`)
 
 func (epmv *editPauseMessageValidator) Validate(val interface{}) (bool, error) {
@@ -385,7 +385,7 @@ var DoltRebaseScriptTests = []queries.ScriptTest{
 			},
 			{
 				Query:          "update dolt_rebase set rebase_order=1.0 where rebase_order=2.0;",
-				ExpectedErrStr: "duplicate primary key given: [1]",
+				ExpectedErrStr: "duplicate primary key given: [1.00]",
 			},
 			{
 				Query: "update dolt_rebase set action='squash';",
@@ -420,35 +420,11 @@ var DoltRebaseScriptTests = []queries.ScriptTest{
 				ExpectedErrStr: rebase.ErrInvalidRebasePlanSquashFixupWithoutPick.Error(),
 			},
 			{
-				Query: "update dolt_rebase set action='pick', commit_hash='doesnotexist' where rebase_order=1;",
-				Expected: []sql.Row{{gmstypes.OkResult{
-					RowsAffected: 1,
-					InsertID:     0,
-					Info: plan.UpdateInfo{
-						Matched:  1,
-						Updated:  1,
-						Warnings: 0,
-					},
-				}}},
-			},
-			{
-				Query:          "call dolt_rebase('--continue');",
+				Query:          "update dolt_rebase set action='pick', commit_hash='doesnotexist' where rebase_order=1;",
 				ExpectedErrStr: "invalid commit hash: doesnotexist",
 			},
 			{
-				Query: "update dolt_rebase set commit_hash='0123456789abcdef0123456789abcdef' where rebase_order=1;",
-				Expected: []sql.Row{{gmstypes.OkResult{
-					RowsAffected: 1,
-					InsertID:     0,
-					Info: plan.UpdateInfo{
-						Matched:  1,
-						Updated:  1,
-						Warnings: 0,
-					},
-				}}},
-			},
-			{
-				Query:          "call dolt_rebase('--continue');",
+				Query:          "update dolt_rebase set action='pick', commit_hash='0123456789abcdef0123456789abcdef' where rebase_order=1;",
 				ExpectedErrStr: "unable to resolve commit hash 0123456789abcdef0123456789abcdef: target commit not found",
 			},
 		},
@@ -577,6 +553,23 @@ var DoltRebaseScriptTests = []queries.ScriptTest{
 			{
 				Query:       "call dolt_rebase('--continue');",
 				ExpectedErr: dprocedures.ErrRebaseDataConflictsCantBeResolved,
+			},
+			{
+				// See https://github.com/dolthub/dolt/issues/10951
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"branch1"}},
+			},
+			{
+				Query:    "select name from dolt_branches;",
+				Expected: []sql.Row{{"branch1"}, {"main"}},
+			},
+			{
+				Query:          "select * from dolt_rebase;",
+				ExpectedErrStr: "table not found: dolt_rebase",
+			},
+			{
+				Query:    "select count(*) from dolt_conflicts;",
+				Expected: []sql.Row{{0}},
 			},
 		},
 	},
@@ -2027,6 +2020,64 @@ commit
 					{"main commit 1"},
 					{"Initialize data repository"},
 				},
+			},
+		},
+	},
+	{
+		Name: "dolt_rebase: ignored tables",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1)",
+			"INSERT INTO dolt_ignore VALUES ('ignored_table', true)",
+			"CALL dolt_commit('-Am', 'Initial table')",
+			"INSERT INTO t VALUES (2)",
+			"CALL dolt_commit('-am', 'More data')",
+			"INSERT INTO dolt_ignore (pattern, ignored) VALUES ('ignored_%', true)",
+			"CALL dolt_commit('-am', 'Ignore rules')",
+			"CREATE TABLE ignored_table (id INT PRIMARY KEY)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// status should be empty, because only an ignored table is changed
+				Query:    "select * from dolt_status;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "CALL dolt_rebase('-i', 'HEAD~2')",
+				Expected: []sql.Row{{0, "interactive rebase started on branch dolt_rebase_main; adjust the rebase plan in the dolt_rebase table, then continue rebasing by calling dolt_rebase('--continue')"}},
+			},
+			{
+				Query:    "CALL dolt_rebase('--continue')",
+				Expected: []sql.Row{{0, "Successfully rebased and updated refs/heads/main"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_rebase('--continue') preserves ignored tables in the working set",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int PRIMARY KEY)",
+			"CALL dolt_commit('-Am', 'create t')",
+			"INSERT INTO dolt_ignore VALUES ('private_data', true)",
+			"CALL dolt_commit('-Am', 'add ignore rule')",
+			"INSERT INTO t VALUES (1)",
+			"CALL dolt_commit('-am', 'insert 1')",
+			"INSERT INTO t VALUES (2)",
+			"CALL dolt_commit('-am', 'insert 2')",
+			"CREATE TABLE private_data (pk int PRIMARY KEY, secret varchar(100))",
+			"INSERT INTO private_data VALUES (1, 'secret')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_rebase('-i', 'HEAD~2')",
+				Expected: []sql.Row{{0, "interactive rebase started on branch dolt_rebase_main; adjust the rebase plan in the dolt_rebase table, then continue rebasing by calling dolt_rebase('--continue')"}},
+			},
+			{
+				Query:    "CALL dolt_rebase('--continue')",
+				Expected: []sql.Row{{0, "Successfully rebased and updated refs/heads/main"}},
+			},
+			{
+				Query:    "select pk, secret from private_data",
+				Expected: []sql.Row{{1, "secret"}},
 			},
 		},
 	},

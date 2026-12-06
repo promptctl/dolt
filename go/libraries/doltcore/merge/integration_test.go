@@ -122,7 +122,7 @@ func TestMerge(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
 			dEnv := dtu.CreateTestEnv()
-			defer dEnv.DoltDB(ctx).Close()
+			defer dEnv.Close()
 
 			for _, tc := range setupCommon {
 				exit := tc.exec(t, ctx, dEnv)
@@ -244,7 +244,7 @@ func TestMergeConflicts(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
 			dEnv := dtu.CreateTestEnv()
-			defer dEnv.DoltDB(ctx).Close()
+			defer dEnv.Close()
 
 			for _, tc := range setupCommon {
 				exit := tc.exec(t, ctx, dEnv)
@@ -293,7 +293,7 @@ const (
 func TestMergeConcurrency(t *testing.T) {
 	ctx := context.Background()
 	dEnv := setupConcurrencyTest(t, ctx)
-	defer dEnv.DoltDB(ctx).Close()
+	defer dEnv.Close()
 	_, eng := engineFromEnvironment(ctx, dEnv)
 
 	eg, ctx := errgroup.WithContext(ctx)
@@ -307,7 +307,7 @@ func TestMergeConcurrency(t *testing.T) {
 }
 
 func runConcurrentTxs(ctx context.Context, eng *engine.SqlEngine, seed int) error {
-	sess, err := eng.NewDoltSession(ctx, sql.NewBaseSession())
+	sess, err := eng.NewDoltSession(ctx, sql.NewBaseSessionWithVariables(eng.GetUnderlyingEngine().Variables()))
 	if err != nil {
 		return err
 	}
@@ -363,16 +363,17 @@ func setupConcurrencyTest(t *testing.T, ctx context.Context) (dEnv *env.DoltEnv)
 }
 
 func engineFromEnvironment(ctx context.Context, dEnv *env.DoltEnv) (dbName string, eng *engine.SqlEngine) {
-	mrEnv, err := env.MultiEnvForDirectory(ctx, dEnv.Config.WriteableConfig(), dEnv.FS, dEnv.Version, dEnv)
+	mrEnv, err := env.MultiEnvForDirectory(ctx, dEnv.FS, dEnv)
 	if err != nil {
 		panic(err)
 	}
 
 	eng, err = engine.NewSqlEngine(ctx, mrEnv, &engine.SqlEngineConfig{
-		IsReadOnly: false,
-		ServerUser: "root",
-		ServerHost: "localhost",
-		Autocommit: true,
+		IsReadOnly:      false,
+		ServerUser:      "root",
+		ServerHost:      "localhost",
+		Autocommit:      true,
+		EngineVariables: sqle.NewEngineVariables(),
 	})
 	if err != nil {
 		panic(err)

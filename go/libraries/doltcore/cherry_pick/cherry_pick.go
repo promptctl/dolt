@@ -73,7 +73,7 @@ func NewCherryPickOptions() CherryPickOptions {
 // was created (for example, when dropping an empty commit), then the first return parameter will be the empty string.
 // If the cherry-pick results in merge conflicts, the merge result is returned. If the operation is not successful for
 // any reason, then the error return parameter will be populated.
-func CherryPick(ctx *sql.Context, commit string, options CherryPickOptions) (string, *merge.Result, error) {
+func CherryPick(ctx *sql.Context, commitString string, options CherryPickOptions) (string, *merge.Result, error) {
 	doltSession := dsess.DSessFromSess(ctx.Session)
 	dbName := ctx.GetCurrentDatabase()
 
@@ -90,7 +90,12 @@ func CherryPick(ctx *sql.Context, commit string, options CherryPickOptions) (str
 		return "", nil, wsErr
 	}
 
-	mergeResult, commitMsg, originalCommit, err := cherryPick(ctx, doltSession, roots, dbName, commit, options.EmptyCommitHandling)
+	headCommit, err := doltSession.GetHeadCommit(ctx, dbName)
+	if err != nil {
+		return "", nil, err
+	}
+
+	mergeResult, commitMsg, commitToCherryPick, err := cherryPick(ctx, doltSession, roots, dbName, commitString, options.EmptyCommitHandling)
 	if err != nil {
 		return "", mergeResult, err
 	}
@@ -120,7 +125,7 @@ func CherryPick(ctx *sql.Context, commit string, options CherryPickOptions) (str
 		return "", mergeResult, nil
 	}
 
-	commitProps, err := CreateCommitStagedPropsFromCherryPickOptions(ctx, options, originalCommit)
+	commitProps, err := CreateCommitStagedPropsFromCherryPickOptions(ctx, options, commitToCherryPick)
 	if err != nil {
 		return "", nil, err
 	}
@@ -144,7 +149,7 @@ func CherryPick(ctx *sql.Context, commit string, options CherryPickOptions) (str
 		// Returning nil error instead lets CommitTransaction persist the staged changes and merge
 		// state, so the user can fix the failing tests and --continue.
 		if actions.ErrCommitVerificationFailed.Is(err) {
-			newWs := preApplyWs.StartCherryPick(originalCommit, commit).
+			newWs := preApplyWs.StartCherryPick(headCommit, commitToCherryPick, commitString).
 				WithWorkingRoot(roots.Working).
 				WithStagedRoot(roots.Staged)
 			if wsErr := doltSession.SetWorkingSet(ctx, dbName, newWs); wsErr != nil {
@@ -177,19 +182,23 @@ func CherryPick(ctx *sql.Context, commit string, options CherryPickOptions) (str
 }
 
 // CreateCommitStagedPropsFromCherryPickOptions converts the specified cherry-pick |options| into a CommitStagedProps
-// instance that can be used to create a pending commit.
+// instance that can be used to create a pending commit. The author identity comes from the original commit being
+// cherry-picked (to preserve authorship), while the committer identity comes from [dsess.DoltSession].
 func CreateCommitStagedPropsFromCherryPickOptions(ctx *sql.Context, options CherryPickOptions, originalCommit *doltdb.Commit) (*actions.CommitStagedProps, error) {
 	originalMeta, err := originalCommit.GetCommitMeta(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	commitProps := actions.CommitStagedProps{
-		Date:             originalMeta.Time(),
-		Name:             originalMeta.Name,
-		Email:            originalMeta.Email,
-		SkipVerification: options.SkipVerification,
+	commitProps, _, err := dsess.NewCommitStagedProps(ctx, "")
+	if err != nil {
+		return nil, err
 	}
+
+	commitProps.Author.Name = originalMeta.Author.Name
+	commitProps.Author.Email = originalMeta.Author.Email
+	commitProps.Author.Date = originalMeta.Author.Date
+	commitProps.SkipVerification = options.SkipVerification
 
 	if options.CommitMessage != "" {
 		commitProps.Message = options.CommitMessage
@@ -317,13 +326,13 @@ func ContinueCherryPick(ctx *sql.Context, dbName string) (string, int, int, int,
 		return "", 0, 0, 0, fmt.Errorf("error: unable to get commit metadata: %w", err)
 	}
 
-	// Create the commit with the original commit's metadata
-	commitProps := actions.CommitStagedProps{
-		Message:    cherryCommitMeta.Description,
-		Date:       cherryCommitMeta.Time(),
-		AllowEmpty: false, // in a conflict workflow, never will be 'true'
-		Name:       cherryCommitMeta.Name,
-		Email:      cherryCommitMeta.Email,
+	// In a conflict workflow, AllowEmpty is always false.
+	commitProps, err := CreateCommitStagedPropsFromCherryPickOptions(ctx, CherryPickOptions{
+		CommitMessage:              cherryCommitMeta.Description,
+		CommitBecomesEmptyHandling: doltdb.ErrorOnEmptyCommit,
+	}, cherryCommit)
+	if err != nil {
+		return "", 0, 0, 0, fmt.Errorf("error: unable to create commit staged props: %w", err)
 	}
 
 	roots, ok := doltSession.GetRoots(ctx, dbName)
@@ -331,7 +340,7 @@ func ContinueCherryPick(ctx *sql.Context, dbName string) (string, int, int, int,
 		return "", 0, 0, 0, fmt.Errorf("fatal: unable to load roots for %s", dbName)
 	}
 
-	pendingCommit, err := doltSession.NewPendingCommit(ctx, dbName, roots, commitProps)
+	pendingCommit, err := doltSession.NewPendingCommit(ctx, dbName, roots, *commitProps)
 	if err != nil {
 		if actions.ErrCommitVerificationFailed.Is(err) {
 			return "", 0, 0, 0, err
@@ -523,7 +532,11 @@ func cherryPick(ctx *sql.Context, dSess *dsess.DoltSession, roots doltdb.Roots, 
 		if err != nil {
 			return nil, "", nil, err
 		}
-		newWorkingSet := ws.StartCherryPick(cherryCommit, cherryStr)
+		headCommit, err := dSess.GetHeadCommit(ctx, dbName)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		newWorkingSet := ws.StartCherryPick(headCommit, cherryCommit, cherryStr)
 		err = dSess.SetWorkingSet(ctx, dbName, newWorkingSet)
 		if err != nil {
 			return nil, "", nil, err

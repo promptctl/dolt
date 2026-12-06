@@ -26,7 +26,6 @@
 package blobstore
 
 import (
-	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -44,9 +43,9 @@ func cacheRefs(t *testing.T, ctx context.Context, runner *git.Runner) []string {
 	return strings.Fields(strings.ReplaceAll(strings.TrimSpace(string(out)), " ", "="))
 }
 
-// A closed instance leaves exactly one ref behind: the last-known ref, at the
+// A torn-down instance leaves exactly one ref behind: the fetch anchor, at the
 // remote head it read. Its own UUID refs are gone.
-func TestGitBlobstore_Close_LeavesOnlyTheLastKnownRef(t *testing.T) {
+func TestGitBlobstore_Teardown_LeavesOnlyTheAnchor(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
@@ -58,40 +57,15 @@ func TestGitBlobstore_Close_LeavesOnlyTheLastKnownRef(t *testing.T) {
 	ok, err := bs.Exists(ctx, "manifest")
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.NoError(t, bs.Teardown(ctx))
 	require.NoError(t, bs.Close())
 
-	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
+	require.Equal(t, []string{RemoteTrackingRef("origin", DoltDataRef, "last") + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
 }
 
-// A closed writer publishes what it pushed, not the remote state it fetched
-// before pushing: the cache must still hold the objects it just sent.
-func TestGitBlobstore_Close_PublishesWhatTheInstancePushed(t *testing.T) {
-	requireGitOnPath(t)
-	ctx := context.Background()
-	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
-	before, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("seed\n")}, "seed")
-	require.NoError(t, err)
-
-	bs, err := NewGitBlobstoreWithOptions(context.Background(), localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
-	require.NoError(t, err)
-	// The manifest, because only a manifest write pushes; any other key is
-	// queued until the next one.
-	payload := []byte("written by this instance\n")
-	_, err = bs.Put(ctx, "manifest", int64(len(payload)), bytes.NewReader(payload))
-	require.NoError(t, err)
-	require.NoError(t, bs.Close())
-
-	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
-	require.NoError(t, err)
-	pushed, err := git.NewGitAPIImpl(remoteRunner).ResolveRefCommit(ctx, DoltDataRef)
-	require.NoError(t, err)
-	require.NotEqual(t, before, pushed, "the Put must have moved the remote")
-	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(pushed)}, cacheRefs(t, ctx, localRunner))
-}
-
-// An instance that never synced has no view of the remote, so closing it
-// leaves an earlier instance's published state where it was.
-func TestGitBlobstore_Close_WithoutSyncKeepsAnEarlierLastKnownRef(t *testing.T) {
+// An instance that never synced has no view of the remote, so tearing it down
+// leaves an earlier instance's anchor where it was.
+func TestGitBlobstore_Teardown_WithoutSyncKeepsAnEarlierAnchor(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
@@ -102,11 +76,13 @@ func TestGitBlobstore_Close_WithoutSyncKeepsAnEarlierLastKnownRef(t *testing.T) 
 	require.NoError(t, err)
 	_, err = reader.Exists(ctx, "manifest")
 	require.NoError(t, err)
+	require.NoError(t, reader.Teardown(ctx))
 	require.NoError(t, reader.Close())
 
 	idle, err := NewGitBlobstoreWithOptions(context.Background(), localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
 	require.NoError(t, err)
+	require.NoError(t, idle.Teardown(ctx))
 	require.NoError(t, idle.Close())
 
-	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
+	require.Equal(t, []string{RemoteTrackingRef("origin", DoltDataRef, "last") + "=" + string(head)}, cacheRefs(t, ctx, localRunner))
 }

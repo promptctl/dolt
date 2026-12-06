@@ -162,7 +162,7 @@ func (sm SerialMessage) HumanReadableStringAtIndentationLevel(level int) string 
 
 		printWithIndendationLevel(level, ret, "}")
 		return ret.String()
-	case serial.RootValueFileID:
+	case serial.RootValueFileID, serial.DumboRootValueFileID:
 		msg, _ := serial.TryGetRootAsRootValue(sm, serial.MessagePrefixSz)
 		ret := &strings.Builder{}
 		printWithIndendationLevel(level, ret, "{\n")
@@ -282,6 +282,9 @@ func (sm SerialMessage) HumanReadableStringAtIndentationLevel(level int) string 
 			printWithIndendationLevel(level, ret, "Generated: %t\n", col.Generated())
 			printWithIndendationLevel(level, ret, "Virtual: %t\n", col.Virtual())
 			printWithIndendationLevel(level, ret, "OnUpdateValue: %s\n", col.OnUpdateValue())
+			printWithIndendationLevel(level, ret, "UsesAdaptiveEncoding: %t\n", col.UsesAdaptiveEncoding())
+			printWithIndendationLevel(level, ret, "AdaptiveEncodingBreakingChange: %t\n", col.AdaptiveEncodingBreakingChange())
+
 			level -= 1
 			printWithIndendationLevel(level, ret, "}\n")
 
@@ -316,8 +319,8 @@ func (sm SerialMessage) HumanReadableStringAtIndentationLevel(level int) string 
 		printWithIndendationLevel(level, ret, "Checks: [\n")
 		level += 1
 		for i := 0; i < msg.ChecksLength(); i++ {
-			var check *serial.CheckConstraint
-			_, _ = msg.TryChecks(check, i)
+			var check serial.CheckConstraint
+			_, _ = msg.TryChecks(&check, i)
 			printWithIndendationLevel(level, ret, "{\n")
 			level += 1
 			printWithIndendationLevel(level, ret, "Name: %s\n", string(check.Name()))
@@ -657,8 +660,25 @@ func (sm SerialMessage) WalkAddrs(nbf *NomsBinFormat, cb func(addr hash.Hash) er
 			if err = cb(hash.New(mergeState.FromCommitAddrBytes())); err != nil {
 				return err
 			}
+			if mergeState.PreMergeHeadCommitAddrLength() != 0 {
+				if err = cb(hash.New(mergeState.PreMergeHeadCommitAddrBytes())); err != nil {
+					return err
+				}
+			}
 		}
-	case serial.RootValueFileID:
+		rebaseState, err := msg.TryRebaseState(nil)
+		if err != nil {
+			return err
+		}
+		if rebaseState != nil {
+			if err = cb(hash.New(rebaseState.PreWorkingRootAddrBytes())); err != nil {
+				return err
+			}
+			if err = cb(hash.New(rebaseState.OntoCommitAddrBytes())); err != nil {
+				return err
+			}
+		}
+	case serial.RootValueFileID, serial.DumboRootValueFileID:
 		var msg serial.RootValue
 		err := serial.InitRootValueRoot(&msg, sm, serial.MessagePrefixSz)
 		if err != nil {

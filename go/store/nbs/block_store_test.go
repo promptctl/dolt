@@ -116,10 +116,14 @@ func (suite *BlockStoreSuite) TestChunkStoreNotDir() {
 	suite.Error(err)
 }
 
-func noopGetAddrs(c chunks.Chunk) chunks.GetAddrsCb {
+func noopGetAddrs(c chunks.Chunk) chunks.InsertAddrsCb {
 	return func(ctx context.Context, addrs hash.HashSet, _ chunks.PendingRefExists) error {
 		return nil
 	}
+}
+
+func noopWalkAddrs(c chunks.Chunk, cb func(hash.Hash) error) error {
+	return nil
 }
 
 func (suite *BlockStoreSuite) TestChunkStorePut() {
@@ -161,7 +165,7 @@ func (suite *BlockStoreSuite) TestChunkStorePut() {
 
 	// Put chunk with dangling ref should error on Commit
 	nc := chunks.NewChunk([]byte("bcd"))
-	err = suite.store.Put(context.Background(), nc, func(c chunks.Chunk) chunks.GetAddrsCb {
+	err = suite.store.Put(context.Background(), nc, func(c chunks.Chunk) chunks.InsertAddrsCb {
 		return func(ctx context.Context, addrs hash.HashSet, _ chunks.PendingRefExists) error {
 			addrs.Insert(hash.Of([]byte("lorem ipsum")))
 			return nil
@@ -502,14 +506,10 @@ func testBlockStoreConjoinOnCommit(t *testing.T, factory func(t *testing.T) tabl
 		}
 	}
 
-	makeManifestManager := func(m manifest) manifestManager {
-		return manifestManager{m, newManifestCache(0), newManifestLocks()}
-	}
-
 	newChunk := chunks.NewChunk([]byte("gnu"))
 
 	t.Run("NoConjoin", func(t *testing.T) {
-		mm := makeManifestManager(&fakeManifest{})
+		mm := manifest(&fakeManifest{})
 		q := NewUnlimitedMemQuotaProvider()
 		defer func() {
 			require.EqualValues(t, 0, q.Usage())
@@ -546,11 +546,11 @@ func testBlockStoreConjoinOnCommit(t *testing.T, factory func(t *testing.T) tabl
 		fm.set(constants.FormatDoltString, computeAddr([]byte{0xbe}), hash.Of([]byte{0xef}), upstream, nil)
 		c := &fakeConjoiner{
 			[]cannedConjoin{
-				{conjoinees: upstream[:2], keepers: upstream[2:]},
+				{conjoinees: upstream[:2]},
 			},
 		}
 
-		smallTableStore, err := newNomsBlockStore(context.Background(), constants.FormatDefaultString, makeManifestManager(fm), p, q, c, testMemTableSize)
+		smallTableStore, err := newNomsBlockStore(context.Background(), constants.FormatDefaultString, fm, p, q, c, testMemTableSize)
 		require.NoError(t, err)
 		defer smallTableStore.Close()
 
@@ -582,12 +582,12 @@ func testBlockStoreConjoinOnCommit(t *testing.T, factory func(t *testing.T) tabl
 		fm.set(constants.FormatDoltString, computeAddr([]byte{0xbe}), hash.Of([]byte{0xef}), upstream, nil)
 		c := &fakeConjoiner{
 			[]cannedConjoin{
-				{conjoinees: upstream[:2], keepers: upstream[2:]},
-				{conjoinees: upstream[:4], keepers: upstream[4:]},
+				{conjoinees: upstream[:2]},
+				{conjoinees: upstream[:4]},
 			},
 		}
 
-		smallTableStore, err := newNomsBlockStore(context.Background(), constants.FormatDefaultString, makeManifestManager(fm), p, q, c, testMemTableSize)
+		smallTableStore, err := newNomsBlockStore(context.Background(), constants.FormatDefaultString, fm, p, q, c, testMemTableSize)
 		require.NoError(t, err)
 		defer smallTableStore.Close()
 
@@ -611,7 +611,7 @@ func testBlockStoreConjoinOnCommit(t *testing.T, factory func(t *testing.T) tabl
 
 type cannedConjoin struct {
 	// Must name tables that are already persisted
-	conjoinees, keepers []tableSpec
+	conjoinees []tableSpec
 }
 
 type fakeConjoiner struct {
@@ -625,11 +625,11 @@ func (fc *fakeConjoiner) conjoinRequired(ts *tableSet) bool {
 	return true
 }
 
-func (fc *fakeConjoiner) chooseConjoinees(specs []tableSpec) (conjoinees, keepers []tableSpec, err error) {
+func (fc *fakeConjoiner) chooseConjoinees(specs []tableSpec) (conjoinees []tableSpec, err error) {
 	d.PanicIfTrue(len(fc.canned) == 0)
 	cur := fc.canned[0]
 	fc.canned = fc.canned[1:]
-	conjoinees, keepers = cur.conjoinees, cur.keepers
+	conjoinees = cur.conjoinees
 	return
 }
 

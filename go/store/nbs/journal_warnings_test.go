@@ -74,18 +74,19 @@ func TestJournalWarningsCb(t *testing.T) {
 // reports through the callback the store was opened with, as an eager
 // bootstrap does, and not through the logging default.
 func TestALazyJournalBootstrapReportsToItsOwnCallback(t *testing.T) {
-	cacheOnce.Do(makeGlobalCaches)
 	logged := captureLogrus(t)
 	ctx := context.Background()
 	dir, err := os.MkdirTemp("", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { file.RemoveAll(dir) })
 
-	m, err := newJournalManifest(ctx, dir, JournalLockOrReadOnly)
+	l, _, err := newJournalLock(ctx, dir, JournalLockOrReadOnly, lockFileTimeout)
+	require.NoError(t, err)
+	m, err := newJournalManifest(ctx, dir, l)
 	require.NoError(t, err)
 	p := newFSTablePersister(dir, NewUnlimitedMemQuotaProvider(), false)
 	var observed []error
-	j, err := newChunkJournal(ctx, types.Format_Default.VersionString(), dir, m, p.(*fsTablePersister), func(err error) { observed = append(observed, err) })
+	j, err := newChunkJournal(ctx, types.Format_DOLT.VersionString(), dir, m, p.(*fsTablePersister), dherrors.FatalBehaviorError, func(err error) { observed = append(observed, err) })
 	require.NoError(t, err)
 	t.Cleanup(func() { j.Close() })
 	require.Nil(t, j.wr, "with no journal file, the store defers its bootstrap")
@@ -101,7 +102,7 @@ func TestALazyJournalBootstrapReportsToItsOwnCallback(t *testing.T) {
 	require.NoError(t, wr.Close())
 	appendGarbage(t, path)
 
-	_, err = j.Open(ctx, journalAddr, 0, &Stats{})
+	_, err = j.Open(ctx, journalAddr, 0, openOpts{}, &Stats{})
 	require.NoError(t, err)
 	require.NotEmpty(t, observed, "the garbage tail is reported to the store's callback")
 	assert.Empty(t, logged.String())

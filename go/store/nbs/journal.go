@@ -31,7 +31,7 @@ import (
 	"strconv"
 	"time"
 
-	fslock "github.com/promptctl/primitives/filelock"
+	filelocks "github.com/dolthub/file-locks"
 	"github.com/sirupsen/logrus"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
@@ -83,11 +83,15 @@ type ChunkJournal struct {
 
 var _ tablePersister = &ChunkJournal{}
 var _ tableFilePersister = &ChunkJournal{}
-var _ manifest = &ChunkJournal{}
 var _ manifestGCGenUpdater = &ChunkJournal{}
 var _ io.Closer = &ChunkJournal{}
+var _ manifest = journalManifestWrapper{}
 
-func newChunkJournal(ctx context.Context, nbfVers, dir string, m *journalManifest, p *fsTablePersister, warningsCb func(error)) (*ChunkJournal, error) {
+// |behavior| controls how fatal errors encountered during bootstrapping are handled; the
+// NomsBlockStore is not yet constructed at this point, so callers pass FatalBehaviorError to
+// fail store creation rather than crash the process.
+func newChunkJournal(ctx context.Context, nbfVers, dir string, m *journalManifest, p *fsTablePersister, behavior dherrors.FatalBehavior, warningsCb func(error)) (*ChunkJournal, error) {
+	PanicIfLoadingTableFilesDisabled()
 	path, err := filepath.Abs(filepath.Join(dir, chunkJournalName))
 	if err != nil {
 		return nil, err
@@ -103,7 +107,7 @@ func newChunkJournal(ctx context.Context, nbfVers, dir string, m *journalManifes
 	} else if ok {
 		// only bootstrap journalWriter if the journal file exists,
 		// otherwise we wait to open in case we're cloning
-		if err = j.bootstrapJournalWriter(ctx); err != nil {
+		if err = j.bootstrapJournalWriter(ctx, behavior); err != nil {
 			return nil, err
 		}
 	}
@@ -125,10 +129,10 @@ type JournalWarning struct {
 
 // WithJournalWarningObserver returns ctx carrying observe, which a journaling
 // store opened under it reports its recoverable journal problems to instead
-// of logging them: a journal tail it could not parse, or an index a read-only
-// open passed over to read the whole journal. An embedder that records each
-// unit of work as one event installs observe once, on the context its work
-// runs under, as it does gitcmd.WithObserver.
+// of logging them: a journal tail it could not parse, or an index it passed
+// over to read the whole journal. An embedder that records each unit of work
+// as one event installs observe once, on the context its work runs under, as
+// it does gitcmd.WithObserver.
 func WithJournalWarningObserver(ctx context.Context, observe func(JournalWarning)) context.Context {
 	return context.WithValue(ctx, journalWarningObserverKey{}, observe)
 }
@@ -187,9 +191,12 @@ func reflogBufferSize() int {
 // As we process journal records, we keep track of the latest root hash record we see
 // and serve that root; the manifest file's root may stand behind it.
 //
+// |behavior| controls how fatal errors encountered while writing to the journal or manifest are
+// handled (returned as an error vs. crashing the process); see dherrors.FatalBehavior.
+//
 // |j.warningsCb| is a callback function invoked if a recoverable parse error is encountered. Usually used
 // for printing an error message to the user, but also used for fsck to report the error and exit with an error.
-func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
+func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dherrors.FatalBehavior) (err error) {
 	var ok bool
 	ok, err = fileExists(j.path)
 	if err != nil {
@@ -198,13 +205,28 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
 
 	canCreate := !j.backing.readOnly()
 
+	// If we fail the bootstrap, rollback to an uninitialized state
+	// so that future accesses can try again.
+	var created bool
+	defer func() {
+		if err == nil {
+			return
+		}
+		err = errors.Join(err, j.abortBootstrap(ctx, created))
+	}()
+
 	if canCreate && !ok { // create new journal file
-		j.wr, err = createJournalWriter(ctx, j.path)
-		if err != nil {
+		// Creating a journal is bounded work and its best to succeed if
+		// we can once we start. Detach from the caller's context so its
+		// cancelation doesn't cause us to fail half way through.
+		ctx := context.WithoutCancel(ctx)
+
+		if err = j.createProtectedJournalWriter(ctx); err != nil {
 			return err
 		}
+		created = true
 
-		_, err = j.wr.bootstrapJournal(ctx, j.reflogRingBuffer, j.warningsCb)
+		_, err = j.wr.bootstrapJournal(ctx, canCreate, j.reflogRingBuffer, j.warningsCb)
 		if err != nil {
 			return err
 		}
@@ -216,9 +238,7 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
 		}
 		if ok {
 			// write the current root hash to the journal file
-			// FatalBehaviorError here reflects the fact that we should fail the create, not
-			// crash the entire process, assuming this database is not already opened for write.
-			if err = j.wr.commitRootHash(ctx, dherrors.FatalBehaviorError, contents.root); err != nil {
+			if err = j.wr.commitRootHash(ctx, behavior, contents.root); err != nil {
 				return
 			}
 			j.contents = contents
@@ -226,13 +246,13 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
 		return
 	}
 
-	// A journal that holds the manifest lock opens the file to write and
-	// repairs it to what it reads; one that does not only reads it.
-	open, bootstrap := openJournalWriter, (*journalWriter).bootstrapJournal
+	// A journal that holds the manifest lock opens the file to write; one that
+	// does not only reads it.
+	open := openJournalWriter
 	if !canCreate {
-		open, bootstrap = openReadOnlyJournal, (*journalWriter).bootstrapReadOnlyJournal
+		open = openReadOnlyJournal
 	}
-	j.wr, ok, err = open(ctx, j.path)
+	ok, err = j.openProtectedJournalWriter(ctx, open)
 	if err != nil {
 		return err
 	} else if !ok {
@@ -240,12 +260,37 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
 	}
 
 	// parse existing journal file
-	root, err := bootstrap(j.wr, ctx, j.reflogRingBuffer, j.warningsCb)
+	root, err := j.wr.bootstrapJournal(ctx, canCreate, j.reflogRingBuffer, j.warningsCb)
 	if err != nil {
 		return err
 	}
 
-	mc, err := trueUpBackingManifest(ctx, dherrors.FatalBehaviorError, root, j.backing)
+	if root.IsEmpty() {
+		// The journal file exists but contains no root hash record. This can
+		// happen if the process crashed after the journal file was created but
+		// before its first root hash record was committed. In this case the
+		// journal is not yet a source of truth for the root hash, so we fall
+		// back to the root hash recorded in the manifest rather than truing-up
+		// the manifest to the empty root.
+		var contents manifestContents
+		ok, contents, err = j.backing.ParseIfExists(ctx, &Stats{}, nil)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if canCreate {
+				// commit the manifest root to the journal so that it becomes a
+				// valid source of truth for subsequent bootstraps.
+				if err = j.wr.commitRootHash(ctx, behavior, contents.root); err != nil {
+					return err
+				}
+			}
+			j.contents = contents
+		}
+		return
+	}
+
+	mc, err := trueUpBackingManifest(ctx, root, j.backing)
 	if err != nil {
 		return err
 	}
@@ -253,8 +298,39 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context) (err error) {
 	return
 }
 
+// createProtectedJournalWriter creates the journal file and registers it in the
+// persister's protected set.
+func (j *ChunkJournal) createProtectedJournalWriter(ctx context.Context) error {
+	j.persister.pruneMu.RLock()
+	defer j.persister.pruneMu.RUnlock()
+	wr, err := createJournalWriter(ctx, j.path)
+	if err != nil {
+		return err
+	}
+	j.wr = wr
+	j.persister.addProtected(journalAddr)
+	return nil
+}
+
+// openProtectedJournalWriter opens the existing journal file and registers it in
+// the persister's protected set. It returns false if the journal file does not
+// exist.
+func (j *ChunkJournal) openProtectedJournalWriter(ctx context.Context, open func(context.Context, string) (*journalWriter, bool, error)) (bool, error) {
+	j.persister.pruneMu.RLock()
+	defer j.persister.pruneMu.RUnlock()
+	wr, ok, err := open(ctx, j.path)
+	if err != nil {
+		return false, err
+	} else if !ok {
+		return false, nil
+	}
+	j.wr = wr
+	j.persister.addProtected(journalAddr)
+	return true, nil
+}
+
 // the journal file is the source of truth for the root hash, true-up persisted manifest
-func trueUpBackingManifest(ctx context.Context, behavior dherrors.FatalBehavior, root hash.Hash, backing *journalManifest) (manifestContents, error) {
+func trueUpBackingManifest(ctx context.Context, root hash.Hash, backing *journalManifest) (manifestContents, error) {
 	ok, mc, err := backing.ParseIfExists(ctx, &Stats{}, nil)
 	if err != nil {
 		return manifestContents{}, err
@@ -276,26 +352,12 @@ func trueUpBackingManifest(ctx context.Context, behavior dherrors.FatalBehavior,
 		return mc, nil
 	}
 
-	prev := mc.lock
-	next := generateLockHash(mc.root, mc.specs, mc.appendix, nil)
-	mc.lock = next
-
-	// A journal that holds a root answers for it at every open, so the manifest
-	// need not follow it. One that holds none has only the manifest to agree
-	// with, since |*ChunkJournal.ParseIfExists| forwards there.
-	if !root.IsEmpty() {
-		return mc, nil
-	}
-
-	mc, err = backing.Update(ctx, behavior, prev, mc, &Stats{}, nil)
-	if err != nil {
-		return manifestContents{}, err
-	} else if mc.lock != next {
-		return manifestContents{}, errOptimisticLockFailedTables
-	} else if mc.root != root {
-		return manifestContents{}, errOptimisticLockFailedRoot
-	}
-	// true-up succeeded
+	// A journal that holds a root answers for it at every open, so the
+	// manifest file need not follow it: the in-memory contents take the
+	// journal's root and the lock naming it, and the file is left as it is.
+	// Update's and UpdateGCGen's manifest writes still record the root before
+	// conjoin or GC delete anything.
+	mc.lock = generateLockHash(mc.root, mc.specs, mc.appendix, nil)
 	return mc, nil
 }
 
@@ -320,7 +382,7 @@ func (j *ChunkJournal) IterateRoots(f func(root string, timestamp *time.Time) er
 func (j *ChunkJournal) Persist(ctx context.Context, behavior dherrors.FatalBehavior, mt *memTable, haver chunkReader, keeper keeperF, stats *Stats) (chunkSource, gcBehavior, error) {
 	if j.backing.readOnly() {
 		return nil, gcBehavior_Continue, errReadOnlyManifest
-	} else if err := j.maybeInit(ctx); err != nil {
+	} else if err := j.maybeInit(ctx, behavior); err != nil {
 		return nil, gcBehavior_Continue, err
 	}
 
@@ -356,46 +418,38 @@ func (j *ChunkJournal) ConjoinAll(ctx context.Context, behavior dherrors.FatalBe
 }
 
 // Open implements tablePersister.
-func (j *ChunkJournal) Open(ctx context.Context, name hash.Hash, chunkCount uint32, stats *Stats) (chunkSource, error) {
+func (j *ChunkJournal) Open(ctx context.Context, name hash.Hash, chunkCount uint32, opts openOpts, stats *Stats) (chunkSource, error) {
 	if name == journalAddr {
-		if err := j.maybeInit(ctx); err != nil {
+		// Open is a tablePersister method with no FatalBehavior parameter; if it has to
+		// bootstrap the journal, fail with an error rather than crashing the process.
+		if err := j.maybeInit(ctx, dherrors.FatalBehaviorError); err != nil {
 			return nil, err
 		}
 		return journalChunkSource{journal: j.wr}, nil
 	}
-	return j.persister.Open(ctx, name, chunkCount, stats)
+	return j.persister.Open(ctx, name, chunkCount, opts, stats)
 }
 
 // Exists implements tablePersister.
-func (j *ChunkJournal) Exists(ctx context.Context, name string, chunkCount uint32, stats *Stats) (bool, error) {
+func (j *ChunkJournal) Exists(ctx context.Context, name string, chunkCount uint32, stats *Stats) (bool, io.Closer, error) {
 	return j.persister.Exists(ctx, name, chunkCount, stats)
 }
 
 // PruneTableFiles implements tablePersister.
-func (j *ChunkJournal) PruneTableFiles(ctx context.Context, keeper func() []hash.Hash, mtime time.Time) error {
+func (j *ChunkJournal) PruneTableFiles(ctx context.Context) error {
 	if j.backing.readOnly() {
 		return errReadOnlyManifest
 	}
-	// sanity check that we're not deleting the journal
-	var keepJournal bool
-	for _, a := range keeper() {
-		if a == journalAddr {
-			keepJournal = true
-		}
-	}
-	if j.wr != nil && !keepJournal {
-		return errors.New("cannot drop chunk journal through tablePersister.PruneTableFiles()")
-	}
-	return j.persister.PruneTableFiles(ctx, keeper, mtime)
+	return j.persister.PruneTableFiles(ctx)
 }
 
 func (j *ChunkJournal) Path() string {
 	return filepath.Dir(j.path)
 }
 
-func (j *ChunkJournal) CopyTableFile(ctx context.Context, r io.Reader, fileId string, _ uint64, _ uint64) error {
+func (j *ChunkJournal) CopyTableFile(ctx context.Context, r io.Reader, fileId string, _ uint64, _ uint64) (io.Closer, error) {
 	if j.backing.readOnly() {
-		return errReadOnlyManifest
+		return nil, errReadOnlyManifest
 	}
 	// we are always using an fsTablePersister, and know that implementation ignores the fileSz and splitOffset.
 	// Should this ever change in the future, those parameters should be passed through.
@@ -524,12 +578,42 @@ func (j *ChunkJournal) closeBackingManifest(ctx context.Context) error {
 	return j.flushToBackingManifest(ctx, dherrors.FatalBehaviorError, j.contents, &Stats{})
 }
 
-func (j *ChunkJournal) dropJournalWriter(ctx context.Context) error {
-	curr := j.wr
+// abortBootstrap returns the ChunkJournal to its uninitialized state
+// after a failed bootstrapJournalWriter. A later call will be
+// responsible for boostraping. |created| says whether the failed call
+// made the journal file, in which case we should delete it as part of
+// cleanup.
+func (j *ChunkJournal) abortBootstrap(ctx context.Context, created bool) error {
 	if j.wr == nil {
 		return nil
 	}
+	if created {
+		return j.dropJournalWriter(ctx)
+	}
+
+	curr := j.wr
 	j.wr = nil
+	// A retry replays the journal from the beginning, so drop the roots this
+	// attempt collected rather than recording them twice.
+	if !reflogDisabled {
+		j.reflogRingBuffer.Truncate()
+	}
+	j.persister.pruneMu.RLock()
+	defer j.persister.pruneMu.RUnlock()
+	defer j.persister.removeProtected(journalAddr)
+	return curr.Close()
+}
+
+func (j *ChunkJournal) dropJournalWriter(ctx context.Context) error {
+	curr := j.wr
+	if curr == nil {
+		return nil
+	}
+	j.wr = nil
+	// Dropping the journal also removes it from the persister's protected set.
+	j.persister.pruneMu.RLock()
+	defer j.persister.pruneMu.RUnlock()
+	defer j.persister.removeProtected(journalAddr)
 	if err := curr.Close(); err != nil {
 		return err
 	}
@@ -551,18 +635,35 @@ func (j *ChunkJournal) ParseIfExists(ctx context.Context, stats *Stats, readHook
 	return
 }
 
-func (j *ChunkJournal) maybeInit(ctx context.Context) (err error) {
+func (j *ChunkJournal) maybeInit(ctx context.Context, behavior dherrors.FatalBehavior) (err error) {
 	if j.wr == nil {
-		err = j.bootstrapJournalWriter(ctx)
+		err = j.bootstrapJournalWriter(ctx, behavior)
 	}
 	return
 }
 
-// Close implements io.Closer
+// Close implements io.Closer. It closes the journal writer and flushes the
+// latest root to the backing manifest. It does not release the backing
+// manifest's file lock; that is done by journalManifestWrapper.Close, which a
+// NomsBlockStore invokes through the manifest interface. When a ChunkJournal is
+// constructed and closed directly (e.g. in tests), callers must also close
+// |j.backing| to release the lock.
 func (j *ChunkJournal) Close() (err error) {
 	if j.wr != nil {
 		err = j.wr.Close()
-		if !j.backing.readOnly() {
+		// Flush the latest root to the backing manifest.
+		//
+		// If j.contents is empty --- its lock is the zero
+		// value --- then there is nothing to flush; there is
+		// no root and there are no other table files. This
+		// happens if we bootstrapped the journal in a store
+		// with no manifest but then never successfully landed
+		// a root update before we got to this Close call. In
+		// that case, it's fine to write no manifest at
+		// all. Attempting to write a manifest with no root
+		// value and no referenced table files (or a 0 chunk
+		// vvvv file) is not clearly better behavior.
+		if !j.backing.readOnly() && !j.contents.lock.IsEmpty() {
 			// Let caller implement FatalBehavior.
 			cerr := j.closeBackingManifest(context.Background())
 			if err == nil {
@@ -570,12 +671,49 @@ func (j *ChunkJournal) Close() (err error) {
 			}
 		}
 	}
-	// close the journal manifest to release the file lock
-	if cerr := j.backing.Close(); err == nil {
-		err = cerr // keep first error
-	}
-
 	return err
+}
+
+func (j *ChunkJournal) Teardown(ctx context.Context) error {
+	return nil
+}
+
+// journalManifestWrapper adapts a *ChunkJournal to the manifest interface so a
+// NomsBlockStore can hold the journal as its manifest separately from holding
+// it as its tablePersister. The journal writer is closed and the latest root is
+// flushed to the backing manifest through the tablePersister path
+// (ChunkJournal.Close); this wrapper's Close releases the backing manifest,
+// which holds the exclusive database file lock.
+type journalManifestWrapper struct {
+	journal *ChunkJournal
+}
+
+// Name implements manifest.
+func (w journalManifestWrapper) Name() string {
+	return w.journal.Name()
+}
+
+// ParseIfExists implements manifest.
+func (w journalManifestWrapper) ParseIfExists(ctx context.Context, stats *Stats, readHook func() error) (bool, manifestContents, error) {
+	return w.journal.ParseIfExists(ctx, stats, readHook)
+}
+
+// Update implements manifest.
+func (w journalManifestWrapper) Update(ctx context.Context, behavior dherrors.FatalBehavior, lastLock hash.Hash, next manifestContents, stats *Stats, writeHook func() error) (manifestContents, error) {
+	return w.journal.Update(ctx, behavior, lastLock, next, stats, writeHook)
+}
+
+// UpdateGCGen implements manifest.
+func (w journalManifestWrapper) UpdateGCGen(ctx context.Context, behavior dherrors.FatalBehavior, lastLock hash.Hash, next manifestContents, stats *Stats, writeHook func() error) (manifestContents, error) {
+	return w.journal.UpdateGCGen(ctx, behavior, lastLock, next, stats, writeHook)
+}
+
+// Close implements manifest. It releases the backing manifest, which holds the
+// exclusive database file lock for a journaling store. Closing the journal
+// writer and flushing the latest root happen in ChunkJournal.Close, via the
+// tablePersister path.
+func (w journalManifestWrapper) Close() error {
+	return w.journal.backing.Close()
 }
 
 func (j *ChunkJournal) AccessMode() chunks.ExclusiveAccessMode {
@@ -601,76 +739,39 @@ func (c journalConjoiner) conjoinRequired(ts *tableSet) bool {
 	return c.child.conjoinRequired(ts)
 }
 
-func (c journalConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees, keepers []tableSpec, err error) {
-	var stash tableSpec // don't conjoin journal
+func (c journalConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
 	pruned := make([]tableSpec, 0, len(upstream))
 	for _, ts := range upstream {
-		if isJournalAddr(ts.name) {
-			stash = ts
-		} else {
+		if !isJournalAddr(ts.name) {
 			pruned = append(pruned, ts)
 		}
 	}
-	conjoinees, keepers, err = c.child.chooseConjoinees(pruned)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !stash.name.IsEmpty() {
-		keepers = append(keepers, stash)
-	}
-	return
+	return c.child.chooseConjoinees(pruned)
 }
 
-// newJournalManifest makes a new file manifest, taking the file lock as
-// |policy| says: a manifest that holds it may write, and one that does not is
-// read-only.
-func newJournalManifest(ctx context.Context, dir string, policy JournalLock) (m *journalManifest, err error) {
-	lock, err := takeJournalLock(filepath.Join(dir, lockFileName), policy)
-	if err != nil {
-		return nil, err
-	}
-	// opened outlives the named result, which a failing return sets to nil
-	// before the deferred release reads it.
-	opened := &journalManifest{dir: dir, lock: lock, observer: journalLockObserverFrom(ctx)}
-	if lock != nil {
-		opened.observer.Taken()
-	}
-	m = opened
+// JournalLock is how a journaling store treats the file lock that makes it
+// the one store on its directory that may write.
+type JournalLock int
 
-	var f *os.File
-	f, err = openIfExists(filepath.Join(dir, manifestFileName))
-	if err != nil {
-		_ = opened.unlock()
-		return nil, err
-	} else if f == nil {
-		return m, nil
-	}
-	defer func() {
-		if cerr := f.Close(); err == nil {
-			err = cerr // keep first error
-		}
-		if err != nil {
-			_ = opened.unlock()
-		}
-	}()
-
-	var ok bool
-	ok, _, err = opened.ParseIfExists(ctx, &Stats{}, nil)
-	if err != nil {
-		return nil, err
-	} else if !ok {
-		return nil, ErrUnreadableManifest
-	}
-	return
-}
+const (
+	// JournalLockOrReadOnly tries the lock and opens read-only when another
+	// store holds it.
+	JournalLockOrReadOnly JournalLock = iota
+	// JournalLockOrFail tries the lock and fails with ErrDatabaseLocked when
+	// another store holds it.
+	JournalLockOrFail
+	// JournalReadOnly opens read-only without trying the lock, so the store
+	// neither waits on a writer nor keeps one out.
+	JournalReadOnly
+)
 
 // JournalLockObserver is told when a journaling store takes its directory's
 // file lock and when it lets the lock go: Taken right after the lock is held,
 // Released right after it is let go, on Close and on every failure of the
-// manifest's own open that releases it. A store that never takes the lock
-// (read-only, or one that lost the race) tells it nothing. An embedder that
-// reports on the lock's holder installs one on the context it opens the store
-// under, as it does WithJournalWarningObserver.
+// store's open that releases it. A store that never takes the lock (read-only,
+// or one that lost the race) tells it nothing. An embedder that reports on the
+// lock's holder installs one on the context it opens the store under, as it
+// does WithJournalWarningObserver.
 type JournalLockObserver struct {
 	Taken    func()
 	Released func()
@@ -693,63 +794,99 @@ func journalLockObserverFrom(ctx context.Context) JournalLockObserver {
 	return JournalLockObserver{Taken: func() {}, Released: func() {}}
 }
 
-// JournalLock is how a journaling store treats the file lock that makes it
-// the one store on its directory that may write.
-type JournalLock int
-
-const (
-	// JournalLockOrReadOnly tries the lock for |lockFileTimeout| and opens
-	// read-only when another store holds it.
-	JournalLockOrReadOnly JournalLock = iota
-	// JournalLockOrFail tries the lock for |lockFileTimeout| and fails with
-	// ErrDatabaseLocked when another store holds it.
-	JournalLockOrFail
-	// JournalReadOnly opens read-only without trying the lock, so the store
-	// neither waits on a writer nor keeps one out.
-	JournalReadOnly
-)
-
-// takeJournalLock takes the lock at |path| as |policy| says, returning the
-// held lock, or nil for a read-only store. If it is taken, it is held until
-// the journalManifest closes.
-func takeJournalLock(path string, policy JournalLock) (*fslock.Lock, error) {
-	switch policy {
-	case JournalReadOnly:
-		return nil, nil
-	case JournalLockOrReadOnly, JournalLockOrFail:
-	default:
-		return nil, fmt.Errorf("unknown journal lock policy %d", policy)
-	}
-	lock := fslock.New(path)
-	err := lock.LockWithTimeout(lockFileTimeout)
-	if errors.Is(err, fslock.ErrTimeout) {
-		if policy == JournalLockOrFail {
-			return nil, ErrDatabaseLocked
-		}
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	return lock, nil
-}
-
-type journalManifest struct {
-	lock     *fslock.Lock
-	dir      string
+// journalFileLock is a held journal file lock and the observer told when it
+// is let go. release is the one place a journaling store lets its lock go.
+type journalFileLock struct {
+	lock     *filelocks.Lock
 	observer JournalLockObserver
 }
 
-// unlock lets the file lock go, if this manifest holds it, and tells the
-// observer. It is the one place a journal manifest releases its lock, and a
-// second call does nothing.
-func (jm *journalManifest) unlock() error {
-	if jm.lock == nil {
-		return nil
+// release unlocks and closes the lock, then tells the observer.
+func (l *journalFileLock) release() error {
+	err := l.lock.Unlock()
+	if cerr := l.lock.Close(); err == nil {
+		err = cerr // keep first error
 	}
-	err := jm.lock.Unlock()
-	jm.lock = nil
-	jm.observer.Released()
+	l.observer.Released()
 	return err
+}
+
+// newJournalLock takes the lock in |dir| as |policy| says, waiting up to
+// |timeout| for it (0 tries once). It returns the held lock, or nil for a
+// read-only store. A held lock is held until the journalManifest closes, or
+// until the store's open fails.
+func newJournalLock(ctx context.Context, dir string, policy JournalLock, timeout time.Duration) (*journalFileLock, chunks.ExclusiveAccessMode, error) {
+	switch policy {
+	case JournalReadOnly:
+		return nil, chunks.ExclusiveAccessMode_ReadOnly, nil
+	case JournalLockOrReadOnly, JournalLockOrFail:
+	default:
+		return nil, chunks.ExclusiveAccessMode_ReadOnly, fmt.Errorf("unknown journal lock policy %d", policy)
+	}
+	lock, err := filelocks.New(filepath.Join(dir, lockFileName))
+	if err != nil {
+		return nil, chunks.ExclusiveAccessMode_ReadOnly, err
+	}
+	// try to take the file lock. if we fail, make the manifest read-only.
+	// if we succeed, hold the file lock until we close the journalManifest
+	if timeout == 0 {
+		err = lock.TryLock()
+		if errors.Is(err, filelocks.ErrLocked) {
+			err = filelocks.ErrTimeout
+		}
+	} else {
+		err = lock.LockWithTimeout(timeout)
+	}
+	if errors.Is(err, filelocks.ErrTimeout) {
+		// We didn't acquire the lock; close the *Lock instance and
+		// either fail or fall back to read-only mode.
+		_ = lock.Close()
+		if policy == JournalLockOrFail {
+			return nil, chunks.ExclusiveAccessMode_ReadOnly, ErrDatabaseLocked
+		}
+		return nil, chunks.ExclusiveAccessMode_ReadOnly, nil
+	} else if err != nil {
+		_ = lock.Close()
+		return nil, chunks.ExclusiveAccessMode_ReadOnly, err
+	}
+	held := &journalFileLock{lock: lock, observer: journalLockObserverFrom(ctx)}
+	held.observer.Taken()
+	return held, chunks.ExclusiveAccessMode_Exclusive, nil
+}
+
+// newJournalManifest makes a new file manifest over |lock|, the held journal
+// file lock, or nil for a read-only manifest. It owns the lock once it
+// returns without error; on error the caller still does.
+func newJournalManifest(ctx context.Context, dir string, lock *journalFileLock) (m *journalManifest, err error) {
+	m = &journalManifest{dir: dir, lock: lock}
+
+	var f *os.File
+	f, err = openIfExists(filepath.Join(dir, manifestFileName))
+	if err != nil {
+		return nil, err
+	} else if f == nil {
+		return m, nil
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr // keep first error
+		}
+	}()
+
+	var ok bool
+	ok, _, err = m.ParseIfExists(ctx, &Stats{}, nil)
+	if err != nil {
+		return nil, err
+	} else if !ok {
+		err = ErrUnreadableManifest
+		return nil, err
+	}
+	return
+}
+
+type journalManifest struct {
+	lock *journalFileLock
+	dir  string
 }
 
 func (jm *journalManifest) readOnly() bool {
@@ -820,8 +957,12 @@ func updateGCGenManifestCheck(upstream, contents manifestContents) error {
 	return nil
 }
 
-func (jm *journalManifest) Close() error {
-	return jm.unlock()
+func (jm *journalManifest) Close() (err error) {
+	if jm.lock != nil {
+		err = jm.lock.release()
+		jm.lock = nil
+	}
+	return
 }
 
 func containsJournalSpec(specs []tableSpec) (ok bool) {

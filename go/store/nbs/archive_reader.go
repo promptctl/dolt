@@ -78,7 +78,7 @@ type archiveFooter struct {
 // actualFooterSize returns the footer size, in bytes for a specific archive. Due to the evolution of the archive format,
 // the footer size expanded in format version 3, so we need to calculate the footer size when calculating offsets
 // for this instance.
-func (f archiveFooter) actualFooterSize() uint64 {
+func (f *archiveFooter) actualFooterSize() uint64 {
 	if f.formatVersion < archiveVersionGiantIndexSupport {
 		// Version 1 and 2 archives have a smaller footer.
 		return archiveFooterSize - 4
@@ -87,30 +87,30 @@ func (f archiveFooter) actualFooterSize() uint64 {
 }
 
 // dataSpan returns the span of the data section of the archive. This is used during conjoin.
-func (f archiveFooter) dataSpan() byteSpan {
+func (f *archiveFooter) dataSpan() byteSpan {
 	return byteSpan{offset: 0, length: f.fileSize - f.actualFooterSize() - uint64(f.metadataSize) - uint64(f.indexSize)}
 }
 
 // totalIndexSpan returns the span of the entire index section of the archive.
-func (f archiveFooter) totalIndexSpan() byteSpan {
+func (f *archiveFooter) totalIndexSpan() byteSpan {
 	return byteSpan{offset: f.fileSize - f.actualFooterSize() - uint64(f.metadataSize) - uint64(f.indexSize), length: uint64(f.indexSize)}
 }
 
 // indexByteOffsetSpan returns the span of the byte offsets section of the index. This is the first part of the index
-func (f archiveFooter) indexByteOffsetSpan() byteSpan {
+func (f *archiveFooter) indexByteOffsetSpan() byteSpan {
 	totalIdx := f.totalIndexSpan()
 	return byteSpan{offset: totalIdx.offset, length: uint64(f.byteSpanCount) * uint64Size}
 }
 
 // indexPrefixSpan returns the span of the prefix section of the index. This is the second part of the index.
-func (f archiveFooter) indexPrefixSpan() byteSpan {
+func (f *archiveFooter) indexPrefixSpan() byteSpan {
 	// Prefix starts after the byte spans. Length is uint64 * chunk count.
 	offs := f.indexByteOffsetSpan()
 	return byteSpan{offs.offset + offs.length, uint64(f.chunkCount) * uint64Size}
 }
 
 // indexChunkRefSpan returns the span of the chunk reference section of the index. This is the third part of the index.
-func (f archiveFooter) indexChunkRefSpan() byteSpan {
+func (f *archiveFooter) indexChunkRefSpan() byteSpan {
 	// chunk refs starts after the prefix. Length is (uint32 + uint32) * chunk count.
 	prefixes := f.indexPrefixSpan()
 	chLen := uint64(f.chunkCount) * (uint32Size + uint32Size)
@@ -118,22 +118,54 @@ func (f archiveFooter) indexChunkRefSpan() byteSpan {
 }
 
 // indexSuffixSpan returns the span of the suffix section of the index. This is the fourth part of the index.
-func (f archiveFooter) indexSuffixSpan() byteSpan {
+func (f *archiveFooter) indexSuffixSpan() byteSpan {
 	suffixLen := uint64(f.chunkCount) * hash.SuffixLen
 	chunkRefs := f.indexChunkRefSpan()
 	return byteSpan{chunkRefs.offset + chunkRefs.length, suffixLen}
 }
 
 // metadataSpan returns the span of the metadata section of the archive.
-func (f archiveFooter) metadataSpan() byteSpan {
+func (f *archiveFooter) metadataSpan() byteSpan {
 	return byteSpan{offset: f.fileSize - f.actualFooterSize() - uint64(f.metadataSize), length: uint64(f.metadataSize)}
 }
 
+// archiveIndexSize returns the size in bytes of the index of an archive holding
+// |chunkCount| chunks across |byteSpanCount| byte spans. Every entry in the four
+// sections of the index is fixed width.
+func archiveIndexSize(byteSpanCount, chunkCount uint32) uint64 {
+	return uint64(byteSpanCount)*uint64Size + // SpanIndex
+		uint64(chunkCount)*uint64Size + // Prefix Map
+		uint64(chunkCount)*2*uint32Size + // ChunkReferences
+		uint64(chunkCount)*hash.SuffixLen // Suffixes
+}
+
+// validate checks the footer's arithmetic against the size of the file it came
+// out of. The spans above are computed by subtracting these numbers from the
+// file size, so numbers which do not add up underflow into offsets near the top
+// of the uint64 range.
+//
+// O(1), and runs on every archive open.
+func (f *archiveFooter) validate() error {
+	if want := archiveIndexSize(f.byteSpanCount, f.chunkCount); want != f.indexSize {
+		return fmt.Errorf("%w: %d chunks in %d byte spans need a %d byte index, but the footer says the index is %d bytes",
+			ErrCorruptArchiveIndex, f.chunkCount, f.byteSpanCount, want, f.indexSize)
+	}
+	// The data section is what is left over, so this is what keeps dataSpan
+	// from underflowing.
+	if tail := f.actualFooterSize() + uint64(f.metadataSize) + f.indexSize; tail > f.fileSize {
+		return fmt.Errorf("%w: index, metadata and footer come to %d bytes, which does not fit in a %d byte file",
+			ErrCorruptArchiveIndex, tail, f.fileSize)
+	}
+	return nil
+}
+
 func newArchiveMetadata(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSize uint64, q MemoryQuotaProvider, stats *Stats) (*ArchiveMetadata, error) {
-	aRdr, err := newArchiveReader(ctx, reader, name, fileSize, q, stats)
+	aRdr, err := newArchiveReader(ctx, reader, name, fileSize, q, openOpts{}, stats)
 	if err != nil {
 		return nil, err
 	}
+	// The caller closes |reader|.
+	defer aRdr.indexReader.Close()
 
 	if aRdr.footer.formatVersion > archiveFormatVersionMax {
 		return nil, ErrInvalidFormatVersion
@@ -142,9 +174,12 @@ func newArchiveMetadata(ctx context.Context, reader tableReaderAt, name hash.Has
 	metaSpan := aRdr.footer.metadataSpan()
 	metaRdr := newSectionReader(ctx, reader, int64(metaSpan.offset), int64(metaSpan.length), stats)
 
-	// Read the data into a byte slice
-	metaData := make([]byte, metaSpan.length)
-	_, err = metaRdr.Read(metaData)
+	metaData, err := q.AcquireQuotaByteSlice(ctx, int(metaSpan.length))
+	if err != nil {
+		return nil, err
+	}
+	defer q.ReleaseQuotaBytes(len(metaData))
+	_, err = io.ReadFull(metaRdr, metaData)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +231,7 @@ func newArchiveMetadata(ctx context.Context, reader tableReaderAt, name hash.Has
 	}, nil
 }
 
-func newArchiveReaderFromFooter(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSz uint64, footer []byte, q MemoryQuotaProvider, stats *Stats) (archiveReader, error) {
+func newArchiveReaderFromFooter(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSz uint64, footer []byte, q MemoryQuotaProvider, opts openOpts, stats *Stats) (archiveReader, error) {
 	if uint64(len(footer)) != archiveFooterSize {
 		return archiveReader{}, errors.New("runtime error: invalid footer.")
 	}
@@ -206,25 +241,21 @@ func newArchiveReaderFromFooter(ctx context.Context, reader tableReaderAt, name 
 		return archiveReader{}, err
 	}
 
-	return buildArchiveReader(ctx, reader, ftr, q, stats)
+	return buildArchiveReader(ctx, reader, ftr, q, opts, stats)
 }
 
-func newArchiveReader(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSize uint64, q MemoryQuotaProvider, stats *Stats) (archiveReader, error) {
+func newArchiveReader(ctx context.Context, reader tableReaderAt, name hash.Hash, fileSize uint64, q MemoryQuotaProvider, opts openOpts, stats *Stats) (archiveReader, error) {
 	footer, err := loadFooter(ctx, reader, name, fileSize, stats)
 	if err != nil {
 		return archiveReader{}, fmt.Errorf("Failed to loadFooter: %w", err)
 	}
 
-	return buildArchiveReader(ctx, reader, footer, q, stats)
+	return buildArchiveReader(ctx, reader, footer, q, opts, stats)
 }
 
-func buildArchiveReader(ctx context.Context, reader tableReaderAt, footer archiveFooter, q MemoryQuotaProvider, stats *Stats) (archiveReader, error) {
-	dictCache, err := lru.New2Q[uint32, *DecompBundle](256)
-	if err != nil {
-		return archiveReader{}, err
-	}
-
+func buildArchiveReader(ctx context.Context, reader tableReaderAt, footer archiveFooter, q MemoryQuotaProvider, opts openOpts, stats *Stats) (archiveReader, error) {
 	var indexRdr archiveIndexReader
+	var err error
 
 	// Try to use memory mapping if the reader is a file
 	if fileReader, ok := reader.(*fileReaderAt); ok && fileReader.mmapIndexes {
@@ -233,8 +264,8 @@ func buildArchiveReader(ctx context.Context, reader tableReaderAt, footer archiv
 			return archiveReader{}, err
 		}
 	} else {
-		if _, isSet := os.LookupEnv(dconfig.EnvAssertNoInMemoryArchiveIndex); isSet {
-			return archiveReader{}, fmt.Errorf("attempted to load archive index into memory but %s was set", dconfig.EnvAssertNoInMemoryArchiveIndex)
+		if err := assertInMemoryArchiveIndexAllowed(); err != nil {
+			return archiveReader{}, err
 		}
 		indexRdr, err = newInMemoryArchiveIndexReader(ctx, reader, footer, q, stats)
 		if err != nil {
@@ -242,71 +273,220 @@ func buildArchiveReader(ctx context.Context, reader tableReaderAt, footer archiv
 		}
 	}
 
-	return archiveReader{
+	return assembleArchiveReader(reader, footer, indexRdr, opts)
+}
+
+// newArchiveReaderFromIndex builds an archiveReader which reads chunk data
+// from |reader|, decoding its index from |index|, the bytes of
+// footer.totalIndexSpan() already in the caller's hands. |index| is not
+// retained, so the caller may release it once this returns.
+func newArchiveReaderFromIndex(ctx context.Context, reader tableReaderAt, footer archiveFooter, index []byte, q MemoryQuotaProvider, opts openOpts) (archiveReader, error) {
+	if err := assertInMemoryArchiveIndexAllowed(); err != nil {
+		return archiveReader{}, err
+	}
+	indexRdr, err := decodeArchiveIndex(ctx, footer, index, q)
+	if err != nil {
+		return archiveReader{}, err
+	}
+	return assembleArchiveReader(reader, footer, indexRdr, opts)
+}
+
+func assertInMemoryArchiveIndexAllowed() error {
+	if _, isSet := os.LookupEnv(dconfig.EnvAssertNoInMemoryArchiveIndex); isSet {
+		return fmt.Errorf("attempted to load archive index into memory but %s was set", dconfig.EnvAssertNoInMemoryArchiveIndex)
+	}
+	return nil
+}
+
+// assembleArchiveReader takes ownership of |indexRdr|, closing it on error.
+func assembleArchiveReader(reader tableReaderAt, footer archiveFooter, indexRdr archiveIndexReader, opts openOpts) (archiveReader, error) {
+	dictCache, err := lru.New2Q[uint32, *DecompBundle](256)
+	if err != nil {
+		_ = indexRdr.Close()
+		return archiveReader{}, err
+	}
+
+	ar := archiveReader{
 		reader:      reader,
 		indexReader: indexRdr,
 		footer:      footer,
 		dictCache:   dictCache,
-	}, nil
+	}
+
+	if opts.deepValidate {
+		if err = ar.deepValidate(); err != nil {
+			_ = indexRdr.Close()
+			return archiveReader{}, err
+		}
+	}
+
+	return ar, nil
 }
 
-// newInMemoryArchiveIndexReader implements the original index loading logic for non-file readers
+// deepValidate makes a full pass over the archive's index, checking what the
+// read path assumes of it but does not verify. An archive has no checksum over
+// its index, so this is as far as we can go short of decompressing every chunk.
+//
+// O(chunkCount + byteSpanCount), and reads the whole index, which for a memory
+// mapped index faults all of it in. Only runs when an Open asks for it with
+// [openOpts.deepValidate].
+func (ar archiveReader) deepValidate() error {
+	if err := ar.checkByteSpans(); err != nil {
+		return err
+	}
+	if err := ar.checkPrefixes(); err != nil {
+		return err
+	}
+	return ar.checkChunkRefs()
+}
+
+// checkByteSpans walks the SpanIndex, whose entries are the end offset of each
+// byte span. Byte spans are never empty and tile the data section, so the end
+// offsets strictly increase and the last one is the length of the data section.
+// The read path subtracts one entry from the next for a span's length, which an
+// entry that does not advance underflows.
+func (ar archiveReader) checkByteSpans() error {
+	var prev uint64
+	for i := uint32(1); i <= ar.footer.byteSpanCount; i++ {
+		end := ar.indexReader.getSpanIndex(i)
+		if end <= prev {
+			return fmt.Errorf("%w: byte span %d of %d ends at %d, which does not follow %d",
+				ErrCorruptArchiveIndex, i, ar.footer.byteSpanCount, end, prev)
+		}
+		prev = end
+	}
+	if data := ar.footer.dataSpan(); prev != data.length {
+		return fmt.Errorf("%w: %d byte spans cover %d bytes, but the data section is %d bytes",
+			ErrCorruptArchiveIndex, ar.footer.byteSpanCount, prev, data.length)
+	}
+	return nil
+}
+
+// checkPrefixes checks that the Prefix Map is sorted, which is what makes the
+// search in [archiveReader.findIndex] correct. Distinct chunks can share a
+// prefix, which findIndex scans forward over.
+func (ar archiveReader) checkPrefixes() error {
+	var prev uint64
+	for i := uint32(0); i < ar.footer.chunkCount; i++ {
+		prefix := ar.indexReader.getPrefix(i)
+		if prefix < prev {
+			return fmt.Errorf("%w: prefix %d of %d is out of order: %016x follows %016x",
+				ErrCorruptArchiveIndex, i, ar.footer.chunkCount, prefix, prev)
+		}
+		prev = prefix
+	}
+	return nil
+}
+
+// checkChunkRefs checks that every chunk names byte spans which exist. An id
+// past the end of the SpanIndex reads as 0 in getByteSpanByID, which underflows
+// into an enormous length.
+func (ar archiveReader) checkChunkRefs() error {
+	for i := uint32(0); i < ar.footer.chunkCount; i++ {
+		dict, data := ar.indexReader.getChunkRef(i)
+		// A chunk's data is never the null byte span, but its dictionary
+		// is whenever the chunk does not have one.
+		if data == 0 || data > ar.footer.byteSpanCount {
+			return fmt.Errorf("%w: chunk %d of %d names data byte span %d, of %d",
+				ErrCorruptArchiveIndex, i, ar.footer.chunkCount, data, ar.footer.byteSpanCount)
+		}
+		if dict > ar.footer.byteSpanCount {
+			return fmt.Errorf("%w: chunk %d of %d names dictionary byte span %d, of %d",
+				ErrCorruptArchiveIndex, i, ar.footer.chunkCount, dict, ar.footer.byteSpanCount)
+		}
+	}
+	return nil
+}
+
+// checkChunkRef keeps a damaged index from causing empty or enormous reads.
+func (ar *archiveReader) checkChunkRef(rc resolvedChunk) error {
+	if err := ar.checkSpan(rc.dataId); err != nil || rc.dictId == 0 {
+		return err
+	}
+	return ar.checkSpan(rc.dictId)
+}
+
+func (ar *archiveReader) checkSpan(id uint32) error {
+	if id == 0 || id > ar.footer.byteSpanCount {
+		return fmt.Errorf("%w: byte span %d of %d", ErrCorruptArchiveIndex, id, ar.footer.byteSpanCount)
+	}
+	span := ar.getByteSpanByID(id)
+	end := span.offset + span.length
+	if span.length == 0 || end < span.offset || end > ar.footer.dataSpan().length {
+		return fmt.Errorf("%w: byte span %d at %d of length %d is outside the data section", ErrCorruptArchiveIndex, id, span.offset, span.length)
+	}
+	return nil
+}
+
+// newInMemoryArchiveIndexReader implements the original index loading logic for non-file readers. The four index
+// sections are contiguous, so they are fetched with a single read; remote readers pay one round trip per read.
 func newInMemoryArchiveIndexReader(ctx context.Context, reader tableReaderAt, footer archiveFooter, q MemoryQuotaProvider, stats *Stats) (archiveIndexReader, error) {
-	byteOffSpan := footer.indexByteOffsetSpan()
-	secRdr := newSectionReader(ctx, reader, int64(byteOffSpan.offset), int64(byteOffSpan.length), stats)
+	indexSpan := footer.totalIndexSpan()
+	indexBytes, err := q.AcquireQuotaByteSlice(ctx, int(indexSpan.length))
+	if err != nil {
+		return nil, fmt.Errorf("Failed to allocate archive index buffer: %w", err)
+	}
+	defer q.ReleaseQuotaBytes(len(indexBytes))
+	_, err = io.ReadFull(newSectionReader(ctx, reader, int64(indexSpan.offset), int64(indexSpan.length), stats), indexBytes)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to read archive index: %w", err)
+	}
+	return decodeArchiveIndex(ctx, footer, indexBytes, q)
+}
+
+// decodeArchiveIndex decodes |indexBytes|, the bytes of footer.totalIndexSpan(),
+// into quota-backed slices. |indexBytes| is not retained.
+func decodeArchiveIndex(ctx context.Context, footer archiveFooter, indexBytes []byte, q MemoryQuotaProvider) (archiveIndexReader, error) {
+	indexSpan := footer.totalIndexSpan()
+	if uint64(len(indexBytes)) != indexSpan.length {
+		return nil, fmt.Errorf("runtime error: archive index is %d bytes, but the footer gives %d", len(indexBytes), indexSpan.length)
+	}
+	// footer.validate() guarantees the sections exactly tile the index span.
+	sectionBytes := func(span byteSpan) []byte {
+		start := span.offset - indexSpan.offset
+		return indexBytes[start : start+span.length]
+	}
+
 	byteSpans, err := q.AcquireQuotaUint64Slice(ctx, int(footer.byteSpanCount)+1)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to allocate byteSpans uint64 slice: %w", err)
 	}
 	bytesSoFar := len(byteSpans) * uint64Size
 	byteSpans[0] = 0 // Null byteSpan to simplify logic.
-	err = binary.Read(secRdr, binary.BigEndian, byteSpans[1:])
-	if err != nil {
+	if _, err = binary.Decode(sectionBytes(footer.indexByteOffsetSpan()), binary.BigEndian, byteSpans[1:]); err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
-		return nil, fmt.Errorf("Failed to read byte spans: %w", err)
+		return nil, fmt.Errorf("Failed to decode byte spans: %w", err)
 	}
 
-	prefixSpan := footer.indexPrefixSpan()
-	prefixRdr := newSectionReader(ctx, reader, int64(prefixSpan.offset), int64(prefixSpan.length), stats)
 	prefixes, err := q.AcquireQuotaUint64Slice(ctx, int(footer.chunkCount))
 	if err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate prefixes uint32 slice: %w", err)
 	}
 	bytesSoFar += len(prefixes) * uint64Size
-	err = binary.Read(prefixRdr, binary.BigEndian, prefixes[:])
-	if err != nil {
+	if _, err = binary.Decode(sectionBytes(footer.indexPrefixSpan()), binary.BigEndian, prefixes); err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
-		return nil, fmt.Errorf("Failed to read prefixes: %w", err)
+		return nil, fmt.Errorf("Failed to decode prefixes: %w", err)
 	}
 
-	chunkRefSpan := footer.indexChunkRefSpan()
-	chunkRdr := newSectionReader(ctx, reader, int64(chunkRefSpan.offset), int64(chunkRefSpan.length), stats)
 	chnks, err := q.AcquireQuotaUint32Slice(ctx, int(footer.chunkCount)*2)
 	if err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate chunks uint32 slice: %w", err)
 	}
 	bytesSoFar += len(chnks) * uint32Size
-	err = binary.Read(chunkRdr, binary.BigEndian, chnks[:])
-	if err != nil {
+	if _, err = binary.Decode(sectionBytes(footer.indexChunkRefSpan()), binary.BigEndian, chnks); err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
-		return nil, fmt.Errorf("Failed to read chunk references: %w", err)
+		return nil, fmt.Errorf("Failed to decode chunk references: %w", err)
 	}
 
 	suffixSpan := footer.indexSuffixSpan()
-	sufRdr := newSectionReader(ctx, reader, int64(suffixSpan.offset), int64(suffixSpan.length), stats)
 	suffixes, err := q.AcquireQuotaByteSlice(ctx, int(suffixSpan.length))
 	if err != nil {
 		q.ReleaseQuotaBytes(bytesSoFar)
 		return nil, fmt.Errorf("Failed to allocate suffixes byte slice: %w", err)
 	}
-	bytesSoFar += len(suffixes)
-	_, err = io.ReadFull(sufRdr, suffixes)
-	if err != nil {
-		q.ReleaseQuotaBytes(bytesSoFar)
-		return nil, err
-	}
+	copy(suffixes, sectionBytes(suffixSpan))
 
 	ret := &inMemoryArchiveIndexReader{
 		prefixes:  prefixes,
@@ -391,7 +571,7 @@ func (f *inMemoryArchiveIndexReader) Close() error {
 
 // clone returns a new archiveReader with a new (provided) reader. All other fields are immutable or thread safe,
 // so they are copied.
-func (ar archiveReader) clone() (archiveReader, error) {
+func (ar *archiveReader) clone() (archiveReader, error) {
 	reader, err := ar.reader.clone()
 	if err != nil {
 		return archiveReader{}, err
@@ -473,11 +653,12 @@ func buildArchiveFooter(name hash.Hash, fileSize uint64, buf []byte) (f archiveF
 
 	f.hash = name
 
+	err = f.validate()
 	return
 }
 
-// search returns the index of the hash in the archive. If the hash is not found, -1 is returned.
-func (ar archiveReader) search(hash hash.Hash) int {
+// findIndex returns the index of the hash in the archive. If the hash is not found, -1 is returned.
+func (ar *archiveReader) findIndex(hash hash.Hash) int {
 	prefix := hash.Prefix()
 	possibleMatch := ar.indexReader.searchPrefix(prefix)
 	targetSfx := hash.Suffix()
@@ -494,44 +675,41 @@ func (ar archiveReader) search(hash hash.Hash) int {
 	return -1
 }
 
-func (ar archiveReader) has(hash hash.Hash) bool {
-	return ar.search(hash) >= 0
+func (ar *archiveReader) has(hash hash.Hash) bool {
+	return ar.findIndex(hash) >= 0
 }
 
 // get returns the decompressed data for the given hash. If the hash is not found, nil is returned (not an error)
-func (ar archiveReader) get(ctx context.Context, hash hash.Hash, stats *Stats) ([]byte, error) {
+func (ar *archiveReader) get(ctx context.Context, hash hash.Hash, stats *Stats) ([]byte, error) {
 	dict, data, err := ar.getRaw(ctx, hash, stats)
 	if err != nil || data == nil {
 		return nil, err
 	}
+	return ar.decompress(hash, dict, data)
+}
 
+func (ar *archiveReader) decompress(h hash.Hash, dict *DecompBundle, data []byte) ([]byte, error) {
 	if dict == nil {
-		if ar.footer.formatVersion >= archiveVersionSnappySupport {
-			// Snappy compression format. The data is compressed with a checksum at the end.
-			cc, err := NewCompressedChunk(hash, data)
-			if err != nil {
-				return nil, err
-			}
-			chk, err := cc.ToChunk()
-			if err != nil {
-				return nil, err
-			}
-			return chk.Data(), nil
+		if ar.footer.formatVersion < archiveVersionSnappySupport {
+			return nil, errors.New("runtime error: unable to get archived chunk. dictionary is nil")
 		}
-		return nil, errors.New("runtime error: unable to get archived chunk. dictionary is nil")
+		// Snappy compression format. The data is compressed with a checksum at the end.
+		cc, err := NewCompressedChunk(h, data)
+		if err != nil {
+			return nil, err
+		}
+		chk, err := cc.ToChunk()
+		if err != nil {
+			return nil, err
+		}
+		return chk.Data(), nil
 	}
-
-	var result []byte
-	result, err = gozstd.DecompressDict(nil, data, dict.dDict)
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
+	return gozstd.DecompressDict(nil, data, dict.dDict)
 }
 
 // getAsToChunker returns the chunk which is has not been decompressed. Similar to get, but with a different return type.
 // If the hash is not found, a ToChunker instance with IsEmpty() == true is returned (no error)
-func (ar archiveReader) getAsToChunker(ctx context.Context, h hash.Hash, stats *Stats) (ToChunker, error) {
+func (ar *archiveReader) getAsToChunker(ctx context.Context, h hash.Hash, stats *Stats) (ToChunker, error) {
 	dict, data, err := ar.getRaw(ctx, h, stats)
 	if err != nil {
 		return nil, err
@@ -541,34 +719,37 @@ func (ar archiveReader) getAsToChunker(ctx context.Context, h hash.Hash, stats *
 		return CompressedChunk{}, nil
 	}
 
-	if dict == nil {
-		if ar.footer.formatVersion >= archiveVersionSnappySupport {
-			cc, err := NewCompressedChunk(h, data)
-			if err != nil {
-				return nil, err
-			}
-			return cc, nil
-		}
-		return nil, errors.New("runtime error: unable to get archived chunk. dictionary is nil")
-	}
-
-	return ArchiveToChunker{dict, data, h}, nil
+	return ar.toChunker(h, dict, data)
 }
 
-func (ar archiveReader) count() uint32 {
+// toChunker wraps still-compressed chunk bytes in the ToChunker matching the
+// archive's compression format.
+func (ar *archiveReader) toChunker(h hash.Hash, dict *DecompBundle, data []byte) (ToChunker, error) {
+	if dict == nil {
+		if ar.footer.formatVersion < archiveVersionSnappySupport {
+			return nil, errors.New("runtime error: unable to get archived chunk. dictionary is nil")
+		}
+		cc, err := NewCompressedChunk(h, data)
+		if err != nil {
+			return nil, err
+		}
+		return cc, nil
+	}
+
+	return &ArchiveToChunker{dict, data, h}, nil
+}
+
+func (ar *archiveReader) count() uint32 {
 	return ar.footer.chunkCount
 }
 
-func (ar archiveReader) close() error {
-	err := ar.indexReader.Close()
-	if err != nil {
-		return err
-	}
-	return ar.reader.Close()
+func (ar *archiveReader) close() error {
+	// Join the errors so the reader still closes and releases its file when the index close fails.
+	return errors.Join(ar.indexReader.Close(), ar.reader.Close())
 }
 
 // readByteSpan reads the byte span from the archive. This allocates a new byte slice and returns it to the caller.
-func (ar archiveReader) readByteSpan(ctx context.Context, bs byteSpan, stats *Stats) ([]byte, error) {
+func (ar *archiveReader) readByteSpan(ctx context.Context, bs byteSpan, stats *Stats) ([]byte, error) {
 	buff := make([]byte, bs.length)
 	_, err := ar.reader.ReadAtWithStats(ctx, buff[:], int64(bs.offset), stats)
 	if err != nil {
@@ -585,46 +766,91 @@ func (ar archiveReader) readByteSpan(ctx context.Context, bs byteSpan, stats *St
 //   - zStd when a dictionary is returned. The data is decompressed with the dictionary.
 //   - Snappy compression when no dictionary is returned. The data has a checksum 32 bit checksum at the end. This
 //     format matches the noms format.
-func (ar archiveReader) getRaw(ctx context.Context, hash hash.Hash, stats *Stats) (dict *DecompBundle, data []byte, err error) {
-	idx := ar.search(hash)
-	if idx < 0 {
+func (ar *archiveReader) getRaw(ctx context.Context, hash hash.Hash, stats *Stats) (dict *DecompBundle, data []byte, err error) {
+	rc, ok := ar.resolveChunk(hash)
+	if !ok {
 		return nil, nil, nil
+	}
+	if err = ar.checkChunkRef(rc); err != nil {
+		return nil, nil, err
+	}
+
+	return ar.getRawByRef(ctx, rc.dictId, rc.dataId, stats)
+}
+
+// resolvedChunk is a chunk which has been located in the archive index but not yet
+// read. Separating the index lookup from the read lets many reads be issued
+// concurrently while the caller still learns synchronously which chunks are here.
+type resolvedChunk struct {
+	h      hash.Hash
+	dictId uint32
+	dataId uint32
+}
+
+// resolveChunk finds |h| in the index, reporting false when this archive does not hold it.
+func (ar *archiveReader) resolveChunk(h hash.Hash) (resolvedChunk, bool) {
+	idx := ar.findIndex(h)
+	if idx < 0 {
+		return resolvedChunk{}, false
 	}
 
 	dictId, dataId := ar.getChunkRef(idx)
-	if dictId != 0 {
-		if cached, cacheHit := ar.dictCache.Get(dictId); cacheHit {
-			dict = cached
-		} else {
-			byteSpan := ar.getByteSpanByID(dictId)
-			dictBytes, err := ar.readByteSpan(ctx, byteSpan, stats)
-			if err != nil {
-				return nil, nil, err
-			}
-			dict, err = NewDecompBundle(dictBytes)
-			if err != nil {
-				return nil, nil, err
-			}
+	return resolvedChunk{h: h, dictId: dictId, dataId: dataId}, true
+}
 
-			ar.dictCache.Add(dictId, dict)
+// getRawByRef is getRaw for a chunk whose index entry has already been read.
+func (ar *archiveReader) getRawByRef(ctx context.Context, dictId, dataId uint32, stats *Stats) (dict *DecompBundle, data []byte, err error) {
+	if dictId != 0 {
+		dict, err = ar.loadDict(ctx, dictId, stats)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
-	byteSpan := ar.getByteSpanByID(dataId)
-	data, err = ar.readByteSpan(ctx, byteSpan, stats)
+	data, err = ar.readByteSpan(ctx, ar.getByteSpanByID(dataId), stats)
 	if err != nil {
 		return nil, nil, err
 	}
-	return
+	return dict, data, nil
+}
+
+// dictFor returns the dictionary |rc| needs, or nil when the chunk carries no
+// dictionary. After loadDicts has run this is a cache hit; it falls back to a read
+// if the entry was evicted in between.
+func (ar *archiveReader) dictFor(ctx context.Context, rc resolvedChunk, stats *Stats) (*DecompBundle, error) {
+	if rc.dictId == 0 {
+		return nil, nil
+	}
+	return ar.loadDict(ctx, rc.dictId, stats)
+}
+
+// loadDict returns the dictionary for |dictId|, reading and caching it on a miss.
+func (ar *archiveReader) loadDict(ctx context.Context, dictId uint32, stats *Stats) (*DecompBundle, error) {
+	if cached, cacheHit := ar.dictCache.Get(dictId); cacheHit {
+		return cached, nil
+	}
+
+	dictBytes, err := ar.readByteSpan(ctx, ar.getByteSpanByID(dictId), stats)
+	if err != nil {
+		return nil, err
+	}
+
+	dict, err := NewDecompBundle(dictBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	ar.dictCache.Add(dictId, dict)
+	return dict, nil
 }
 
 // getChunkRef returns the dictionary and data references for the chunk at the given index. Assumes good input!
-func (ar archiveReader) getChunkRef(idx int) (dict, data uint32) {
+func (ar *archiveReader) getChunkRef(idx int) (dict, data uint32) {
 	return ar.indexReader.getChunkRef(uint32(idx))
 }
 
 // getByteSpanByID returns the byte span for the chunk at the given index. Assumes good input!
-func (ar archiveReader) getByteSpanByID(id uint32) byteSpan {
+func (ar *archiveReader) getByteSpanByID(id uint32) byteSpan {
 	if id == 0 {
 		return byteSpan{}
 	}
@@ -635,11 +861,11 @@ func (ar archiveReader) getByteSpanByID(id uint32) byteSpan {
 }
 
 // getSuffixByID returns the suffix for the chunk at the given index. Assumes good input!
-func (ar archiveReader) getSuffixByID(id uint64) suffix {
+func (ar *archiveReader) getSuffixByID(id uint64) suffix {
 	return ar.indexReader.getSuffix(uint32(id))
 }
 
-func (ar archiveReader) getMetadata(ctx context.Context, stats *Stats) ([]byte, error) {
+func (ar *archiveReader) getMetadata(ctx context.Context, stats *Stats) ([]byte, error) {
 	return ar.readByteSpan(ctx, ar.footer.metadataSpan(), stats)
 }
 
@@ -653,7 +879,10 @@ func (r *bridgeReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	return r.rdr.ReadAtWithStats(r.ctx, p, off, r.stats)
 }
 
-func (ar archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) error, stats *Stats) error {
+func (ar *archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) error, stats *Stats) error {
+	if err := ar.checkByteSpans(); err != nil {
+		return err
+	}
 	// Build reverse indexes for dictionary and data ByteSpans
 	// dictReverseIndex: Dictionary ByteSpan ID -> struct{} - indicates that we expect that span to be a dictionary.
 	// dataReverseIndex: Data ByteSpan ID -> chunk ref index - indicates that we expect that span to be a data chunk,
@@ -733,7 +962,7 @@ func (ar archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) error
 			} else {
 				dict, ok := loadedDictionaries[dictId]
 				if !ok {
-					panic("Reverse Index incomplete: Dictionary ID not found in loaded dictionaries")
+					return fmt.Errorf("%w: dictionary span %d does not precede the data span %d using it", ErrCorruptArchiveIndex, dictId, byteSpanCounter)
 				}
 
 				chunkData, err = gozstd.DecompressDict(nil, spanData, dict)
@@ -748,12 +977,129 @@ func (ar archiveReader) iterate(ctx context.Context, cb func(chunks.Chunk) error
 				return err
 			}
 		} else {
-			panic("Reverse Index incomplete: ByteSpan ID not found in either dictionary or data reverse index")
+			return fmt.Errorf("%w: byte span %d is neither a dictionary nor chunk data", ErrCorruptArchiveIndex, byteSpanCounter)
 		}
 		byteSpanCounter++
 	}
 
 	return nil
+}
+
+func (ar *archiveReader) tolerantIterate(ctx context.Context, cb func(chunks.Chunk), errCb func(error), stats *Stats) {
+	dictReverseIndex := make(map[uint32]struct{})
+	dataReverseIndex := make(map[uint32]uint32)
+
+	for chunkRefIdx := uint32(0); chunkRefIdx < ar.footer.chunkCount; chunkRefIdx++ {
+		dictId, dataId := ar.getChunkRef(int(chunkRefIdx))
+		if dictId != 0 {
+			dictReverseIndex[dictId] = struct{}{}
+		}
+		dataReverseIndex[dataId] = chunkRefIdx
+	}
+
+	dataSpan := ar.footer.dataSpan()
+	dataReader := io.NewSectionReader(&bridgeReaderAt{
+		rdr:   ar.reader,
+		ctx:   ctx,
+		stats: stats,
+	}, int64(dataSpan.offset), int64(dataSpan.length))
+	bufReader := bufio.NewReader(dataReader)
+	byteSpanCounter := uint32(1)
+
+	buf := make([]byte, 4*1024*1024)
+	loadedDictionaries := make(map[uint32]*gozstd.DDict)
+	failedDictionaries := make(map[uint32]struct{})
+
+	for byteSpanCounter <= ar.footer.byteSpanCount {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if err := ar.checkSpan(byteSpanCounter); err != nil {
+			errCb(err)
+			return
+		}
+		span := ar.getByteSpanByID(byteSpanCounter)
+		for cap(buf) < int(span.length) {
+			buf = append(buf, make([]byte, cap(buf))...)
+		}
+
+		_, readErr := io.ReadFull(bufReader, buf[:span.length])
+		if readErr != nil {
+			// Stream position is unknown; cannot safely continue sequential read.
+			errCb(fmt.Errorf("error reading archive file at span %d: %w", byteSpanCounter, readErr))
+			return
+		}
+		spanData := buf[:span.length]
+
+		if _, exists := dictReverseIndex[byteSpanCounter]; exists {
+			dict, err := NewDecompBundle(spanData)
+			if err != nil {
+				errCb(fmt.Errorf("failure loading archive dictionary span %d: %w", byteSpanCounter, err))
+				failedDictionaries[byteSpanCounter] = struct{}{}
+			} else {
+				loadedDictionaries[byteSpanCounter] = dict.dDict
+			}
+		} else if chunkId, exists := dataReverseIndex[byteSpanCounter]; exists {
+			dictId, dataId := ar.getChunkRef(int(chunkId))
+			if byteSpanCounter != dataId {
+				panic("Reverse Index incorrect: ByteSpan ID does not match data ID in chunk reference")
+			}
+
+			prefix := ar.indexReader.getPrefix(chunkId)
+			suffix := ar.indexReader.getSuffix(chunkId)
+			h := reconstructHashFromPrefixAndSuffix(prefix, suffix)
+
+			var chunkData []byte
+			chunkOk := true
+
+			if dictId == 0 {
+				if ar.footer.formatVersion >= archiveVersionSnappySupport {
+					cc, err := NewCompressedChunk(h, spanData)
+					if err != nil {
+						errCb(fmt.Errorf("chunk %s: %w", h.String(), err))
+						chunkOk = false
+					} else {
+						chk, err := cc.ToChunk()
+						if err != nil {
+							errCb(fmt.Errorf("chunk %s: decompress error: %w", h.String(), err))
+							chunkOk = false
+						} else {
+							chunkData = chk.Data()
+						}
+					}
+				} else {
+					errCb(fmt.Errorf("chunk %s: no dictionary for old format version", h.String()))
+					chunkOk = false
+				}
+			} else {
+				if _, failed := failedDictionaries[dictId]; failed {
+					errCb(fmt.Errorf("chunk %s: skipped due to failed dictionary span %d", h.String(), dictId))
+					chunkOk = false
+				} else {
+					dict, ok := loadedDictionaries[dictId]
+					if !ok {
+						errCb(fmt.Errorf("chunk %s: dictionary span %d not loaded", h.String(), dictId))
+						chunkOk = false
+					} else {
+						var decompErr error
+						chunkData, decompErr = gozstd.DecompressDict(nil, spanData, dict)
+						if decompErr != nil {
+							errCb(fmt.Errorf("chunk %s: decompression error: %w", h.String(), decompErr))
+							chunkOk = false
+						}
+					}
+				}
+			}
+
+			if chunkOk {
+				cb(chunks.NewChunkWithHash(h, chunkData))
+			}
+		} else {
+			errCb(fmt.Errorf("archive span %d not found in dictionary or data reverse index", byteSpanCounter))
+		}
+		byteSpanCounter++
+	}
 }
 
 // prollyBinSearch is a search that returns the _best_ index of the target in the input slice. If the target exists,

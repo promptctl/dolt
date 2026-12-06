@@ -30,8 +30,14 @@ func MoveNewGenToOldGen(
 	progress chan string,
 ) error {
 	if gs, ok := cs.(*GenerationalNBS); ok {
-		srcPath, _ := gs.newGen.Path()
-		dstPath, _ := gs.oldGen.Path()
+		srcPath, _, err := gs.newGen.Path(ctx)
+		if err != nil {
+			return err
+		}
+		dstPath, _, err := gs.oldGen.Path(ctx)
+		if err != nil {
+			return err
+		}
 
 		allFiles := make([]hash.Hash, 0, len(gs.newGen.tables.upstream))
 		sourceSet := gs.newGen.tables.upstream
@@ -101,7 +107,7 @@ func nonAtomicSwap(ctx context.Context, id hash.Hash, src, dst *NomsBlockStore, 
 	// Add the moved table spec to the destination specs
 	newDstSpecs = append(newDstSpecs, movedTs)
 
-	err = src.swapTables(ctx, newSrcSpecs, chunks.GCMode_Default)
+	err = src.swapTables(ctx, newSrcSpecs, chunks.GCMode_Default, nil)
 	if err != nil {
 		return err
 	}
@@ -109,7 +115,7 @@ func nonAtomicSwap(ctx context.Context, id hash.Hash, src, dst *NomsBlockStore, 
 	if err != nil {
 		return err
 	}
-	err = dst.swapTables(ctx, newDstSpecs, chunks.GCMode_Default)
+	err = dst.swapTables(ctx, newDstSpecs, chunks.GCMode_Default, nil)
 	if err != nil {
 		return err
 	}

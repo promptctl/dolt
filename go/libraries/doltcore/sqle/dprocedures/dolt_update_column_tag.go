@@ -21,14 +21,17 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
 // doltUpdateColumnTag updates the tag for a specified column, leaving the change in the working set to later be
 // committed.
 func doltUpdateColumnTag(ctx *sql.Context, args ...string) (sql.RowIter, error) {
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+		return nil, err
+	}
 	tableName, columnName, tag, err := parseUpdateColumnTagArgs(args...)
 	if err != nil {
 		return nil, err
@@ -53,19 +56,14 @@ func doltUpdateColumnTag(ctx *sql.Context, args ...string) (sql.RowIter, error) 
 		return nil, err
 	}
 
-	newSch, err := updateColumnTag(sch, columnName, tag)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update column tag: %w", err)
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
+		return nil, fmt.Errorf("failed to update column tag: column %q does not exist", columnName)
 	}
 
-	tbl, err = tbl.UpdateSchema(ctx, newSch)
+	root, err = doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tName}, map[uint64]uint64{col.Tag: tag})
 	if err != nil {
-		return nil, fmt.Errorf("failed to update table schema: %w", err)
-	}
-
-	root, err = root.PutTable(ctx, doltdb.TableName{Name: tName}, tbl)
-	if err != nil {
-		return nil, fmt.Errorf("failed to put table in root: %w", err)
+		return nil, err
 	}
 
 	if err = doltSession.SetWorkingRoot(ctx, ctx.GetCurrentDatabase(), root); err != nil {
@@ -95,35 +93,4 @@ func parseUpdateColumnTagArgs(args ...string) (tableName, columnName string, tag
 	}
 
 	return tableName, columnName, tag, nil
-}
-
-// updateColumnTag updates |sch| by setting the tag for the column named |name| to |tag|.
-func updateColumnTag(sch schema.Schema, name string, tag uint64) (schema.Schema, error) {
-	var found bool
-	columns := sch.GetAllCols().GetColumns()
-	// Find column and update its tag
-	for i, col := range columns {
-		if col.Name == name {
-			col.Tag = tag
-			columns[i] = col
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		return nil, fmt.Errorf("column %s does not exist", name)
-	}
-
-	newSch, err := schema.SchemaFromCols(schema.NewColCollection(columns...))
-	if err != nil {
-		return nil, err
-	}
-
-	if err = newSch.SetPkOrdinals(sch.GetPkOrdinals()); err != nil {
-		return nil, err
-	}
-	newSch.SetCollation(sch.GetCollation())
-
-	return newSch, nil
 }

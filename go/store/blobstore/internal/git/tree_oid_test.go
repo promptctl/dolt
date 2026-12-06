@@ -73,7 +73,7 @@ func TestTreeOID_IsTheIdGitWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got != treeOID {
-				t.Fatalf("TreeOID of %q = %s, git wrote %s", root, got, treeOID)
+				t.Fatalf("TreeOID of %v = %s, git wrote %s", root, got, treeOID)
 			}
 		})
 	}

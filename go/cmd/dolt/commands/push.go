@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -47,7 +46,7 @@ When the command line does not specify where to push with the {{.LessThan}}remot
 
 When the command line does not specify what to push with {{.LessThan}}refspec{{.GreaterThan}}... then the current branch will be used.
 
-A remote's branch can be deleted by pushing an empty source ref: ` + "`dolt push origin :branch`" + `
+A remote's branch or tag can be deleted by pushing an empty source ref: ` + "`dolt push origin :branch`" + ` or ` + "`dolt push origin :refs/tags/tag`" + `
 
 When neither the command-line does not specify what to push, the default behavior is used, which corresponds to the current branch being pushed to the corresponding upstream branch, but as a safety measure, the push is aborted if the upstream branch does not have the same name as the local one.
 `,
@@ -198,14 +197,19 @@ func handlePushError(err error, usage cli.UsagePrinter) int {
 	}
 
 	var verr errhand.VerboseError
-	switch err {
-	case actions.ErrUnknownPushErr:
-		s, ok := status.FromError(err)
-		if ok && s.Code() == codes.PermissionDenied {
+	switch {
+	case errors.Is(err, actions.ErrUnknownPushErr):
+		s := status.Convert(err)
+		var rpcErr *remotestorage.RpcError
+		isRPC := errors.As(err, &rpcErr)
+		if isRPC {
+			s = remotestorage.GetStatus(rpcErr)
+		}
+		if s.Code() == codes.PermissionDenied {
 			cli.Println("hint: have you logged into DoltHub using 'dolt login'?")
 			cli.Println("hint: check that user.email in 'dolt config --list' has write perms to DoltHub repo")
 		}
-		if rpcErr, ok := err.(*remotestorage.RpcError); ok {
+		if isRPC {
 			verr = errhand.BuildDError("error: push failed").AddCause(err).AddDetails("%s", rpcErr.FullDetails()).Build()
 		} else {
 			verr = errhand.BuildDError("error: push failed").AddCause(err).Build()
@@ -217,35 +221,6 @@ func handlePushError(err error, usage cli.UsagePrinter) int {
 	return HandleVErrAndExitCode(verr, usage)
 }
 
-func pullerProgFunc(ctx context.Context, statsCh chan pull.Stats, language progLanguage) {
-	p := cli.NewEphemeralPrinter()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case stats, ok := <-statsCh:
-			if !ok {
-				return
-			}
-			if language == downloadLanguage {
-				p.Printf("Downloaded %s chunks, %s @ %s/s.",
-					humanize.Comma(int64(stats.FetchedSourceChunks)),
-					humanize.Bytes(stats.FetchedSourceBytes),
-					humanize.SIWithDigits(stats.FetchedSourceBytesPerSec, 2, "B"),
-				)
-			} else {
-				p.Printf("Uploaded %s of %s @ %s/s.",
-					humanize.Bytes(stats.FinishedSendBytes),
-					humanize.Bytes(stats.BufferedSendBytes),
-					humanize.SIWithDigits(stats.SendBytesPerSec, 2, "B"),
-				)
-			}
-			p.Display()
-		}
-	}
-}
-
 // progLanguage is the language to use when displaying progress for a pull from a src db to a sink db.
 type progLanguage int
 
@@ -254,23 +229,26 @@ const (
 	downloadLanguage
 )
 
-func buildProgStarter(language progLanguage) actions.ProgStarter {
-	return func(ctx context.Context) (*sync.WaitGroup, chan pull.Stats) {
-		statsCh := make(chan pull.Stats, 128)
-		wg := &sync.WaitGroup{}
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			pullerProgFunc(ctx, statsCh, language)
-		}()
-
-		return wg, statsCh
+func printStats(p *cli.EphemeralPrinter, language progLanguage, stats pull.Stats) {
+	if language == downloadLanguage {
+		p.Printf("Downloaded %s chunks, %s @ %s/s.",
+			humanize.Comma(int64(stats.FetchedSourceChunks)),
+			humanize.Bytes(stats.FetchedSourceBytes),
+			humanize.SIWithDigits(stats.FetchedSourceBytesPerSec, 2, "B"),
+		)
+	} else {
+		p.Printf("Uploaded %s of %s @ %s/s.",
+			humanize.Bytes(stats.FinishedSendBytes),
+			humanize.Bytes(stats.BufferedSendBytes),
+			humanize.SIWithDigits(stats.SendBytesPerSec, 2, "B"),
+		)
 	}
+	p.Display()
 }
 
-func stopProgFuncs(cancel context.CancelFunc, wg *sync.WaitGroup, statsCh chan pull.Stats) {
-	cancel()
-	close(statsCh)
-	wg.Wait()
+func processStats(language progLanguage, statsCh chan pull.Stats) {
+	p := cli.NewEphemeralPrinter()
+	for stats := range statsCh {
+		printStats(p, language, stats)
+	}
 }

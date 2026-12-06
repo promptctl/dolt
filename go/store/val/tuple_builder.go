@@ -16,11 +16,12 @@ package val
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/go-mysql-server/sql/analyzer/analyzererrors"
-	"github.com/shopspring/decimal"
 
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/pool"
@@ -60,7 +61,7 @@ func (om OrdinalMapping) IsIdentityMapping() bool {
 	return true
 }
 
-var defaultTupleLengthTarget int64 = (1 << 11)
+var DefaultTupleLengthTarget uint16 = (1 << 11)
 
 type TupleBuilder struct {
 	vs                ValueStore
@@ -68,9 +69,9 @@ type TupleBuilder struct {
 	fields            [][]byte
 	buf               []byte
 	pos               int64
-	tupleLengthTarget int64 // The max tuple length before the tuple builder attempts to store values out-of-band.
-	outOfBandSize     int64 // The size of the tuple if every adaptive value is stored out-of-band
-	inlineSize        int64 // The size of the tuple if every adaptive value is inlined
+	tupleLengthTarget uint16 // The max tuple length before the tuple builder attempts to store values out-of-band.
+	outOfBandSize     int64  // The size of the tuple if every adaptive value is stored out-of-band
+	inlineSize        int64  // The size of the tuple if every adaptive value is inlined
 }
 
 func NewTupleBuilder(desc *TupleDesc, vs ValueStore) *TupleBuilder {
@@ -79,32 +80,43 @@ func NewTupleBuilder(desc *TupleDesc, vs ValueStore) *TupleBuilder {
 		fields:            make([][]byte, len(desc.Types)),
 		buf:               make([]byte, builderBufferSize),
 		vs:                vs,
-		tupleLengthTarget: defaultTupleLengthTarget,
+		tupleLengthTarget: DefaultTupleLengthTarget,
 	}
 }
 
+func (tb *TupleBuilder) WithMaxRowSize(target uint16) *TupleBuilder {
+	other := *tb
+	other.tupleLengthTarget = target
+	return &other
+}
+
 // Build materializes a Tuple from the fields written to the TupleBuilder.
-func (tb *TupleBuilder) Build(pool pool.BuffPool) (tup Tuple, err error) {
+func (tb *TupleBuilder) Build(ctx context.Context, pool pool.BuffPool) (tup Tuple, err error) {
 	for i, typ := range tb.Desc.Types {
 		if !typ.Nullable && tb.fields[i] == nil {
 			panic("cannot write NULL to non-NULL field: " + strconv.Itoa(i))
 		}
 	}
-	return tb.BuildPermissive(pool)
+	return tb.BuildPermissive(ctx, pool)
 }
 
 // BuildPermissive materializes a Tuple from the fields
 // written to the TupleBuilder without validating nullability.
-func (tb *TupleBuilder) BuildPermissive(pool pool.BuffPool) (tup Tuple, err error) {
-	// TODO: add context parameter
-	ctx := context.Background()
+func (tb *TupleBuilder) BuildPermissive(ctx context.Context, pool pool.BuffPool) (tup Tuple, err error) {
 	// Values may get passed into the tuple builder in either in-band or out-of-band form.
 	// In the best case, we don't need to convert any of them, so the TupleBuilder initially stores them in the form they're given.
 	// But we track the tuple size if they're all inlined vs the tuple size if they're all out-of-band,
 	// Then use this to determine which values need to be stored out of band.
+
+	type adaptiveCandidate struct {
+		columnIndex int
+		savings     int64 // inlineSize - outOfBandSize
+	}
 	totalSize := tb.inlineSize
-	if totalSize > tb.tupleLengthTarget {
-		// We're above the size limit, begin converting to out-of-band storage.
+	if totalSize > int64(tb.tupleLengthTarget) {
+		// Collect all adaptive columns that would benefit from out-of-band storage,
+		// then sort by savings descending so we move the largest values out-of-band first.
+		var candidates []adaptiveCandidate
 		for i, descType := range tb.Desc.Types {
 			if IsAdaptiveEncoding(descType.Enc) {
 				adaptiveValue := AdaptiveValue(tb.fields[i])
@@ -113,36 +125,48 @@ func (tb *TupleBuilder) BuildPermissive(pool pool.BuffPool) (tup Tuple, err erro
 				}
 				outOfBandSize := adaptiveValue.outOfBandSize()
 				inlineSize := adaptiveValue.inlineSize()
-
-				// We only store a field out-of-band if it makes the tuple shorter.
-				if outOfBandSize < inlineSize {
-					if !adaptiveValue.IsOutOfBand() {
-						outOfBandValue, err := adaptiveValue.convertToOutOfBand(ctx, tb.vs, nil)
-						if err != nil {
-							return nil, err
-						}
-						tb.PutRaw(i, outOfBandValue)
-					}
-
-					totalSize += outOfBandSize - inlineSize
+				savings := inlineSize - outOfBandSize
+				if savings > 0 {
+					candidates = append(candidates, adaptiveCandidate{columnIndex: i, savings: savings})
 				}
 			}
+		}
 
-			if totalSize <= tb.tupleLengthTarget {
-				// We have enough space, mark all the remaining columns as inline
-				for j, descType := range tb.Desc.Types[i+1:] {
-					if IsAdaptiveEncoding(descType.Enc) {
-						adaptiveValue := AdaptiveValue(tb.fields[j+i+1])
-						if adaptiveValue.IsOutOfBand() {
-							inline, err := adaptiveValue.convertToInline(ctx, tb.vs, nil)
-							if err != nil {
-								return nil, err
-							}
-							tb.PutRaw(j+i+1, inline)
-						}
-					}
+		// Sort candidates by savings descending (largest values first).
+		// Use stable sort to preserve column order for equal-sized values.
+		sort.SliceStable(candidates, func(a, b int) bool {
+			return candidates[a].savings > candidates[b].savings
+		})
+
+		// Convert to out-of-band in order of largest savings until we're under the target.
+		outOfBandSet := make(map[int]bool)
+		for _, c := range candidates {
+			adaptiveValue := AdaptiveValue(tb.fields[c.columnIndex])
+			if !adaptiveValue.IsOutOfBand() {
+				outOfBandValue, err := adaptiveValue.convertToOutOfBand(ctx, tb.vs, nil)
+				if err != nil {
+					return nil, err
 				}
+				tb.PutRaw(c.columnIndex, outOfBandValue)
+			}
+			outOfBandSet[c.columnIndex] = true
+			totalSize -= c.savings
+			if totalSize <= int64(tb.tupleLengthTarget) {
 				break
+			}
+		}
+
+		// Ensure any remaining adaptive columns that were not selected for out-of-band are inline.
+		for i, descType := range tb.Desc.Types {
+			if IsAdaptiveEncoding(descType.Enc) && !outOfBandSet[i] {
+				adaptiveValue := AdaptiveValue(tb.fields[i])
+				if adaptiveValue.IsOutOfBand() {
+					inline, err := adaptiveValue.convertToInline(ctx, tb.vs, nil)
+					if err != nil {
+						return nil, err
+					}
+					tb.PutRaw(i, inline)
+				}
 			}
 		}
 	}
@@ -312,7 +336,7 @@ func (tb *TupleBuilder) PutBit(i int, v uint64) {
 	tb.addSize(bit64Size)
 }
 
-func (tb *TupleBuilder) PutDecimal(i int, v decimal.Decimal) {
+func (tb *TupleBuilder) PutDecimal(i int, v *apd.Decimal) {
 	tb.Desc.ExpectEncoding(i, DecimalEnc)
 	sz := sizeOfDecimal(v)
 	tb.ensureCapacity(sz)
@@ -550,22 +574,50 @@ func (tb *TupleBuilder) PutAdaptiveStringFromInline(ctx context.Context, i int, 
 	return tb.PutAdaptiveFromInline(ctx, i, []byte(s))
 }
 
+func (tb *TupleBuilder) PutAdaptiveGeomFromInline(ctx context.Context, i int, v []byte) error {
+	tb.Desc.ExpectEncoding(i, GeomAdaptiveEnc)
+	return tb.PutAdaptiveFromInline(ctx, i, v)
+}
+
+func (tb *TupleBuilder) PutAdaptiveJsonFromInline(ctx context.Context, i int, v []byte) error {
+	tb.Desc.ExpectEncoding(i, JsonAdaptiveEnc)
+	return tb.PutAdaptiveFromInline(ctx, i, v)
+}
+
 func (tb *TupleBuilder) PutAdaptiveExtendedFromInline(ctx context.Context, i int, v []byte) error {
 	tb.Desc.ExpectEncoding(i, ExtendedAdaptiveEnc)
 	return tb.PutAdaptiveFromInline(ctx, i, v)
 }
 
-func (tb *TupleBuilder) PutAdaptiveFromInline(ctx context.Context, i int, v []byte) error {
+// ReplaceAdaptiveBytesFromInline is PutAdaptiveBytesFromInline for |newBytes|
+// replacing the out-of-band value at |oldHash|, which a PriorBytesWriter can
+// partially reuse.
+func (tb *TupleBuilder) ReplaceAdaptiveBytesFromInline(ctx context.Context, i int, oldHash hash.Hash, newBytes []byte) error {
+	tb.Desc.ExpectEncoding(i, BytesAdaptiveEnc)
+	return tb.putAdaptiveFromInline(ctx, i, newBytes, oldHash)
+}
 
-	inlineSize := ByteSize(len(v)) + 1 // include extra header byte
-	if int64(inlineSize) > tb.tupleLengthTarget {
+func (tb *TupleBuilder) PutAdaptiveFromInline(ctx context.Context, i int, v []byte) error {
+	return tb.putAdaptiveFromInline(ctx, i, v, hash.Hash{})
+}
+
+func (tb *TupleBuilder) putAdaptiveFromInline(ctx context.Context, i int, v []byte, prior hash.Hash) error {
+
+	inlineSize := int64(len(v) + 1) // include extra header byte
+	if inlineSize > int64(tb.tupleLengthTarget) {
 		// Inline value is too large. We must store it out-of-band.
 		tb.ensureCapacity(maxOutOfBandAdaptiveValueLength)
 		blobLength := uint64(len(v))
 		lengthSize, _ := makeVarInt(blobLength, tb.buf[tb.pos:])
 		outOfBandSize := lengthSize + hash.ByteLen
 
-		blobHash, err := tb.vs.WriteBytes(ctx, []byte(v))
+		var blobHash hash.Hash
+		var err error
+		if pw, ok := tb.vs.(PriorBytesWriter); ok && !prior.IsEmpty() {
+			blobHash, err = pw.WriteBytesReusing(ctx, v, prior)
+		} else {
+			blobHash, err = tb.vs.WriteBytes(ctx, []byte(v))
+		}
 		if err != nil {
 			return err
 		}
@@ -573,24 +625,25 @@ func (tb *TupleBuilder) PutAdaptiveFromInline(ctx context.Context, i int, v []by
 		field := tb.buf[tb.pos : tb.pos+int64(outOfBandSize)]
 		tb.fields[i] = field
 		tb.pos += int64(outOfBandSize)
-		tb.inlineSize += int64(inlineSize)
+		tb.inlineSize += inlineSize
 		tb.outOfBandSize += int64(outOfBandSize)
 		return nil
 	}
 
-	tb.ensureCapacity(inlineSize)
-	field := AdaptiveValue(tb.buf[tb.pos : tb.pos+int64(inlineSize)])
+	// inlineSize <= tb.tupleLengthTarget, so it must fit within a 16-bit ByteSize
+	tb.ensureCapacity(ByteSize(inlineSize))
+	field := AdaptiveValue(tb.buf[tb.pos : tb.pos+inlineSize])
 	tb.fields[i] = field
 	field[0] = 0 // Mark this as inline
 	copy(field[1:], v)
-	tb.pos += int64(inlineSize)
-	tb.inlineSize += int64(inlineSize)
+	tb.pos += inlineSize
+	tb.inlineSize += inlineSize
 	tb.outOfBandSize += field.outOfBandSize()
 	return nil
 }
 
 func (tb *TupleBuilder) PutAdaptiveValue(ctx context.Context, vs ValueStore, i int, v AdaptiveValue) error {
-	if v.getMessageLength() > tb.tupleLengthTarget {
+	if v.getMessageLength() > int64(tb.tupleLengthTarget) {
 		// The message won't fit inlined, so premptively store it out-of-band
 		byteArray, err := v.convertToByteArray(ctx, vs, nil)
 		if err != nil {
@@ -610,6 +663,16 @@ func (tb *TupleBuilder) PutAdaptiveValue(ctx context.Context, vs ValueStore, i i
 func (tb *TupleBuilder) PutAdaptiveExtendedFromOutline(i int, v *ExtendedValueWrapper) {
 	tb.Desc.ExpectEncoding(i, ExtendedAdaptiveEnc)
 	tb.PutAdaptiveFromOutline(i, v.outOfBandLength, v.Addr)
+}
+
+func (tb *TupleBuilder) PutAdaptiveGeomFromOutOfBand(i int, maxByteLength int64, addr hash.Hash) {
+	tb.Desc.ExpectEncoding(i, GeomAdaptiveEnc)
+	tb.PutAdaptiveFromOutline(i, maxByteLength, addr)
+}
+
+func (tb *TupleBuilder) PutAdaptiveJsonFromOutline(i int, v *JsonAdaptiveStorage) {
+	tb.Desc.ExpectEncoding(i, JsonAdaptiveEnc)
+	tb.PutAdaptiveFromOutline(i, v.MaxByteLength(), v.Addr())
 }
 
 func (tb *TupleBuilder) PutAdaptiveBytesFromOutline(i int, v *ByteArray) {

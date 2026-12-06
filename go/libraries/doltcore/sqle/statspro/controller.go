@@ -36,12 +36,11 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
-	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/earl"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
+	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/val"
@@ -67,10 +66,15 @@ func (k tableIndexesKey) String() string {
 
 type StatsController struct {
 	logger         *logrus.Logger
-	pro            *sqle.DoltDatabaseProvider
+	pro            dsess.DoltDatabaseProvider
 	bgThreads      *sql.BackgroundThreads
 	statsBackingDb filesys.Filesys
-	hdpEnv         *env.DoltEnv
+
+	// getUserHomeDir and dbLoadParams are captured from the DoltEnv at
+	// construction or InitDatabaseHook time. Once getUserHomeDir is set,
+	// neither field is overwritten.
+	getUserHomeDir env.HomeDirProvider
+	dbLoadParams   map[string]interface{}
 
 	dbFs map[string]filesys.Filesys
 
@@ -102,16 +106,28 @@ type StatsController struct {
 	// as last-writer wins
 	genCnt atomic.Uint64
 	gcCnt  int
+
+	// If non-nil, this will be closed when a new write comes in
+	// and it will be nil'd out. It will also be closed when
+	// addListener adds a new listener.
+	//
+	// In turn, when the worker thread reaches the end of its run
+	// and it sees that the stats it just computed are the same
+	// as the stats it started with, it can quiesce by selecting
+	// against the quiescedAwake channel which it installed at
+	// the beginning of that run.
+	quiescedAwake chan struct{}
 }
 
 type rootStats struct {
 	hash            uint64
 	hashes          map[tableIndexesKey]hash.Hash
 	stats           map[tableIndexesKey][]*stats.Statistic
-	DbCnt           int `json:"dbCnt"`
-	BucketWrites    int `json:"bucketWrites"`
-	TablesProcessed int `json:"tablesProcessed"`
-	TablesSkipped   int `json:"tablesSkipped"`
+	DbCnt           int       `json:"dbCnt"`
+	BucketWrites    int       `json:"bucketWrites"`
+	TablesProcessed int       `json:"tablesProcessed"`
+	TablesSkipped   int       `json:"tablesSkipped"`
+	LastUpdate      time.Time `json:"lastUpdate"`
 }
 
 func newRootStats() *rootStats {
@@ -131,18 +147,33 @@ const defaultGcInterval = 24 * time.Hour
 
 func NewStatsController(logger *logrus.Logger, bgThreads *sql.BackgroundThreads, dEnv *env.DoltEnv) *StatsController {
 	return &StatsController{
-		mu:          sync.Mutex{},
-		logger:      logger,
-		gcInterval:  defaultGcInterval,
-		rateLimiter: newSimpleRateLimiter(defaultJobInterval),
-		Stats:       newRootStats(),
-		dbFs:        make(map[string]filesys.Filesys),
-		closed:      make(chan struct{}),
-		kv:          NewMemStats(),
-		hdpEnv:      dEnv,
-		bgThreads:   bgThreads,
-		genCnt:      atomic.Uint64{},
+		mu:             sync.Mutex{},
+		logger:         logger,
+		gcInterval:     defaultGcInterval,
+		rateLimiter:    newSimpleRateLimiter(defaultJobInterval),
+		Stats:          newRootStats(),
+		dbFs:           make(map[string]filesys.Filesys),
+		closed:         make(chan struct{}),
+		kv:             NewMemStats(),
+		getUserHomeDir: dEnvHomeDir(dEnv),
+		dbLoadParams:   dEnvLoadParams(dEnv),
+		bgThreads:      bgThreads,
+		genCnt:         atomic.Uint64{},
 	}
+}
+
+func dEnvHomeDir(dEnv *env.DoltEnv) env.HomeDirProvider {
+	if dEnv == nil {
+		return nil
+	}
+	return dEnv.GetUserHomeDir
+}
+
+func dEnvLoadParams(dEnv *env.DoltEnv) map[string]interface{} {
+	if dEnv == nil || len(dEnv.DBLoadParams) == 0 {
+		return nil
+	}
+	return maps.Clone(dEnv.DBLoadParams)
 }
 
 func (sc *StatsController) SetBackgroundThreads(bgThreads *sql.BackgroundThreads) {
@@ -193,6 +224,10 @@ func (sc *StatsController) AddFs(ctx *sql.Context, db dsess.SqlDatabase, fs file
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
+	// Registering the new database wakes stats, just like an incoming write
+	// on an existing registered database.
+	sc.wakeStatsOnNewWriteLocked()
+
 	firstDb := len(sc.dbFs) == 0
 	sc.dbFs[db.AliasedName()] = fs
 	if rotateOk && firstDb {
@@ -236,6 +271,7 @@ func (sc *StatsController) Info(ctx context.Context) (dprocedures.StatsInfo, err
 		GenCnt:            int(sc.genCnt.Load()),
 		GcCnt:             sc.gcCnt,
 		Backing:           filepath.Base(backing),
+		LastUpdate:        sc.Stats.LastUpdate,
 	}, nil
 }
 
@@ -257,8 +293,8 @@ func (sc *StatsController) descError(d string, err error) {
 	sc.logger.Debug(b.String())
 }
 
-func (sc *StatsController) GetTableStats(ctx *sql.Context, db string, table sql.Table) ([]sql.Statistic, error) {
-	key, err := sc.statsKey(ctx, db, table.Name())
+func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table sql.Table) ([]sql.Statistic, error) {
+	key, err := sc.statsKey(ctx, sch, db, table.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -275,33 +311,16 @@ func (sc *StatsController) GetTableStats(ctx *sql.Context, db string, table sql.
 	return ret, nil
 }
 
+// AnalyzeTable implements sql.StatsProvider. |dbName| is the session's current database, not necessarily the database
+// of |table|, so the database and revision are taken from |table| itself.
 func (sc *StatsController) AnalyzeTable(ctx *sql.Context, table sql.Table, dbName string) (err error) {
-	dSess := dsess.DSessFromSess(ctx.Session)
-
-	var branch string
-	if strings.Contains(dbName, "/") {
-		parts := strings.Split(dbName, "/")
-		if len(parts) == 2 {
-			dbName = parts[0]
-			branch = parts[1]
-		}
+	dsTable, ok := table.(sql.DatabaseSchemaTable)
+	if !ok {
+		return fmt.Errorf("cannot analyze table %s: not a Dolt table", table.Name())
 	}
-	if branch == "" {
-		var err error
-		branch, err = dSess.GetBranch(ctx)
-		if err != nil {
-			return err
-		}
-
-		if branch == "" {
-			branch = env.DefaultInitBranch
-		}
-	}
-
-	db, err := sc.pro.Database(ctx, dbName)
-	sqlDb, err := sqle.RevisionDbForBranch(ctx, db.(dsess.SqlDatabase), branch, branch+"/"+dbName)
-	if err != nil {
-		return err
+	sqlDb, ok := dsTable.DatabaseSchema().(dsess.SqlDatabase)
+	if !ok {
+		return fmt.Errorf("cannot analyze table %s: not a Dolt table", table.Name())
 	}
 
 	newStats := newRootStats()
@@ -312,11 +331,13 @@ func (sc *StatsController) AnalyzeTable(ctx *sql.Context, table sql.Table, dbNam
 	}
 
 	sc.mu.Lock()
-	// Add/override with new stats
 	for k, v := range newStats.stats {
 		sc.Stats.stats[k] = v
 		sc.Stats.hashes[k] = newStats.hashes[k]
 	}
+	// Ensure the background worker does not overwrite these results if it
+	// started computing before this ANALYZE TABLE ran.
+	sc.genCnt.Add(1)
 	sc.mu.Unlock()
 
 	return err
@@ -329,7 +350,8 @@ func (sc *StatsController) SetStats(ctx *sql.Context, s sql.Statistic) error {
 	if !ok {
 		return fmt.Errorf("expected *stats.Statistics, found %T", s)
 	}
-	key, err := sc.statsKey(ctx, ss.Qualifier().Db(), ss.Qualifier().Table())
+	qual := ss.Qualifier()
+	key, err := sc.statsKey(ctx, qual.Schema(), qual.Db(), qual.Table())
 	if err != nil {
 		return err
 	}
@@ -349,7 +371,7 @@ func (sc *StatsController) SetStats(ctx *sql.Context, s sql.Statistic) error {
 func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, cols []string) (sql.Statistic, bool) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	key, err := sc.statsKey(ctx, qual.Database, qual.Table())
+	key, err := sc.statsKey(ctx, qual.Schema(), qual.Db(), qual.Table())
 	if err != nil {
 		return nil, false
 	}
@@ -377,7 +399,7 @@ func (sc *StatsController) GetTableDoltStats(ctx *sql.Context, branch, db, schem
 }
 
 func (sc *StatsController) DropStats(ctx *sql.Context, qual sql.StatQualifier, cols []string) error {
-	key, err := sc.statsKey(ctx, qual.Database, qual.Table())
+	key, err := sc.statsKey(ctx, qual.Schema(), qual.Db(), qual.Table())
 	if err != nil {
 		return err
 	}
@@ -387,7 +409,7 @@ func (sc *StatsController) DropStats(ctx *sql.Context, qual sql.StatQualifier, c
 	return nil
 }
 
-func (sc *StatsController) DropDbStats(ctx *sql.Context, dbName string, flush bool) error {
+func (sc *StatsController) DropDbStats(ctx *sql.Context, sch, dbName string, flush bool) error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
@@ -406,7 +428,7 @@ func (sc *StatsController) DropDbStats(ctx *sql.Context, dbName string, flush bo
 	}
 
 	var deleteKeys []tableIndexesKey
-	for k, _ := range sc.Stats.stats {
+	for k := range sc.Stats.stats {
 		if strings.EqualFold(dbName, k.db) {
 			deleteKeys = append(deleteKeys, k)
 		}
@@ -417,22 +439,30 @@ func (sc *StatsController) DropDbStats(ctx *sql.Context, dbName string, flush bo
 	return nil
 }
 
-func (sc *StatsController) statsKey(ctx *sql.Context, dbName, table string) (tableIndexesKey, error) {
-	dSess := dsess.DSessFromSess(ctx.Session)
-	branch, err := dSess.GetBranch(ctx)
-	if err != nil {
-		return tableIndexesKey{}, err
+func (sc *StatsController) statsKey(ctx *sql.Context, schema, dbName, table string) (tableIndexesKey, error) {
+	// Collection keys statistics by base database name and branch separately.
+	// An explicit revision takes precedence over the session's current branch.
+	dbName, branch := doltdb.SplitRevisionDbName(dbName)
+	if branch == "" {
+		dSess := dsess.DSessFromSess(ctx.Session)
+		var err error
+		branch, err = dSess.GetBranch(ctx)
+		if err != nil {
+			return tableIndexesKey{}, err
+		}
 	}
+
 	key := tableIndexesKey{
 		db:     strings.ToLower(dbName),
 		branch: strings.ToLower(branch),
 		table:  strings.ToLower(table),
+		schema: strings.ToLower(schema),
 	}
 	return key, nil
 }
 
-func (sc *StatsController) RowCount(ctx *sql.Context, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, dbName, table.Name())
+func (sc *StatsController) RowCount(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
+	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
@@ -446,8 +476,8 @@ func (sc *StatsController) RowCount(ctx *sql.Context, dbName string, table sql.T
 	return 0, nil
 }
 
-func (sc *StatsController) DataLength(ctx *sql.Context, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, dbName, table.Name())
+func (sc *StatsController) DataLength(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
+	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
@@ -487,16 +517,16 @@ func (sc *StatsController) rotateStorage(ctx context.Context) error {
 	return sc.lockedRotateStorage(sqlCtx)
 }
 
+// lockedRotateStorage closes the current prolly stats DoltDB, removes its on-disk
+// stats directory, and picks a new database from dbFs to host the stats backing
+// store. The stats controller owns the lifecycle of these DoltDB instances (they
+// always bypass the singleton cache), so it is safe to close and rm unconditionally.
 func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 	if sc.memOnly {
 		return nil
 	}
-	if sc.statsBackingDb != nil {
-		if err := sc.rm(sc.statsBackingDb); err != nil {
-			return err
-		}
-	}
 
+	sc.kv.Close()
 	var mem *memStats
 	switch kv := sc.kv.(type) {
 	case *prollyStats:
@@ -506,9 +536,16 @@ func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 	default:
 		mem = NewMemStats()
 	}
+	// Serve stats from memory until the new store opens, so a failed rotation doesn't leave the closed store in use.
+	sc.kv = mem
+
+	if sc.statsBackingDb != nil {
+		if err := sc.rm(sc.statsBackingDb); err != nil {
+			return err
+		}
+	}
 
 	if len(sc.dbFs) == 0 {
-		sc.kv = mem
 		sc.statsBackingDb = nil
 		return nil
 	}
@@ -543,15 +580,6 @@ func (sc *StatsController) rm(fs filesys.Filesys) error {
 		return err
 	}
 
-	dropDbLoc, err := statsFs.Abs("")
-	if err != nil {
-		return err
-	}
-
-	if err = dbfactory.DeleteFromSingletonCache(filepath.ToSlash(dropDbLoc+"/.dolt/noms"), true); err != nil {
-		// Swallow this error for now. This only comes from closing the database, and closing is not always successful.
-	}
-
 	if ok, _ := statsFs.Exists(""); ok {
 		if err := statsFs.Delete("", true); err != nil {
 			return err
@@ -562,11 +590,9 @@ func (sc *StatsController) rm(fs filesys.Filesys) error {
 }
 
 func (sc *StatsController) initStorage(ctx context.Context, fs filesys.Filesys) (*prollyStats, error) {
-	if sc.hdpEnv == nil {
+	if sc.getUserHomeDir == nil {
 		return nil, fmt.Errorf("cannot initialize *prollKv, missing homeDirProvider")
 	}
-	params := make(map[string]interface{})
-	params[dbfactory.GRPCDialProviderParam] = env.NewGRPCDialProviderFromDoltEnv(sc.hdpEnv)
 
 	var urlPath string
 	u, err := earl.Parse(sc.pro.DbFactoryUrl())
@@ -581,6 +607,16 @@ func (sc *StatsController) initStorage(ctx context.Context, fs filesys.Filesys) 
 		return nil, err
 	}
 
+	// Build DB load params for the stats DoltDB. Always bypass the singleton cache:
+	// the stats controller owns the lifecycle of its DoltDB instances directly.
+	var dbLoadParams map[string]interface{}
+	if len(sc.dbLoadParams) > 0 {
+		dbLoadParams = maps.Clone(sc.dbLoadParams)
+	} else {
+		dbLoadParams = make(map[string]interface{})
+	}
+	dbLoadParams[dbfactory.DisableSingletonCacheParam] = struct{}{}
+
 	var dEnv *env.DoltEnv
 	exists, isDir := statsFs.Exists("")
 	if !exists {
@@ -590,43 +626,74 @@ func (sc *StatsController) initStorage(ctx context.Context, fs filesys.Filesys) 
 		}
 
 		// Use LoadWithoutDB so DB load params can be applied before any DB is opened.
-		dEnv = env.LoadWithoutDB(ctx, sc.hdpEnv.GetUserHomeDir, statsFs, urlPath, doltversion.Version)
-		if sc.hdpEnv != nil && len(sc.hdpEnv.DBLoadParams) > 0 {
-			dEnv.DBLoadParams = maps.Clone(sc.hdpEnv.DBLoadParams)
-		}
-		err = dEnv.InitRepo(ctx, types.Format_Default, "stats", "stats@stats.com", env.DefaultInitBranch)
+		dEnv = env.LoadWithoutDB(ctx, sc.getUserHomeDir, statsFs, urlPath, doltversion.Version)
+		dEnv.DBLoadParams = dbLoadParams
+		err = dEnv.InitRepo(ctx, types.Format_DOLT, "stats", "stats@stats.com", env.DefaultInitBranch)
 		if err != nil {
 			return nil, err
 		}
 	} else if !isDir {
 		return nil, fmt.Errorf("file exists where the dolt stats directory should be")
 	} else {
-		dEnv = env.LoadWithoutDB(ctx, sc.hdpEnv.GetUserHomeDir, statsFs, "", doltversion.Version)
-		if sc.hdpEnv != nil && len(sc.hdpEnv.DBLoadParams) > 0 {
-			dEnv.DBLoadParams = maps.Clone(sc.hdpEnv.DBLoadParams)
+		dEnv = env.LoadWithoutDB(ctx, sc.getUserHomeDir, statsFs, urlPath, doltversion.Version)
+		dEnv.DBLoadParams = dbLoadParams
+		env.LoadDoltDB(ctx, dEnv)
+		if dEnv.DBLoadError != nil {
+			return nil, dEnv.DBLoadError
 		}
 	}
 
-	if err := dEnv.LoadDoltDBWithParams(ctx, types.Format_Default, urlPath, statsFs, params); err != nil {
-		return nil, err
-	}
-
-	statsDb, err := sqle.NewDatabase(ctx, "stats", dEnv.DbData(ctx), editor.Options{})
-	if err != nil {
-		return nil, err
-	}
-	m, err := dEnv.DbData(ctx).Ddb.GetStatistics(ctx)
+	statsDdb := dEnv.DbData(ctx).Ddb
+	m, err := statsDdb.GetStatistics(ctx)
 	if err == nil {
 		// use preexisting map
 		kd, vd := m.Descriptors()
 		return &prollyStats{
-			mu:     sync.Mutex{},
-			destDb: statsDb,
-			kb:     val.NewTupleBuilder(kd, m.NodeStore()),
-			vb:     val.NewTupleBuilder(vd, m.NodeStore()),
-			m:      m.Mutate(),
-			mem:    NewMemStats(),
+			mu:  sync.Mutex{},
+			ddb: statsDdb,
+			kb:  val.NewTupleBuilder(kd, m.NodeStore()),
+			vb:  val.NewTupleBuilder(vd, m.NodeStore()),
+			m:   m.Mutate(),
+			mem: NewMemStats(),
 		}, nil
 	}
-	return NewProllyStats(ctx, statsDb)
+	return NewProllyStats(ctx, statsDdb)
+}
+
+// A hook to go on all DoltDBs stats watches. It just triggers
+// StatsController.quiescedAwake on any incoming write to the database
+// to ensure that the worker thread wakes up and processes stats after
+// that write.
+func (sc *StatsController) commithook() commithook {
+	return commithook{sc}
+}
+
+type commithook struct {
+	sc *StatsController
+}
+
+func (h commithook) Execute(ctx context.Context, ds datas.Dataset, db *doltdb.DoltDB) (func(context.Context) error, error) {
+	h.sc.wakeStatsOnNewWrite()
+	return nil, nil
+}
+
+func (h commithook) ExecuteForWorkingSets() bool {
+	return true
+}
+
+func (h commithook) ExecuteForReplicaWrite() bool {
+	return true
+}
+
+func (sc *StatsController) wakeStatsOnNewWrite() {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.wakeStatsOnNewWriteLocked()
+}
+
+func (sc *StatsController) wakeStatsOnNewWriteLocked() {
+	if sc.quiescedAwake != nil {
+		close(sc.quiescedAwake)
+		sc.quiescedAwake = nil
+	}
 }
