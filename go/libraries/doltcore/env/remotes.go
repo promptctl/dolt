@@ -123,7 +123,7 @@ func (r *Remote) DBFactoryParams(dialer dbfactory.GRPCDialProvider) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(strings.ToLower(u.Scheme), "git+") {
+	if dbfactory.IsGitRemoteScheme(u.Scheme) {
 		params[dbfactory.GitRemoteNameParam] = r.Name
 		if err := addGitRemoteHistoryConfig(params, dialer); err != nil {
 			return nil, err

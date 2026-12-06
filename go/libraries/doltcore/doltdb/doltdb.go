@@ -1063,8 +1063,9 @@ func (ddb *DoltDB) SetHeadToCommit(ctx context.Context, ref ref.DoltRef, cm *Com
 }
 
 // SetHeadAndWorkingSetToCommit sets the given ref to the given commit, and ensures that working is in sync
-// with the head. Used for 'force' pushes.
-func (ddb *DoltDB) SetHeadAndWorkingSetToCommit(ctx context.Context, rf ref.DoltRef, cm *Commit) error {
+// with the head, when every one of |preconds| holds. Used for 'force' pushes; a leased force push
+// (--force-with-lease) passes datas.HeadIsAt and is refused with datas.ErrStaleInfo when the ref has moved.
+func (ddb *DoltDB) SetHeadAndWorkingSetToCommit(ctx context.Context, rf ref.DoltRef, cm *Commit, preconds ...datas.Precondition) error {
 	addr, err := cm.HashOf()
 	if err != nil {
 		return err
@@ -1080,32 +1081,9 @@ func (ddb *DoltDB) SetHeadAndWorkingSetToCommit(ctx context.Context, rf ref.Dolt
 		return err
 	}
 
-	_, err = ddb.db.SetHead(ctx, ds, addr, wsRef.String())
-	return err
-}
-
-// SetHeadAndWorkingSetToCommitIfAt is SetHeadAndWorkingSetToCommit made
-// only while rf still names |expected|, and refused with datas.ErrStaleInfo
-// otherwise. Used for leased force pushes (--force-with-lease).
-func (ddb *DoltDB) SetHeadAndWorkingSetToCommitIfAt(ctx context.Context, rf ref.DoltRef, expected hash.Hash, cm *Commit) error {
-	addr, err := cm.HashOf()
-	if err != nil {
-		return err
-	}
-
-	wsRef, err := ref.WorkingSetRefForHead(rf)
-	if err != nil {
-		return err
-	}
-
-	ds, err := ddb.db.GetDataset(ctx, rf.String())
-	if err != nil {
-		return err
-	}
-
-	// [LAW:single-enforcer] the lease is a precondition on SetHead, the one head move, so a
+	// [LAW:single-enforcer] a lease is a precondition on SetHead, the one head move, so a
 	// leased push runs the commit hooks a forced push runs.
-	_, err = ddb.db.SetHead(ctx, ds, addr, wsRef.String(), datas.HeadIsAt(expected, addr))
+	_, err = ddb.db.SetHead(ctx, ds, addr, wsRef.String(), preconds...)
 	return err
 }
 

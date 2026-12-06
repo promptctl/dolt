@@ -184,18 +184,56 @@ func cacheGitRemote(key string, cs *nbs.NomsBlockStore) *gitRemoteHold {
 // releaseGitRemote gives up one hold on |s|. The release that leaves |s| with none, while |s| is still the
 // cached store for its key, forgets it, tears it down and closes it. A store CloseGitRemotesUnderRoot
 // already closed is no longer cached, so releasing its holds closes nothing twice.
+//
+// The teardown runs holding the cache repository's init.lock, the lock every build of a store over that
+// repository takes, so no new store fetches into the repository while the teardown's gc prunes it. An open
+// that takes a hold while the release waits for the lock keeps the store: the release finds it held again
+// and leaves it.
 func releaseGitRemote(ctx context.Context, s *gitRemoteStore) error {
-	gitRemoteCacheMu.Lock()
-	s.holds--
-	last := s.holds == 0 && gitRemoteCache[s.key] == s
-	if last {
-		delete(gitRemoteCache, s.key)
-	}
-	gitRemoteCacheMu.Unlock()
-	if !last {
+	if !s.release() {
 		return nil
 	}
-	return errors.Join(s.nbs.Teardown(ctx), s.nbs.Close())
+	// [LAW:single-enforcer] init.lock orders a store's teardown against every build over its repository.
+	return withInitLock(filepath.Dir(s.key), func() error {
+		if !s.forgetIfUnheld() {
+			return nil
+		}
+		return errors.Join(s.nbs.Teardown(ctx), s.nbs.Close())
+	})
+}
+
+// release gives up one hold on |s| and reports whether it left |s| unheld while still cached.
+func (s *gitRemoteStore) release() bool {
+	gitRemoteCacheMu.Lock()
+	defer gitRemoteCacheMu.Unlock()
+	s.holds--
+	return s.holds == 0 && gitRemoteCache[s.key] == s
+}
+
+// forgetIfUnheld removes |s| from the cache if it is still cached and has no holds, and reports whether it did.
+func (s *gitRemoteStore) forgetIfUnheld() bool {
+	gitRemoteCacheMu.Lock()
+	defer gitRemoteCacheMu.Unlock()
+	if s.holds != 0 || gitRemoteCache[s.key] != s {
+		return false
+	}
+	delete(gitRemoteCache, s.key)
+	return true
+}
+
+// withInitLock runs |f| holding <hashDir>/init.lock, which serializes building, and tearing down, the store
+// over the cache repository in |hashDir|, across goroutines and processes.
+func withInitLock(hashDir string, f func() error) (err error) {
+	lock, err := filelocks.New(filepath.Join(hashDir, "init.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := lock.Lock(); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Unlock()) }()
+	return f()
 }
 
 // CloseGitRemotesUnderRoot closes and forgets every cached git remote store whose cache repository lives
@@ -211,16 +249,15 @@ func CloseGitRemotesUnderRoot(root string) error {
 	if strings.TrimSpace(root) == "" {
 		return nil
 	}
-	abs, err := filepath.Abs(root)
+	underRoot, err := GitRemoteCachesUnderRoot(root)
 	if err != nil {
 		return err
 	}
-	prefix := filepath.Join(abs, DoltDir, GitRemoteCacheDirName) + string(filepath.Separator)
 
 	var closing []*gitRemoteStore
 	gitRemoteCacheMu.Lock()
 	for cacheRepo, s := range gitRemoteCache {
-		if strings.HasPrefix(cacheRepo, prefix) {
+		if underRoot(cacheRepo) {
 			closing = append(closing, s)
 			delete(gitRemoteCache, cacheRepo)
 		}
@@ -232,6 +269,18 @@ func CloseGitRemotesUnderRoot(root string) error {
 		errs = append(errs, s.nbs.Close())
 	}
 	return errors.Join(errs...)
+}
+
+// GitRemoteCachesUnderRoot returns the predicate that says whether a cache repository (a key
+// GitRemoteCacheKey returns) lives under |root|, the directory that holds a database's `.dolt` directory:
+// that is, whether removing |root| removes the cache repository with it.
+func GitRemoteCachesUnderRoot(root string) (func(cacheRepo string) bool, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	prefix := filepath.Join(abs, DoltDir, GitRemoteCacheDirName) + string(filepath.Separator)
+	return func(cacheRepo string) bool { return strings.HasPrefix(cacheRepo, prefix) }, nil
 }
 
 // databaseOver returns the database that reads and writes through |h|.
@@ -281,47 +330,58 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 	}
 	afterGitRemoteCacheMiss()
 
-	remoteName := resolveGitRemoteName(params)
-
-	// Serialize cache repo setup across goroutines and processes.
 	hashDir := filepath.Dir(cacheRepo)
 	if err := os.MkdirAll(hashDir, 0o755); err != nil {
 		return nil, nil, nil, err
 	}
-	initLock, err := filelocks.New(filepath.Join(hashDir, "init.lock"))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer initLock.Close()
-	if err := initLock.Lock(); err != nil {
-		return nil, nil, nil, err
-	}
-	defer func() {
-		if unlockErr := initLock.Unlock(); unlockErr != nil {
-			panic(fmt.Sprintf("failed to unlock %s: %v", filepath.Join(hashDir, "init.lock"), unlockErr))
+	var h *gitRemoteHold
+	built := false
+	// [LAW:single-enforcer] init.lock serializes every build of a store over this cache repository, and every
+	// teardown of one, across goroutines and processes. An open that waited here finds the store the open
+	// ahead of it built, so no store is ever built for a key that already has one. The locked section only
+	// looks the store up or builds it: a rebase of a cached store fetches, and runs after the lock is released.
+	err = withInitLock(hashDir, func() error {
+		if cached, ok := acquireCachedGitRemote(cacheRepo); ok {
+			h = cached
+			return nil
 		}
-	}()
-	// [LAW:single-enforcer] init.lock serializes every open of this cache repository, across goroutines
-	// and processes, until the store it builds is cached. An open that waited here finds the store the open
-	// ahead of it built, so no store is ever built for a key that already has one.
-	if h, ok := acquireCachedGitRemote(cacheRepo); ok {
-		return rebasedDatabaseOver(ctx, h)
+		cs, err := buildGitRemoteStore(ctx, nbf, cacheRepo, remoteURL, ref, resolveGitRemoteName(params), bsOpts)
+		if err != nil {
+			return err
+		}
+		h, built = cacheGitRemote(cacheRepo, cs), true
+		return nil
+	})
+	if err != nil {
+		if h != nil {
+			err = errors.Join(err, h.Close())
+		}
+		return nil, nil, nil, err
 	}
+	if built {
+		db, vrw, ns := databaseOver(h)
+		return db, vrw, ns, nil
+	}
+	return rebasedDatabaseOver(ctx, h)
+}
 
+// buildGitRemoteStore sets up the cache repository |cacheRepo| for |remoteURL| and builds a store over it.
+// The caller holds the repository's init.lock.
+func buildGitRemoteStore(ctx context.Context, nbf *types.NomsBinFormat, cacheRepo string, remoteURL *url.URL, ref, remoteName string, bsOpts blobstore.GitBlobstoreOptions) (*nbs.NomsBlockStore, error) {
 	gitURL := gitRemoteURLString(remoteURL)
 	initFlags, err := remoteInitFlags(ctx, cacheRepo, gitURL)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	// The cache repo must use the remote's object format. Git refuses to push
 	// between repositories with different hash algorithms.
 	if err := ensureBareRepo(ctx, cacheRepo, initFlags...); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	// Ensure the configured git remote exists and points to the underlying git remote URL.
 	if err := ensureGitRemoteURL(ctx, cacheRepo, remoteName, gitURL); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	q := nbs.NewUnlimitedMemQuotaProvider()
@@ -332,19 +392,17 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 	// Remove the spools of processes which died holding them before making this one's, so a
 	// process that is killed does not leave them for good. A failure only leaves them for the
 	// next process to try.
-	spoolParent := filepath.Join(filepath.Dir(hashDir), GitRemoteSpoolDirName)
+	spoolParent := filepath.Join(filepath.Dir(filepath.Dir(cacheRepo)), GitRemoteSpoolDirName)
 	_ = tempfiles.CleanDir(spoolParent)
 	bsOpts.SpoolDir, err = tempfiles.NewLockedDir(spoolParent)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	nbsCS, err := nbs.NewGitStore(ctx, nbf.VersionString(), cacheRepo, ref, bsOpts, memlimit.MemtableSize(), q)
 	if err != nil {
-		return nil, nil, nil, errors.Join(err, bsOpts.SpoolDir.Close())
+		return nil, errors.Join(err, bsOpts.SpoolDir.Close())
 	}
-
-	db, vrw, ns := databaseOver(cacheGitRemote(cacheRepo, nbsCS))
-	return db, vrw, ns, nil
+	return nbsCS, nil
 }
 
 // Environment overrides repository/global configuration supplied by the caller.
@@ -425,12 +483,18 @@ func remoteInitFlags(ctx context.Context, gitDir string, remoteURL string) ([]st
 	return nil, nil
 }
 
+// IsGitRemoteScheme reports whether a remote URL with |scheme| is git-backed: a git+ scheme, which the git
+// remote factory opens.
+func IsGitRemoteScheme(scheme string) bool {
+	return strings.HasPrefix(strings.ToLower(scheme), "git+")
+}
+
 func parseGitRemoteFactoryURL(urlObj *url.URL, params map[string]interface{}) (remoteURL *url.URL, ref string, err error) {
 	if urlObj == nil {
 		return nil, "", fmt.Errorf("nil url")
 	}
 	scheme := strings.ToLower(urlObj.Scheme)
-	if !strings.HasPrefix(scheme, "git+") {
+	if !IsGitRemoteScheme(scheme) {
 		return nil, "", fmt.Errorf("%w: expected git+ scheme, got %q", ErrNotGitRemote, urlObj.Scheme)
 	}
 	underlyingScheme := strings.TrimPrefix(scheme, "git+")

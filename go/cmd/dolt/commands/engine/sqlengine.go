@@ -579,8 +579,7 @@ func (se *SqlEngine) Close() error {
 		se.branchActivityTracker.Close()
 	}
 	if se.provider != nil {
-		err = errors.Join(err, se.provider.Teardown(context.Background()))
-		se.provider.Close()
+		err = errors.Join(err, se.provider.Teardown(context.Background()), se.provider.Close())
 	}
 	if se.ownedMrEnv != nil {
 		err = errors.Join(err, se.ownedMrEnv.Close(context.Background()))

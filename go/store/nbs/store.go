@@ -779,11 +779,15 @@ func NewGitStore(ctx context.Context, nbfVerStr string, gitDir string, ref strin
 // abandonGitBlobstore returns |err|, the failure of building a store over |bs|, with what tearing |bs| down
 // and closing it failed on: the store that would have owned |bs| never existed, so nothing else will.
 // A nil |err| leaves |bs| to the store.
+//
+// The teardown runs on |ctx|'s values but not its cancellation: the build has usually failed because |ctx|
+// ended, and a teardown on an ended context would run no git, leaving the refs the build's fetch wrote.
 func abandonGitBlobstore(ctx context.Context, bs *blobstore.GitBlobstore, err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.Join(err, bs.Teardown(ctx), bs.Close())
+	// [LAW:no-ambient-temporal-coupling] cleanup does not depend on the context whose end caused it.
+	return errors.Join(err, bs.Teardown(context.WithoutCancel(ctx)), bs.Close())
 }
 
 // NewNoConjoinGitStore returns an nbs implementation backed by a GitBlobstore, but disables conjoin.

@@ -220,10 +220,10 @@ func heldOutput(held bool, bound time.Duration) error {
 // cancelledRun is the run its context ended, or nil when the context did not
 // end it. A run whose context is done did not finish when the kill ended
 // git's process tree, when its output was cut outputBound after the context
-// was done, or when git exited non-zero. The last is a git the interrupt
-// reached before the kill did: Ctrl-C signals the terminal's foreground
-// process group, git included, so git can die of SIGINT with nothing left for
-// the kill to end. Wait reports a Cancel failure only for a process that
+// was done, or when git exited non-zero. The last is a git that ended on its
+// own as its context did, before the kill reached it (git runs in a session of
+// its own, so a terminal's Ctrl-C reaches the caller, never git directly); the
+// caller still reads it as the cancel's run. Wait reports a Cancel failure only for a process that
 // exited cleanly, and a cancelled git died of the kill, so the *Cancelled
 // carries the kill's record. [LAW:no-silent-failure]
 func cancelledRun(cause, exit error, kill proctree.Kill, cut bool) *Cancelled {

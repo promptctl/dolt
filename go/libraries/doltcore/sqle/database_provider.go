@@ -358,7 +358,9 @@ func (p *DoltDatabaseProvider) FileSystem() filesys.Filesys {
 	return p.fs
 }
 
-func (p *DoltDatabaseProvider) Close() {
+// Close closes the provider's databases and returns what closing them failed on: closing a database can
+// release the last hold on a git remote, which tears the remote's store down.
+func (p *DoltDatabaseProvider) Close() error {
 	p.rlockAwaitingEmptyDeletingDatabases()
 	closeDoltDBs := p.dbLoadParams != nil
 	if closeDoltDBs {
@@ -384,10 +386,12 @@ func (p *DoltDatabaseProvider) Close() {
 	clear(p.createdDBs)
 	p.mu.Unlock()
 
+	// [LAW:no-silent-failure] a failed close can be a failed teardown of a git remote's store.
+	var errs []error
 	seen := make(map[*doltdb.DoltDB]struct{})
 	for _, ddb := range created {
 		seen[ddb] = struct{}{}
-		_ = ddb.Close()
+		errs = append(errs, ddb.Close())
 	}
 
 	// In embedded / nocache mode, the underlying DoltDBs are not tracked by the singleton cache, so
@@ -405,11 +409,11 @@ func (p *DoltDatabaseProvider) Close() {
 					continue
 				}
 				seen[ddb] = struct{}{}
-				_ = ddb.Close()
+				errs = append(errs, ddb.Close())
 			}
 		}
 	}
-
+	return errors.Join(errs...)
 }
 
 // Teardown releases the holds this provider keeps on git remotes and returns what releasing them failed
@@ -423,6 +427,30 @@ func (p *DoltDatabaseProvider) Teardown(ctx context.Context) error {
 
 	var errs []error
 	for _, ddb := range held {
+		errs = append(errs, ddb.Teardown(ctx))
+	}
+	return errors.Join(errs...)
+}
+
+// releaseGitRemotesUnderRoot releases the provider's holds on the git remotes whose cache repositories live
+// under |root|, and returns what releasing them failed on.
+func (p *DoltDatabaseProvider) releaseGitRemotesUnderRoot(ctx context.Context, root string) error {
+	underRoot, err := dbfactory.GitRemoteCachesUnderRoot(root)
+	if err != nil {
+		return err
+	}
+	p.gitRemotesMu.Lock()
+	var released []*doltdb.DoltDB
+	for key, ddb := range p.gitRemotes {
+		if underRoot(key) {
+			released = append(released, ddb)
+			delete(p.gitRemotes, key)
+		}
+	}
+	p.gitRemotesMu.Unlock()
+
+	var errs []error
+	for _, ddb := range released {
 		errs = append(errs, ddb.Teardown(ctx))
 	}
 	return errors.Join(errs...)
@@ -687,22 +715,22 @@ func (p *DoltDatabaseProvider) getRemoteDB(ctx context.Context, format *types.No
 		}
 	}
 
-	isGit := strings.HasPrefix(strings.ToLower(r.Url), "git+")
-	var key string
-
-	if isGit {
-		params, err := r.DBFactoryParams(dialer)
-		if err != nil {
-			return nil, err
-		}
-		u, err := earl.Parse(r.Url)
-		if err != nil {
-			return nil, err
-		}
-		key, err = dbfactory.GitRemoteCacheKey(u, params)
-		if err != nil {
-			return nil, err
-		}
+	params, err := r.DBFactoryParams(dialer)
+	if err != nil {
+		return nil, err
+	}
+	u, err := earl.Parse(r.Url)
+	if err != nil {
+		return nil, err
+	}
+	// [LAW:single-enforcer] the git remote factory decides whether |r| is git-backed; a remote that is not
+	// has no store to hold, and is opened uncached.
+	key, err := dbfactory.GitRemoteCacheKey(u, params)
+	switch {
+	case errors.Is(err, dbfactory.ErrNotGitRemote):
+	case err != nil:
+		return nil, err
+	default:
 		if err := p.holdGitRemote(ctx, key, r, format, dialer); err != nil {
 			return nil, err
 		}
@@ -1320,9 +1348,13 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	db.Close()
 	for _, ddb := range db.DoltDatabases() {
 		if ddb != nil {
-			_ = ddb.Close()
+			retErr = errors.Join(retErr, ddb.Close())
 		}
 	}
+	// The git remotes whose cache repositories live under the dropped database move with it: the provider's
+	// holds on them are released, and whatever else in the process still has them open is closed, so the
+	// next open of such a remote builds a store over its new cache repository.
+	retErr = errors.Join(retErr, p.releaseGitRemotesUnderRoot(ctx, dropDbLoc), dbfactory.CloseGitRemotesUnderRoot(dropDbLoc))
 
 	// If this database is re-created, we don't want to return any cached results.
 	err = dbfactory.DeleteFromSingletonCache(filepath.ToSlash(dropDbLoc+"/.dolt/noms"), true)

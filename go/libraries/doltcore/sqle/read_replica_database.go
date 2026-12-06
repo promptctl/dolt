@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package sqle
 
 import (
@@ -23,6 +29,7 @@ import (
 	"sync"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/sirupsen/logrus"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -107,11 +114,15 @@ func (rrd ReadReplicaDatabase) InitialDBState(ctx *sql.Context) (dsess.InitialDb
 	return initialDBState(ctx, rrd, rrd.name.Revision)
 }
 
-// Close closes the remote this replica pulls from, which it owns.
+// Close closes the remote this replica pulls from, which it owns. Closing it can release the last hold on a
+// git remote and tear its store down; Close has no error to return, so a failure goes to the warning log
+// replication failures go to.
 func (rrd ReadReplicaDatabase) Close() {
 	rrd.Database.Close()
 	if rrd.srcDB != nil {
-		_ = rrd.srcDB.Close()
+		if err := rrd.srcDB.Close(); err != nil {
+			logrus.Warnf("closing read replica remote %s for database %s: %v", rrd.remote.Name, rrd.Name(), err)
+		}
 	}
 }
 

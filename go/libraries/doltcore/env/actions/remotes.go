@@ -146,14 +146,14 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 	}
 
 	switch {
-	case mode.Lease != nil:
-		err = destDB.SetHeadAndWorkingSetToCommitIfAt(ctx, destRef, *mode.Lease, commit)
-		if err != nil {
-			return nil, err
+	case mode.Lease != nil || mode.Force:
+		// [LAW:dataflow-not-control-flow] a leased push is a forced push carrying one
+		// precondition; the lease is data on the one head move, not a second path.
+		var preconds []datas.Precondition
+		if mode.Lease != nil {
+			preconds = append(preconds, datas.HeadIsAt(*mode.Lease, h))
 		}
-		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
-	case mode.Force:
-		err = destDB.SetHeadAndWorkingSetToCommit(ctx, destRef, commit)
+		err = destDB.SetHeadAndWorkingSetToCommit(ctx, destRef, commit, preconds...)
 		if err != nil {
 			return nil, err
 		}

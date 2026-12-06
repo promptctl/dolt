@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/dolt version. What changed, why, and what would
+// let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package commands
 
 import (
@@ -109,7 +115,7 @@ func (cmd CloneCmd) Exec(ctx context.Context, commandStr string, args []string, 
 	return 0
 }
 
-func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEnv) errhand.VerboseError {
+func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEnv) (verr errhand.VerboseError) {
 	remoteName := apr.GetValueOrDefault(cli.RemoteParam, "origin")
 	branch := apr.GetValueOrDefault(cli.BranchParam, "")
 	singleBranch := apr.Contains(cli.SingleBranchFlag)
@@ -152,7 +158,13 @@ func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEn
 	if verr != nil {
 		return verr
 	}
-	defer srcDB.Close()
+	// [LAW:no-silent-failure] the clone's hold is the only one on a git remote's store, so closing it tears
+	// the store down; a failed teardown fails the clone.
+	defer func() {
+		if closeErr := srcDB.Close(); closeErr != nil {
+			verr = errhand.VerboseErrorFromError(errors.Join(verr, closeErr))
+		}
+	}()
 
 	// Create a new Dolt env for the clone
 	clonedEnv, err := actions.EnvForCloneOf(ctx, srcDB, r, dir, dEnv.FS, dEnv.Version, env.GetCurrentUserHomeDir)
