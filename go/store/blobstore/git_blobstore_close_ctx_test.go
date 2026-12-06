@@ -27,12 +27,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/utils/gitcmd"
+	git "github.com/dolthub/dolt/go/store/blobstore/internal/git"
 )
 
 // Close's git runs on its opener's values without its opener's cancellation:
@@ -162,4 +164,24 @@ func TestGitBlobstore_Close_ReportsAGCMarkerItCouldNotWrite(t *testing.T) {
 	require.Len(t, observed, 1)
 	require.Equal(t, localRepo.GitDir, observed[0].Mirror)
 	require.ErrorContains(t, observed[0].Err, "set gc marker")
+}
+
+// The gc a Close runs leaves the objects a write in flight has hashed but not
+// yet committed, which no ref reaches yet: the write may belong to another
+// instance or process on the same cache repository.
+func TestGitBlobstore_Close_GCKeepsObjectsAWriteInFlightHashed(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	_, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
+	inFlight, err := git.NewGitAPIImpl(localRunner).HashObject(ctx, strings.NewReader("hashed, not yet committed"))
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin"})
+	require.NoError(t, err)
+	require.True(t, gcDue(localRepo.GitDir))
+	require.NoError(t, bs.Close())
+	require.False(t, gcDue(localRepo.GitDir), "Close ran its gc")
+
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "cat-file", "-e", inFlight.String())
+	require.NoError(t, err, "the gc pruned an object a write in flight hashed")
 }

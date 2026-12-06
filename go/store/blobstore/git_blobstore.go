@@ -864,7 +864,14 @@ func gcDue(gitDir string) bool {
 	return err != nil || time.Since(info.ModTime()) >= gcInterval
 }
 
-// maybeRunGC runs git gc --prune=now when gcDue says it is owed, under a file
+// gcPruneExpire is the age past which git gc prunes an unreachable object.
+// Objects a write has hashed (blobs, a chunked object's part tree) stay
+// unreachable until its commit is made, and another instance or process on
+// the same cache repository may gc meanwhile; an hour outlasts any write's
+// wait for its commit, where pruning at once would delete what it hashed.
+const gcPruneExpire = "1.hour.ago"
+
+// maybeRunGC runs git gc, pruning past gcPruneExpire, when gcDue says it is owed, under a file
 // lock so only one process GCs at a time, and sets .dolt-gc-last for when the
 // next is owed: a day after a gc that completed or that its timeout ended
 // (closeCtx carries no cancellation, so only gcTimeout ends it early), and
@@ -895,7 +902,7 @@ func (gbs *GitBlobstore) maybeRunGC() {
 	ctx, cancel := context.WithTimeout(gbs.closeCtx, gbs.gcTimeout)
 	defer cancel()
 	next := time.Now()
-	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", "--prune=now"); err != nil {
+	if _, err := gbs.runner.Run(ctx, git.RunOptions{}, "gc", "--prune="+gcPruneExpire); err != nil {
 		reportGCFailure(gbs.closeCtx, gbs.gitDir, err)
 		if ctx.Err() == nil {
 			next = next.Add(gcRetryInterval - gcInterval)
