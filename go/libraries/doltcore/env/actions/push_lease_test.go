@@ -160,3 +160,26 @@ func TestStaleLeasePushRunsNoCommitHooks(t *testing.T) {
 	require.Equal(t, mustHash(t, f.c1), mustHash(t, head))
 	require.Empty(t, f.hook.ran(f.destRef.String()))
 }
+
+// A forced or leased push into a destination that ignores working sets, as a
+// git or file remote does, moves the branch and adds no working set for it.
+func TestForcedPushAddsNoWorkingSetToADestinationThatIgnoresThem(t *testing.T) {
+	ctx := context.Background()
+	for name, mode := range map[string]func(f *leaseFixture) ref.UpdateMode{
+		"forced": func(*leaseFixture) ref.UpdateMode { return ref.UpdateMode{Force: true} },
+		"leased": func(f *leaseFixture) ref.UpdateMode { return leased(f.c1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLeaseFixture(t)
+			_, err := Push(ctx, f.tempTables, mode(f), f.destRef, f.remoteRef, f.src, f.dest, f.x, nil)
+			require.NoError(t, err)
+			head, err := f.dest.ResolveCommitRef(ctx, f.destRef)
+			require.NoError(t, err)
+			require.Equal(t, mustHash(t, f.x), mustHash(t, head))
+			wsRef, err := ref.WorkingSetRefForHead(f.destRef)
+			require.NoError(t, err)
+			_, err = f.dest.ResolveWorkingSet(ctx, wsRef)
+			require.ErrorIs(t, err, doltdb.ErrWorkingSetNotFound)
+		})
+	}
+}
