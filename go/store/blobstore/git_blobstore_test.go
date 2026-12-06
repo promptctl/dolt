@@ -461,17 +461,25 @@ func TestGitBlobstore_RemoteManaged_PutBootstrapsEmptyRemote(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+// hookPushGitAPI runs onFirstPush just before the first push, and
+// afterFirstPush just after it returns.
 type hookPushGitAPI struct {
 	git.GitAPI
-	onFirstPush func(ctx context.Context)
-	did         atomic.Bool
+	onFirstPush    func(ctx context.Context)
+	afterFirstPush func(ctx context.Context)
+	did            atomic.Bool
 }
 
 func (h *hookPushGitAPI) PushRefWithLease(ctx context.Context, remote string, srcRef string, dstRef string, expectedDstOID git.OID) error {
-	if h.onFirstPush != nil && !h.did.Swap(true) {
+	first := !h.did.Swap(true)
+	if first && h.onFirstPush != nil {
 		h.onFirstPush(ctx)
 	}
-	return h.GitAPI.PushRefWithLease(ctx, remote, srcRef, dstRef, expectedDstOID)
+	err := h.GitAPI.PushRefWithLease(ctx, remote, srcRef, dstRef, expectedDstOID)
+	if first && h.afterFirstPush != nil {
+		h.afterFirstPush(ctx)
+	}
+	return err
 }
 
 func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {

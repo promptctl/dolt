@@ -89,6 +89,36 @@ func TestGitBlobstore_Close_PublishesWhatTheInstancePushed(t *testing.T) {
 	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(pushed)}, cacheRefs(t, ctx, localRunner))
 }
 
+// A read that takes the remote between a push landing and the write's own
+// take leaves the cache no head it can vouch for, and Close still publishes
+// the commit the instance pushed.
+func TestGitBlobstore_Close_PublishesAPushTheCacheCouldNotTakeInOrder(t *testing.T) {
+	requireGitOnPath(t)
+	ctx := context.Background()
+	remoteRepo, localRepo, localRunner := newRemoteAndLocalRepos(t, ctx)
+	_, err := remoteRepo.SetRefToTree(ctx, DoltDataRef, map[string][]byte{"manifest": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(ctx, localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{RemoteName: "origin", Identity: testIdentity()})
+	require.NoError(t, err)
+	bs.syncForReadTTL = 0
+	var readErr error
+	bs.api = &hookPushGitAPI{GitAPI: bs.api, afterFirstPush: func(context.Context) {
+		_, _, readErr = GetBytes(ctx, bs, "manifest", AllRange)
+	}}
+	payload := []byte("written by this instance\n")
+	_, err = bs.Put(ctx, "manifest", int64(len(payload)), bytes.NewReader(payload))
+	require.NoError(t, err)
+	require.NoError(t, readErr)
+	require.NoError(t, bs.Close())
+
+	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
+	require.NoError(t, err)
+	pushed, err := git.NewGitAPIImpl(remoteRunner).ResolveRefCommit(ctx, DoltDataRef)
+	require.NoError(t, err)
+	require.Equal(t, []string{LastKnownRemoteRef("origin", DoltDataRef) + "=" + string(pushed)}, cacheRefs(t, ctx, localRunner))
+}
+
 // An instance that never synced has no view of the remote, so closing it
 // leaves an earlier instance's published state where it was.
 func TestGitBlobstore_Close_WithoutSyncKeepsAnEarlierLastKnownRef(t *testing.T) {

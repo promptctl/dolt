@@ -45,7 +45,7 @@ func blobEntry(t *testing.T, ctx context.Context, api GitAPI, path string, data 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return TreeEntry{Mode: "100644", Type: ObjectTypeBlob, OID: oid, Name: path, Size: int64(len(data))}
+	return TreeEntry{Mode: "100644", Type: ObjectTypeBlob, OID: oid, Name: path, Size: uint64(len(data))}
 }
 
 // files keeps the entries of a recursive listing that are not trees.
@@ -146,13 +146,36 @@ func TestGitAPIImpl_ListingsCarryBlobSizes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]int64{}
+	got := map[string]uint64{}
 	for _, e := range entries {
 		got[e.Name] = e.Size
 	}
-	want := map[string]int64{"empty": 0, "dir": 0, "dir/five": 5, "dir/sub": 0, "dir/sub/big": 1 << 20}
+	want := map[string]uint64{"empty": 0, "dir": 0, "dir/five": 5, "dir/sub": 0, "dir/sub/big": 1 << 20}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sizes from the recursive listing: got %v, want %v", got, want)
+	}
+}
+
+func TestGitAPIImpl_ListTreeRecursive_AnEmptyTreeListsNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	_, _, api := newTestRepo(t, ctx)
+
+	treeOID, err := api.WriteTree(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitOID, err := api.CommitTree(ctx, treeOID, nil, "empty", testAuthor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := api.ListTreeRecursive(ctx, commitOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("an empty tree listed %v", entries)
 	}
 }
 
@@ -254,6 +277,9 @@ func TestGitAPIImpl_WriteTree_RefusesAListingNoTreeCanHold(t *testing.T) {
 		"a dot segment":            {file("a/./b")},
 		"a dot-dot segment":        {file("../a")},
 		"an empty path":            {file("")},
+		"a .git segment":           {file("a/.git/b")},
+		"a .git spelled in caps":   {file(".GIT")},
+		"a .git by its 8.3 name":   {file("git~1/x")},
 	} {
 		if oid, err := api.WriteTree(ctx, listing); err == nil {
 			t.Errorf("%s: wrote tree %s, want an error", name, oid)

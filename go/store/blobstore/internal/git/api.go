@@ -61,7 +61,8 @@ type GitAPI interface {
 	// WriteTree writes the tree whose recursive listing of non-tree entries
 	// is |entries|, each Name a full path, and returns its oid. It fails if
 	// two entries share a path or one lies beneath another, a listing no tree
-	// can hold. Equivalent plumbing, on a fresh index:
+	// can hold, or if git will not hold a path. Equivalent plumbing, on a
+	// fresh index:
 	//   GIT_DIR=... GIT_INDEX_FILE=<new> git update-index -z --index-info
 	//   GIT_DIR=... GIT_INDEX_FILE=<new> git write-tree
 	WriteTree(ctx context.Context, entries []TreeEntry) (OID, error)
@@ -108,7 +109,7 @@ type TreeEntry struct {
 	Name string
 	// Size is a blob's size in bytes, as the listing that found it says. It is
 	// zero for every other type.
-	Size int64
+	Size uint64
 }
 
 // Identity represents git author/committer metadata. A future implementation may set

@@ -23,10 +23,10 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -82,12 +82,13 @@ func (a *GitAPIImpl) ListTreeRecursive(ctx context.Context, commit OID) ([]TreeE
 	if err != nil {
 		return nil, err
 	}
-	records := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
-	if len(records) == 1 && records[0] == "" {
-		return nil, nil
-	}
+	// [LAW:dataflow-not-control-flow] Every entry ends in NUL, so an empty
+	// tree's listing is no records, not one empty one.
+	records := strings.SplitAfter(string(out), "\x00")
+	records = records[:len(records)-1]
 	entries := make([]TreeEntry, 0, len(records))
 	for _, rec := range records {
+		rec = strings.TrimSuffix(rec, "\x00")
 		e, err := parseLsTreeEntry(rec)
 		if err != nil {
 			return nil, err
@@ -114,7 +115,7 @@ func (a *GitAPIImpl) HashObject(ctx context.Context, contents io.Reader) (OID, e
 	return OID(fields[0]), nil
 }
 
-func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (OID, error) {
+func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (oid OID, err error) {
 	info, err := indexInfo(entries)
 	if err != nil {
 		return "", err
@@ -125,35 +126,54 @@ func (a *GitAPIImpl) WriteTree(ctx context.Context, entries []TreeEntry) (OID, e
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
+	// [LAW:no-silent-failure] A directory that outlives the write is this
+	// write's error too.
+	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	indexFile := filepath.Join(dir, "index")
 
-	// [LAW:parse-dont-validate] -z takes every path byte for byte; without it
-	// git splits on newline and C-unquotes a path that starts with a quote.
-	if _, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, "update-index", "-z", "--index-info"); err != nil {
-		return "", err
-	}
-	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "write-tree")
+	// -z takes every path byte for byte; without it git splits on newline and
+	// C-unquotes a path that starts with a quote.
+	out, err := a.r.Run(ctx, RunOptions{IndexFile: indexFile, Stdin: info}, "update-index", "-z", "--index-info")
 	if err != nil {
 		return "", err
 	}
-	oid := strings.TrimSpace(string(out))
+	// [LAW:single-enforcer] git is the judge of what a path can be: update-index
+	// leaves out a path it will not hold ("..", "", ".git" and the names a
+	// filesystem would read as it) and still exits 0, saying so only here.
+	if ignored := ignoredIndexPaths(out); len(ignored) > 0 {
+		return "", fmt.Errorf("git write-tree: not paths a tree can hold: %q", ignored)
+	}
+	out, err = a.r.Run(ctx, RunOptions{IndexFile: indexFile}, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	oid = OID(strings.TrimSpace(string(out)))
 	if oid == "" {
 		return "", fmt.Errorf("git write-tree returned empty oid")
 	}
-	return OID(oid), nil
+	return oid, nil
+}
+
+// ignoredIndexPaths returns the paths `git update-index --index-info` reports
+// it left out of the index, from its output.
+func ignoredIndexPaths(out []byte) []string {
+	const prefix = "Ignoring path "
+	var ignored []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if name, ok := strings.CutPrefix(line, prefix); ok {
+			ignored = append(ignored, name)
+		}
+	}
+	return ignored
 }
 
 // indexInfo encodes |entries| as `git update-index -z --index-info` reads
 // them. update-index settles a path conflict by silently dropping one side,
-// so this refuses a listing no tree can hold.
-// [LAW:single-enforcer] The one place a written tree's shape is checked.
+// so this refuses a listing no tree can hold; which names a path may have is
+// git's to say (WriteTree).
 func indexInfo(entries []TreeEntry) (*bytes.Buffer, error) {
 	paths := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if !isTreePath(e.Name) {
-			return nil, fmt.Errorf("git write-tree: %q is not a path a tree can hold", e.Name)
-		}
 		if e.Type == ObjectTypeTree {
 			return nil, fmt.Errorf("git write-tree: %q is a tree; a listing names only what trees hold", e.Name)
 		}
@@ -164,29 +184,14 @@ func indexInfo(entries []TreeEntry) (*bytes.Buffer, error) {
 	}
 	var buf bytes.Buffer
 	for _, e := range entries {
-		for dir := path.Dir(e.Name); dir != "."; dir = path.Dir(dir) {
-			if paths[dir] {
+		for i := strings.LastIndexByte(e.Name, '/'); i >= 0; i = strings.LastIndexByte(e.Name[:i], '/') {
+			if dir := e.Name[:i]; paths[dir] {
 				return nil, fmt.Errorf("git write-tree: %q lies beneath the file %q", e.Name, dir)
 			}
 		}
 		fmt.Fprintf(&buf, "%s %s %s\t%s\x00", e.Mode, e.Type, e.OID, e.Name)
 	}
 	return &buf, nil
-}
-
-// isTreePath reports whether |name| is a path a tree can hold: relative, its
-// "/"-separated segments none empty, ".", or "..", and no NUL byte. Walking
-// such a path's parents with path.Dir ends at ".".
-func isTreePath(name string) bool {
-	if strings.ContainsRune(name, '\x00') {
-		return false
-	}
-	for _, seg := range strings.Split(name, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-	}
-	return true
 }
 
 func (a *GitAPIImpl) CommitTree(ctx context.Context, tree OID, parent *OID, message string, author *Identity) (OID, error) {
@@ -333,6 +338,9 @@ func isRemoteRefNotFoundErr(err error) bool {
 // else. For example:
 //
 //	100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0	file.txt
+//
+// [LAW:parse-dont-validate] The one place a listing's text becomes entries: a
+// blob's size is checked here, and every reader of TreeEntry.Size trusts it.
 func parseLsTreeEntry(rec string) (TreeEntry, error) {
 	meta, name, ok := strings.Cut(rec, "\t")
 	fields := strings.Fields(meta)
@@ -351,8 +359,8 @@ func parseLsTreeEntry(rec string) (TreeEntry, error) {
 		}
 		return e, nil
 	}
-	size, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil || size < 0 {
+	size, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
 		return TreeEntry{}, fmt.Errorf("git ls-tree: blob entry without a size: %q", rec)
 	}
 	e.Size = size

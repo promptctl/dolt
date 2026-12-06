@@ -210,7 +210,7 @@ func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter
 	ctxB := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
 
 	var calls atomic.Int32
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
+	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
 			if calls.Add(1) > 1 {
 				return io.NopCloser(bytes.NewReader(want)), nil
@@ -224,8 +224,7 @@ func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter
 				return 0, ctxA.Err()
 			})), nil
 		},
-	}}
-	t.Cleanup(gbs.removeMaterializeDir)
+	})
 
 	startErr := make(chan error, 1)
 	go func() {
@@ -241,6 +240,52 @@ func TestGitBlobstore_AMaterializationItsStartersContextEndedIsFinishedByAWaiter
 	require.Equal(t, want, got)
 	require.ErrorIs(t, <-startErr, context.Canceled)
 	require.Equal(t, int32(2), calls.Load())
+}
+
+// A reader waiting on a blob another reader started materializing makes its
+// own copy when the starter's git fails, rather than answering with the error
+// of a git it did not start.
+func TestGitBlobstore_AReaderWaitingOnAFailedMaterializationMakesItsOwn(t *testing.T) {
+	want := []byte("the blob's bytes")
+	gitFailed := errors.New("git cat-file: exit status 128")
+	started := make(chan struct{})
+	waiter := &doneSignalingCtx{Context: context.Background(), waiting: make(chan struct{})}
+
+	var calls atomic.Int32
+	gbs := materializingBlobstore(t, fakeGitAPI{
+		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
+			if calls.Add(1) > 1 {
+				return io.NopCloser(bytes.NewReader(want)), nil
+			}
+			close(started)
+			// The starter's git fails once the other reader is waiting on it.
+			return closeErrReadCloser{Reader: readerFunc(func([]byte) (int, error) {
+				<-waiter.waiting
+				return 0, io.EOF
+			}), err: gitFailed}, nil
+		},
+	})
+
+	startErr := make(chan error, 1)
+	go func() {
+		_, err := gbs.materializeBlob(context.Background(), "oid")
+		startErr <- err
+	}()
+	<-started
+
+	mb, err := gbs.materializeBlob(waiter, "oid")
+	require.NoError(t, err)
+	got, err := os.ReadFile(mb.path)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.ErrorIs(t, <-startErr, gitFailed)
+	require.Equal(t, int32(2), calls.Load())
+}
+
+// materializingBlobstore is a GitBlobstore over |api| holding only what
+// materializing a blob needs.
+func materializingBlobstore(t *testing.T, api git.GitAPI) *GitBlobstore {
+	return &GitBlobstore{api: api, materializeDir: t.TempDir(), materializedBlobs: map[git.OID]*materializedBlob{}}
 }
 
 // gatedListGitAPI holds the first listing until |release| closes, having
@@ -365,15 +410,14 @@ func TestGitBlobstore_ABlobWhoseGitFailedIsNotMaterialized(t *testing.T) {
 	want := []byte("the blob's bytes")
 	gitFailed := errors.New("git cat-file: exit status 128")
 	var calls atomic.Int32
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
+	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
 			if calls.Add(1) == 1 {
 				return closeErrReadCloser{Reader: bytes.NewReader(nil), err: gitFailed}, nil
 			}
 			return io.NopCloser(bytes.NewReader(want)), nil
 		},
-	}}
-	t.Cleanup(gbs.removeMaterializeDir)
+	})
 
 	_, err := gbs.materializeBlob(ctx, "oid")
 	require.ErrorIs(t, err, gitFailed)
@@ -387,16 +431,16 @@ func TestGitBlobstore_ABlobWhoseGitFailedIsNotMaterialized(t *testing.T) {
 // A ranged read after Close fails, rather than leaving behind a materialized
 // copy nothing will remove.
 func TestGitBlobstore_MaterializingAfterCloseFails(t *testing.T) {
-	gbs := &GitBlobstore{materializedBlobs: map[git.OID]*materializedBlob{}, api: fakeGitAPI{
+	gbs := materializingBlobstore(t, fakeGitAPI{
 		blobReader: func(ctx context.Context, oid git.OID) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader([]byte("bytes"))), nil
 		},
-	}}
-	gbs.removeMaterializeDir()
+	})
+	require.NoError(t, gbs.removeMaterializeDir())
 
 	_, err := gbs.materializeBlob(context.Background(), "oid")
-	require.ErrorContains(t, err, "after Close")
-	require.Empty(t, gbs.materializeDir)
+	require.Error(t, err)
+	require.NoDirExists(t, gbs.materializeDir)
 }
 
 // A CheckAndPut that loses its race to another instance's write leaves the
