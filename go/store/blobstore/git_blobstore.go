@@ -419,7 +419,8 @@ type GitBlobstoreOptions struct {
 	RemoteName string
 	// InfoBranch, when non-empty, enables pushing a visible branch containing a
 	// DOLT_REMOTE.md file after each successful data push. The value is the short
-	// branch name (e.g. "__dolt_remote_info__"). Overridden by DOLT_REMOTE_INFO_BRANCH env var.
+	// branch name (e.g. "__dolt_remote_info__"), used as given: the caller resolves
+	// DOLT_REMOTE_INFO_BRANCH (see ResolveInfoBranch), so empty pushes no branch.
 	InfoBranch string
 	// SyncForReadTTL overrides the read-side fetch dedup window. Zero means
 	// use defaultSyncForReadTTL.
@@ -502,7 +503,7 @@ func NewGitBlobstoreWithOptions(ctx context.Context, gitDir, ref string, opts Gi
 		cacheChildren:     make(map[string][]git.TreeEntry),
 		syncForReadTTL:    syncForReadTTL,
 		now:               now,
-		infoBranch:        ResolveInfoBranch(opts.InfoBranch),
+		infoBranch:        opts.InfoBranch,
 		spoolDir:          opts.SpoolDir,
 	}, nil
 }

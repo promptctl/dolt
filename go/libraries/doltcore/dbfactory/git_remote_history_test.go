@@ -54,7 +54,7 @@ func TestGitRemoteHistoryOptions(t *testing.T) {
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}
-			opts, err := gitRemoteHistoryOptions(tc.params)
+			opts, err := gitRemoteOptions(tc.params)
 			if tc.invalid {
 				require.Error(t, err)
 				if tc.wantErr != nil {

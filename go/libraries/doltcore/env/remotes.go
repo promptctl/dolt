@@ -131,6 +131,9 @@ func (r *Remote) DBFactoryParams(dialer dbfactory.GRPCDialProvider) (map[string]
 		if dir, ok := gitRemoteCacheDir(dialer); ok {
 			params[dbfactory.GitCacheRootParam] = dir
 		}
+		if p, ok := dialer.(dbfactory.GitRemoteInfoBranchDisabler); ok && p.GitRemoteInfoBranchDisabled() {
+			params[dbfactory.DisableGitRemoteInfoBranchParam] = struct{}{}
+		}
 	}
 
 	return params, nil

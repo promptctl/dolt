@@ -61,10 +61,14 @@ const (
 	// GitRemoteSpoolDirName is the directory under the git cache root for the local
 	// table file copies of the git remotes under that root.
 	GitRemoteSpoolDirName = "spools"
-	GitRefParam           = "git_ref"
-	GitRemoteNameParam    = "git_remote_name"
-	defaultGitRef         = "refs/dolt/data"
-	defaultGitRemoteName  = "origin"
+	// DisableGitRemoteInfoBranchParam, when present, opens a git remote whose store never pushes the
+	// visible info branch (blobstore.DefaultInfoBranch), whatever DOLT_REMOTE_INFO_BRANCH says. An
+	// embedder whose remote is its users' own repository sets it so no branch appears there.
+	DisableGitRemoteInfoBranchParam = "disable_git_remote_info_branch"
+	GitRefParam                     = "git_ref"
+	GitRemoteNameParam              = "git_remote_name"
+	defaultGitRef                   = "refs/dolt/data"
+	defaultGitRemoteName            = "origin"
 )
 
 var ErrGitRemoteHasNoBranches = errors.New("git remote has no branches")
@@ -79,6 +83,12 @@ var ErrNotGitRemote = errors.New("not a git remote")
 // caches under the repo root.
 type GitCacheBaseProvider interface {
 	GitCacheBase() (string, bool)
+}
+
+// GitRemoteInfoBranchDisabler reports, for the git remotes a dialer opens, whether their stores
+// push no info branch (see DisableGitRemoteInfoBranchParam).
+type GitRemoteInfoBranchDisabler interface {
+	GitRemoteInfoBranchDisabled() bool
 }
 
 // GitCacheRootProvider provides the local Dolt repo root for per-repo git remote caches.
@@ -311,7 +321,7 @@ var gitBlobstoreSyncForReadTTLOverride time.Duration
 var gitBlobstoreClockOverride func() time.Time
 
 func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
-	bsOpts, err := gitRemoteHistoryOptions(params)
+	bsOpts, err := gitRemoteOptions(params)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -386,7 +396,6 @@ func buildGitRemoteStore(ctx context.Context, nbf *types.NomsBinFormat, cacheRep
 
 	q := nbs.NewUnlimitedMemQuotaProvider()
 	bsOpts.RemoteName = remoteName
-	bsOpts.InfoBranch = blobstore.DefaultInfoBranch
 	bsOpts.SyncForReadTTL = gitBlobstoreSyncForReadTTLOverride
 	bsOpts.Now = gitBlobstoreClockOverride
 	// Remove the spools of processes which died holding them before making this one's, so a
@@ -405,9 +414,16 @@ func buildGitRemoteStore(ctx context.Context, nbf *types.NomsBinFormat, cacheRep
 	return nbsCS, nil
 }
 
-// Environment overrides repository/global configuration supplied by the caller.
-func gitRemoteHistoryOptions(params map[string]interface{}) (blobstore.GitBlobstoreOptions, error) {
+// gitRemoteOptions reads a git remote store's options from |params|. For the history settings the
+// environment overrides repository/global configuration supplied by the caller. The info branch is
+// the embedder's to turn off: with DisableGitRemoteInfoBranchParam present the store pushes none,
+// whatever the environment says; otherwise DOLT_REMOTE_INFO_BRANCH may rename or disable the default.
+func gitRemoteOptions(params map[string]interface{}) (blobstore.GitBlobstoreOptions, error) {
 	var opts blobstore.GitBlobstoreOptions
+	// [LAW:single-enforcer] the factory is the one place that decides a store's info branch.
+	if _, disabled := params[DisableGitRemoteInfoBranchParam]; !disabled {
+		opts.InfoBranch = blobstore.ResolveInfoBranch(blobstore.DefaultInfoBranch)
+	}
 	for _, setting := range []struct{ key, env string }{
 		{config.GitRemoteMaxHistoryCommits, "DOLT_GIT_REMOTE_MAX_HISTORY_COMMITS"},
 		{config.GitRemoteResetOnPrune, "DOLT_GIT_REMOTE_RESET_HISTORY_ON_PRUNE"},
