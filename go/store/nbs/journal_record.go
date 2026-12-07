@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -499,6 +500,27 @@ func processJournalRecords(ctx context.Context, path string, r io.ReadSeeker, tr
 	}
 
 	return off, nil
+}
+
+// CutJournalTail truncates the chunk journal in nomsDir after its last valid
+// record, as a writable open of the store does: a writer's zero padding, or a
+// torn tail, is cut, and a tail that still parses as records is refused with
+// ErrJournalDataLoss and left in place. A copy of a journal its writer still
+// holds carries that writer's padding (journalPadBufferSize), which nothing
+// else cuts before the copy's own first writable open. A directory with no
+// journal has no tail. Problems recovered from go where a store's own go: to
+// the observer ctx carries (JournalWarningsCb).
+func CutJournalTail(ctx context.Context, nomsDir string) error {
+	path := filepath.Join(nomsDir, chunkJournalName)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = processJournalRecords(ctx, path, f, true, 0, func(int64, journalRec) error { return nil }, JournalWarningsCb(ctx, nomsDir))
+	return errors.Join(err, f.Close())
 }
 
 var ErrJournalDataLoss = errors.New("corrupted journal")
