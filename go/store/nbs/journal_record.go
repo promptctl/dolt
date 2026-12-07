@@ -508,18 +508,22 @@ func processJournalRecords(ctx context.Context, path string, r io.ReadSeeker, tr
 // ErrJournalDataLoss and left in place. A copy of a journal its writer still
 // holds carries that writer's padding (journalPadBufferSize), which nothing
 // else cuts before the copy's own first writable open. A directory with no
-// journal has no tail. Problems recovered from go where a store's own go: to
-// the observer ctx carries (JournalWarningsCb).
-func CutJournalTail(ctx context.Context, nomsDir string) error {
-	path := filepath.Join(nomsDir, chunkJournalName)
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+// journal has no tail.
+//
+// nomsDir is a copy of the chunk store at store, or store itself. What the
+// journal's records hold is the store's, so every problem they raise names
+// store: the warnings recovered from, which go where a store's own go (the
+// observer ctx carries, JournalWarningsCb), and ErrJournalDataLoss's journal
+// path. An I/O error names the file it failed on.
+func CutJournalTail(ctx context.Context, nomsDir, store string) error {
+	f, err := os.OpenFile(filepath.Join(nomsDir, chunkJournalName), os.O_RDWR, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	_, err = processJournalRecords(ctx, path, f, true, 0, func(int64, journalRec) error { return nil }, JournalWarningsCb(ctx, nomsDir))
+	_, err = processJournalRecords(ctx, filepath.Join(store, chunkJournalName), f, true, 0, func(int64, journalRec) error { return nil }, JournalWarningsCb(ctx, store))
 	return errors.Join(err, f.Close())
 }
 

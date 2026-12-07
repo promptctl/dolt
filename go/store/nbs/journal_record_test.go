@@ -590,7 +590,8 @@ func TestJournalFiltering(t *testing.T) {
 
 // A journal is cut where a writable open cuts it: past its last record a
 // writer's padding goes, while a tail that still parses as records stays and
-// the cut is refused. A directory with no journal has no tail to cut.
+// the cut is refused. A directory with no journal has no tail to cut. A
+// copy's problems name the store it copies.
 func TestCutJournalTail(t *testing.T) {
 	origTimestampGenerator := journalRecordTimestampGenerator
 	t.Cleanup(func() { journalRecordTimestampGenerator = origTimestampGenerator })
@@ -625,22 +626,42 @@ func TestCutJournalTail(t *testing.T) {
 	t.Run("a writer's padding is cut", func(t *testing.T) {
 		held := records('r', 'c', 'c', 'r')
 		dir := writeJournal(t, held, make([]byte, 1<<20))
-		require.NoError(t, CutJournalTail(t.Context(), dir))
+		require.NoError(t, CutJournalTail(t.Context(), dir, dir))
 		require.Equal(t, int64(len(held)), journalSize(t, dir))
 	})
 	t.Run("a journal ending at its last record is left whole", func(t *testing.T) {
 		held := records('r', 'c', 'r')
 		dir := writeJournal(t, held)
-		require.NoError(t, CutJournalTail(t.Context(), dir))
+		require.NoError(t, CutJournalTail(t.Context(), dir, dir))
 		require.Equal(t, int64(len(held)), journalSize(t, dir))
 	})
 	t.Run("records past a gap are refused as data loss and kept", func(t *testing.T) {
 		dir := writeJournal(t, records('r', 'c'), make([]byte, 512), records('r', 'c'))
 		before := journalSize(t, dir)
-		require.ErrorIs(t, CutJournalTail(t.Context(), dir), ErrJournalDataLoss)
+		require.ErrorIs(t, CutJournalTail(t.Context(), dir, dir), ErrJournalDataLoss)
 		require.Equal(t, before, journalSize(t, dir))
 	})
+	t.Run("a copy's problems name the store it copies", func(t *testing.T) {
+		store := t.TempDir()
+		var observed []JournalWarning
+		ctx := WithJournalWarningObserver(t.Context(), func(w JournalWarning) { observed = append(observed, w) })
+
+		torn := records('r', 'c', 'r')
+		torn[len(torn)-3] ^= 0xff
+		require.NoError(t, CutJournalTail(ctx, writeJournal(t, torn), store))
+		require.NotEmpty(t, observed)
+		for _, w := range observed {
+			require.Equal(t, store, w.Store)
+		}
+
+		gap := writeJournal(t, records('r', 'c'), make([]byte, 512), records('r', 'c'))
+		err := CutJournalTail(ctx, gap, store)
+		require.ErrorIs(t, err, ErrJournalDataLoss)
+		require.Contains(t, err.Error(), filepath.Join(store, chunkJournalName))
+		require.NotContains(t, err.Error(), gap)
+	})
 	t.Run("a directory with no journal has no tail", func(t *testing.T) {
-		require.NoError(t, CutJournalTail(t.Context(), t.TempDir()))
+		dir := t.TempDir()
+		require.NoError(t, CutJournalTail(t.Context(), dir, dir))
 	})
 }
