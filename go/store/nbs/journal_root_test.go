@@ -282,10 +282,10 @@ func TestATableSetCommitKilledAfterItsManifestOpensAtTheRootBefore(t *testing.T)
 	assert.Empty(t, *warnings)
 }
 
-// writeRootlessStore leaves in |dir| a store whose journal holds no record under
+// writeStoreWithNoRootRecord leaves in |dir| a store whose journal holds no record under
 // a manifest naming |specs| (of the manifest a store of four commits wrote) and
 // that store's root, which only the journal held. It returns the root.
-func writeRootlessStore(t *testing.T, dir string, specs func(mc manifestContents) []tableSpec) hash.Hash {
+func writeStoreWithNoRootRecord(t *testing.T, dir string, specs func(mc manifestContents) []tableSpec) hash.Hash {
 	t.Helper()
 	ctx := context.Background()
 	writeTestJournalingStore(t, dir, 4)
@@ -315,7 +315,7 @@ func requireRefused(t *testing.T, dir string, lock JournalLock, root hash.Hash) 
 	before := readFileState(t, dir)
 	st, warnings := openTestJournalingStoreReporting(t, dir, lock)
 	_, err := st.Root(context.Background())
-	require.ErrorIs(t, err, errManifestRootNotHeld)
+	require.ErrorIs(t, err, ErrManifestRootNotHeld)
 	assert.ErrorContains(t, err, filepath.Join(dir, chunkJournalName))
 	assert.ErrorContains(t, err, root.String())
 	require.NoError(t, st.Close())
@@ -343,7 +343,7 @@ func TestAManifestRootAJournalItNamesDoesNotHoldIsRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			root := writeRootlessStore(t, dir, func(mc manifestContents) []tableSpec { return mc.specs })
+			root := writeStoreWithNoRootRecord(t, dir, func(mc manifestContents) []tableSpec { return mc.specs })
 			requireRefused(t, dir, tc.lock, root)
 		})
 	}
@@ -356,15 +356,15 @@ func TestAManifestRootAJournalItNamesDoesNotHoldIsRefused(t *testing.T) {
 	})
 }
 
-// TestARootlessJournalServesARootItsManifestKeepsElsewhere pins the open of a
+// TestAJournalWithNoRootRecordServesARootItsManifestKeepsElsewhere pins the open of a
 // journal holding no root record under a manifest that does not name the
 // journal, the shape a process that died after a DOLT_GC leaves: the root is in
 // table files, of this generation or an older one, which the journal does not
 // see. The store opens at that root, a writable open records it and reports
 // once, and a commit lands on it.
-func TestARootlessJournalServesARootItsManifestKeepsElsewhere(t *testing.T) {
+func TestAJournalWithNoRootRecordServesARootItsManifestKeepsElsewhere(t *testing.T) {
 	dir := t.TempDir()
-	root := writeRootlessStore(t, dir, func(manifestContents) []tableSpec { return nil })
+	root := writeStoreWithNoRootRecord(t, dir, func(manifestContents) []tableSpec { return nil })
 
 	st, warnings := openTestJournalingStoreReporting(t, dir, JournalReadOnly)
 	requireRoot(t, st, root)
@@ -384,11 +384,11 @@ func TestARootlessJournalServesARootItsManifestKeepsElsewhere(t *testing.T) {
 	assert.Empty(t, *warnings, "the journal answers for its root")
 }
 
-// TestARootlessJournalPastAnIndexBatchReopensClean pins that a writable open of
+// TestAJournalWithNoRootRecordPastAnIndexBatchReopensClean pins that a writable open of
 // a journal holding more chunk records than an index batch, and no root record,
 // writes no index batch: a batch ends at a root record, and the next open
 // would reject one that does not.
-func TestARootlessJournalPastAnIndexBatchReopensClean(t *testing.T) {
+func TestAJournalWithNoRootRecordPastAnIndexBatchReopensClean(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	l, _, err := newJournalLock(ctx, dir, JournalLockOrFail, lockFileTimeout)

@@ -624,23 +624,32 @@ func (wr *journalWriter) commitRootHash(ctx context.Context, behavior dherrors.F
 }
 
 // syncChunks writes out the buffered chunk records and syncs the file, so a
-// manifest written after it names only chunks the journal holds on disk.
+// manifest written after it names only chunks the journal holds on disk. It
+// syncs whatever this process wrote or not: a record an earlier process wrote
+// and was killed before syncing is no more durable than one buffered here.
 func (wr *journalWriter) syncChunks(ctx context.Context, behavior dherrors.FatalBehavior) error {
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
+	// A closed writer has no file to sync, so no manifest may name its
+	// chunks. [LAW:no-silent-failure]
 	if wr.journal == nil {
 		return errJournalWriterClosed
 	}
-	// Every record counts toward |unsyncd| as it is buffered, so with none
-	// since the last sync there is nothing to write out or sync: a manifest
-	// write after a commit's root record costs no flush. [LAW:carrying-cost]
-	if wr.unsyncd == 0 {
-		return nil
-	}
-	if err := wr.flush(ctx, behavior); err != nil {
+	return wr.flushAndSyncUnlocked(ctx, behavior)
+}
+
+// flushAndSyncUnlocked writes out |wr.buf| and syncs the journal file: every
+// record before the journal's end is then on disk. [LAW:single-enforcer]
+func (wr *journalWriter) flushAndSyncUnlocked(ctx context.Context, behavior dherrors.FatalBehavior) (err error) {
+	if err = wr.flush(ctx, behavior); err != nil {
 		return err
 	}
-	if err := wr.journal.syncData(); err != nil {
+	func() {
+		defer trace.StartRegion(ctx, "sync").End()
+
+		err = wr.journal.syncData()
+	}()
+	if err != nil {
 		return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
 	}
 	wr.unsyncd = 0
@@ -662,19 +671,10 @@ func (wr *journalWriter) commitRootHashUnlocked(ctx context.Context, behavior dh
 	}
 	wr.currentRoot = root
 	n := writeRootHashRecord(buf, root)
-	if err = wr.flush(ctx, behavior); err != nil {
+	if err = wr.flushAndSyncUnlocked(ctx, behavior); err != nil {
 		return err
 	}
-	func() {
-		defer trace.StartRegion(ctx, "sync").End()
 
-		err = wr.journal.syncData()
-	}()
-	if err != nil {
-		return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
-	}
-
-	wr.unsyncd = 0
 	if wr.ranges.novelCount() > wr.maxNovel {
 		o := wr.offset() - int64(n) // pre-commit journal offset
 		if err := wr.flushIndexRecord(ctx, root, o); err != nil {
@@ -867,9 +867,9 @@ func (wr *journalWriter) Close() (err error) {
 	wr.readers.Wait()
 
 	// Let caller fatal on Close.
-	if err = wr.flush(context.Background(), dherrors.FatalBehaviorError); err != nil {
-		return err
-	}
+	// A failed flush still closes the files: the writer is done either way,
+	// and an open descriptor would outlive it. [LAW:no-silent-failure]
+	err = wr.flush(context.Background(), dherrors.FatalBehaviorError)
 	if wr.index != nil {
 		// indexWriter is nil when the journal was opened read-only
 		if wr.indexWriter != nil {
@@ -879,19 +879,16 @@ func (wr *journalWriter) Close() (err error) {
 	}
 	// Only a journal with padding to cut or records written since its last
 	// sync needs finishing: one that wrote nothing, a read-only one always
-	// among them, closes without a flush.
-	if wr.journal.preparedThrough > wr.off || wr.unsyncd > 0 {
-		if cerr := wr.journal.finish(wr.off); cerr != nil {
-			err = cerr
-		}
+	// among them, closes without a flush. A failed flush left |wr.off| short
+	// of the records it buffered, so there is no end to cut at.
+	if err == nil && (wr.journal.preparedThrough > wr.off || wr.unsyncd > 0) {
+		err = wr.journal.finish(wr.off)
 	}
 	if cerr := wr.journal.f.Close(); cerr != nil {
-		err = cerr
-	} else {
-		// Nil out the journal after the file has been closed, so that it's obvious it's been closed
-		wr.journal = nil
+		return errors.Join(err, cerr)
 	}
-
+	// Nil out the journal after the file has been closed, so that it's obvious it's been closed
+	wr.journal = nil
 	return err
 }
 
