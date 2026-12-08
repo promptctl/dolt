@@ -237,6 +237,9 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 			return err
 		}
 		if ok {
+			if err = j.requireManifestRootHeld(ctx, contents); err != nil {
+				return err
+			}
 			// write the current root hash to the journal file
 			if err = j.wr.commitRootHash(ctx, behavior, contents.root); err != nil {
 				return
@@ -244,6 +247,17 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 			j.contents = contents
 		}
 		return
+	}
+
+	// The manifest is read before the journal. A writer syncs a root's chunk
+	// records before any manifest names the root (flushToBackingManifest), so
+	// the journal parsed after this read holds the chunks of the root it names.
+	// [LAW:no-ambient-temporal-coupling]
+	var manifested bool
+	var manifest manifestContents
+	manifested, manifest, err = j.backing.ParseIfExists(ctx, &Stats{}, nil)
+	if err != nil {
+		return err
 	}
 
 	// A journal that holds the manifest lock opens the file to write; one that
@@ -266,27 +280,31 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 	}
 
 	if root.IsEmpty() {
-		// The journal file exists but contains no root hash record. This can
-		// happen if the process crashed after the journal file was created but
-		// before its first root hash record was committed. In this case the
-		// journal is not yet a source of truth for the root hash, so we fall
-		// back to the root hash recorded in the manifest rather than truing-up
-		// the manifest to the empty root.
-		var contents manifestContents
-		ok, contents, err = j.backing.ParseIfExists(ctx, &Stats{}, nil)
-		if err != nil {
+		// The journal file exists but contains no root hash record: a process
+		// died before the journal's first root record reached the file. The
+		// journal is not yet a source of truth for the root, so the store
+		// opens at its manifest's root, which a manifest naming no root, or no
+		// manifest at all, leaves empty.
+		if !manifested || manifest.root.IsEmpty() {
+			return
+		}
+		if err = j.requireManifestRootHeld(ctx, manifest); err != nil {
 			return err
 		}
-		if ok {
-			if canCreate {
-				// commit the manifest root to the journal so that it becomes a
-				// valid source of truth for subsequent bootstraps.
-				if err = j.wr.commitRootHash(ctx, behavior, contents.root); err != nil {
-					return err
-				}
+		// A writable open holds the manifest lock, so no live writer is
+		// mid-commit: it records the root, and the journal answers for it at
+		// every open after, and it reports the crash it recovered from. A
+		// read-only open can meet a live writer's first commit in this same
+		// shape, which is no crash, so it reports nothing. [LAW:nothing-unseen]
+		if canCreate {
+			if err = j.wr.commitRootHash(ctx, behavior, manifest.root); err != nil {
+				return err
 			}
-			j.contents = contents
+			if j.warningsCb != nil {
+				j.warningsCb(fmt.Errorf("chunk journal %s holds no root record: the store opens at its manifest's root %s and records it in the journal", j.path, manifest.root))
+			}
 		}
+		j.contents = manifest
 		return
 	}
 
@@ -296,6 +314,42 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 	}
 	j.contents = mc
 	return
+}
+
+// errManifestRootNotHeld refuses a store whose manifest names the journal and a
+// root the store holds no chunk for. Dolt's own writes never leave that shape:
+// flushToBackingManifest syncs the journal's chunk records before the manifest
+// names their root. So the store is damaged, and serving any root would hide it.
+// [LAW:no-silent-failure]
+var errManifestRootNotHeld = errors.New("the store holds no chunk for its manifest's root")
+
+// requireManifestRootHeld is the one check every open makes before it serves a
+// manifest's root for a journal that holds no root record. [LAW:single-enforcer]
+// A manifest naming no journal keeps its root in the table files it names, or
+// in an older generation's after newgen-to-oldgen, so the root does not depend
+// on this journal. A manifest naming the journal may keep its root in the
+// journal's chunk records or in the table files it names. An empty root names
+// no chunk. It must run outside create/openProtectedJournalWriter, which hold
+// |pruneMu| that persister.Open takes again.
+func (j *ChunkJournal) requireManifestRootHeld(ctx context.Context, mc manifestContents) error {
+	if mc.root.IsEmpty() || !containsJournalSpec(mc.specs) || j.wr.hasAddr(mc.root) {
+		return nil
+	}
+	for _, spec := range mc.specs {
+		if isJournalAddr(spec.name) {
+			continue
+		}
+		src, err := j.persister.Open(ctx, spec.name, spec.chunkCount, openOpts{}, &Stats{})
+		if err != nil {
+			return err
+		}
+		// An open source stays protected from pruning until it is closed.
+		has, _, err := src.has(mc.root, nil)
+		if err = errors.Join(err, src.close()); err != nil || has {
+			return err
+		}
+	}
+	return fmt.Errorf("chunk journal %s holds no root record and %w %s", j.path, errManifestRootNotHeld, mc.root)
 }
 
 // createProtectedJournalWriter creates the journal file and registers it in the
@@ -550,6 +604,13 @@ func (j *ChunkJournal) UpdateGCGen(ctx context.Context, behavior dherrors.FatalB
 // flushToBackingManifest attempts to update the backing file manifest with |next|. This is necessary
 // when making manifest updates other than root hash updates (adding new table files, updating GC gen, etc).
 func (j *ChunkJournal) flushToBackingManifest(ctx context.Context, behavior dherrors.FatalBehavior, next manifestContents, stats *Stats) error {
+	// The manifest names a root only once the journal's chunk records are on
+	// disk: a process killed after this write leaves a root the store holds.
+	// Every manifest write the journal makes comes through here.
+	// [LAW:no-ambient-temporal-coupling] [LAW:single-enforcer]
+	if err := j.wr.syncChunks(ctx, behavior); err != nil {
+		return err
+	}
 	_, prev, err := j.backing.ParseIfExists(ctx, stats, nil)
 	if err != nil {
 		return err
@@ -650,8 +711,9 @@ func (j *ChunkJournal) maybeInit(ctx context.Context, behavior dherrors.FatalBeh
 // |j.backing| to release the lock.
 func (j *ChunkJournal) Close() (err error) {
 	if j.wr != nil {
-		err = j.wr.Close()
-		// Flush the latest root to the backing manifest.
+		// Flush the latest root to the backing manifest, while the writer is
+		// open: the manifest write syncs the journal's chunk records first
+		// (flushToBackingManifest).
 		//
 		// If j.contents is empty --- its lock is the zero
 		// value --- then there is nothing to flush; there is
@@ -665,11 +727,9 @@ func (j *ChunkJournal) Close() (err error) {
 		// vvvv file) is not clearly better behavior.
 		if !j.backing.readOnly() && !j.contents.lock.IsEmpty() {
 			// Let caller implement FatalBehavior.
-			cerr := j.closeBackingManifest(context.Background())
-			if err == nil {
-				err = cerr
-			}
+			err = j.closeBackingManifest(context.Background())
 		}
+		err = errors.Join(err, j.wr.Close())
 	}
 	return err
 }
