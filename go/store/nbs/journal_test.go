@@ -126,10 +126,10 @@ func TestChunkJournalReadOnly(t *testing.T) {
 
 // TestChunkJournalBootstrapMissingRootRecord verifies that when the journal file
 // exists but contains no root hash record, bootstrapping leaves the root recorded
-// in the manifest in place rather than overwriting it with the empty hash, and
-// serves that root when the store holds its chunk. This state can arise from a
-// crash between Update writing the manifest and committing the root, with the
-// commit's chunk records flushed to the journal or still in its buffer.
+// in the manifest in place rather than overwriting it with the empty hash. This
+// state can arise from a crash between createJournalWriter and the first
+// commitRootHash, or between Persist flushing chunk records and Update committing
+// the root.
 func TestChunkJournalBootstrapMissingRootRecord(t *testing.T) {
 	ctx := context.Background()
 	nbf := types.Format_DOLT.VersionString()
@@ -170,17 +170,16 @@ func TestChunkJournalBootstrapMissingRootRecord(t *testing.T) {
 		dir := t.TempDir()
 		root := setup(t, dir)
 
-		// Simulate a crash after Update wrote the manifest and before the
-		// journal's buffer, the commit's chunks and its root record, reached
-		// the file: the journal file exists but is empty.
+		// Simulate a crash between createJournalWriter and the first
+		// commitRootHash: the journal file exists but is empty.
 		require.NoError(t, os.Truncate(filepath.Join(dir, chunkJournalName), 0))
 		require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
 
-		// The store holds no chunk for the manifest's root, so it opens at
-		// the empty root, and leaves the manifest file as it is.
-		assert.Equal(t, hash.Hash{}, reopen(t, dir))
+		// Bootstrapping must keep the manifest root, not overwrite it with 0000...
+		assert.Equal(t, root, reopen(t, dir))
 		assert.Equal(t, root, manifestRoot(t, dir))
-		assert.Equal(t, hash.Hash{}, reopen(t, dir))
+		// The recovered root must survive a subsequent restart.
+		assert.Equal(t, root, reopen(t, dir))
 	})
 
 	t.Run("ChunkRecordsNoRootRecord", func(t *testing.T) {
