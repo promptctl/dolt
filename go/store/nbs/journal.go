@@ -266,27 +266,57 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 	}
 
 	if root.IsEmpty() {
-		// The journal file exists but contains no root hash record. This can
-		// happen if the process crashed after the journal file was created but
-		// before its first root hash record was committed. In this case the
-		// journal is not yet a source of truth for the root hash, so we fall
-		// back to the root hash recorded in the manifest rather than truing-up
-		// the manifest to the empty root.
+		// The journal file exists but contains no root hash record: a process
+		// died after creating it and before its first root record reached the
+		// file. A journal created under a manifest records that manifest's
+		// root right after it is created, and the store already holds that
+		// root's chunk (a DOLT_GC left it in table files). A journal created
+		// with no manifest (a new store) records nothing until its first
+		// commit, whose Update writes the manifest before the journal writes
+		// the commit out, so that manifest's root may name a chunk that died
+		// in the writer's buffer. Whether the store holds the root's chunk is
+		// the one fact that tells them apart, and every open, writable or
+		// read-only, reads it from what is on disk. [LAW:one-source-of-truth]
 		var contents manifestContents
 		ok, contents, err = j.backing.ParseIfExists(ctx, &Stats{}, nil)
 		if err != nil {
 			return err
 		}
-		if ok {
+		if !ok {
+			return
+		}
+		var held bool
+		if held, err = j.holdsChunk(ctx, contents.specs, contents.root); err != nil {
+			return err
+		}
+		var lost error
+		if held {
+			// Record the root, so the journal answers for it before the next
+			// commit's manifest write names the journal.
+			lost = fmt.Errorf("chunk journal %s holds no root record: the store opens at its manifest's root %s and records it in the journal", j.path, contents.root)
 			if canCreate {
-				// commit the manifest root to the journal so that it becomes a
-				// valid source of truth for subsequent bootstraps.
 				if err = j.wr.commitRootHash(ctx, behavior, contents.root); err != nil {
 					return err
 				}
 			}
-			j.contents = contents
+		} else {
+			// Only a new store's first commit leaves a manifest root the store
+			// lacks, and no caller was told that commit landed: the store opens
+			// at the empty root, and the next commit
+			// records its root in the journal. The in-memory lock names the
+			// root served, as trueUpBackingManifest's does; the file is left as
+			// it is.
+			lost = fmt.Errorf("chunk journal %s holds no root record and the store holds no chunk for its manifest's root %s, so the store opens at the empty root", j.path, contents.root)
+			contents.root = hash.Hash{}
+			contents.lock = generateLockHash(contents.root, contents.specs, contents.appendix, nil)
 		}
+		// Only a writable open reports: a read-only one can meet a live
+		// writer's journal between its manifest write and its first root
+		// record, which is no loss.
+		if canCreate && j.warningsCb != nil {
+			j.warningsCb(lost)
+		}
+		j.contents = contents
 		return
 	}
 
@@ -296,6 +326,29 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 	}
 	j.contents = mc
 	return
+}
+
+// holdsChunk reports whether the store holds the chunk h: among this journal's
+// records, or in one of the table files specs names. The journal's own spec
+// names no table file; its chunks are the journal writer's.
+func (j *ChunkJournal) holdsChunk(ctx context.Context, specs []tableSpec, h hash.Hash) (bool, error) {
+	if j.wr.hasAddr(h) {
+		return true, nil
+	}
+	for _, spec := range specs {
+		if spec.name == journalAddr {
+			continue
+		}
+		src, err := j.persister.Open(ctx, spec.name, spec.chunkCount, openOpts{}, &Stats{})
+		if err != nil {
+			return false, err
+		}
+		has, _, err := src.has(h, nil)
+		if err = errors.Join(err, src.close()); err != nil || has {
+			return has, err
+		}
+	}
+	return false, nil
 }
 
 // createProtectedJournalWriter creates the journal file and registers it in the
@@ -622,8 +675,11 @@ func (j *ChunkJournal) dropJournalWriter(ctx context.Context) error {
 
 // ParseIfExists implements manifest.
 func (j *ChunkJournal) ParseIfExists(ctx context.Context, stats *Stats, readHook func() error) (ok bool, mc manifestContents, err error) {
-	if j.wr == nil || j.contents.root.IsEmpty() {
-		// parse contents from |j.backing| if the journal is not initialized
+	if j.wr == nil || j.contents.lock.IsEmpty() {
+		// parse contents from |j.backing| if the journal is not initialized or
+		// has loaded no manifest, the same test Close makes; an empty root
+		// under a loaded manifest is the journal's answer, not a reason to ask
+		// the file, which may hold a root that was lost.
 		return j.backing.ParseIfExists(ctx, stats, readHook)
 	}
 	if readHook != nil {
