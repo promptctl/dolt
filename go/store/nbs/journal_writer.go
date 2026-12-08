@@ -272,7 +272,9 @@ func (wr *journalWriter) bootstrapJournal(ctx context.Context, canWrite bool, re
 		}
 	}
 
-	if canWrite && wr.ranges.novelCount() > wr.maxNovel {
+	// An index batch ends at a root record (|peekRootHashAt| reads it back), so
+	// a journal holding none has no batch to end.
+	if canWrite && !last.IsEmpty() && wr.ranges.novelCount() > wr.maxNovel {
 		// save bootstrap progress (never write the index in read-only mode).
 		// A process killed before its sync can leave a clean tail that never
 		// reached the disk, so the journal syncs first, the order
@@ -619,6 +621,30 @@ func (wr *journalWriter) commitRootHash(ctx context.Context, behavior dherrors.F
 	wr.lock.Lock()
 	defer wr.lock.Unlock()
 	return wr.commitRootHashUnlocked(ctx, behavior, root)
+}
+
+// syncChunks writes out the buffered chunk records and syncs the file, so a
+// manifest written after it names only chunks the journal holds on disk.
+func (wr *journalWriter) syncChunks(ctx context.Context, behavior dherrors.FatalBehavior) error {
+	wr.lock.Lock()
+	defer wr.lock.Unlock()
+	if wr.journal == nil {
+		return errJournalWriterClosed
+	}
+	// Every record counts toward |unsyncd| as it is buffered, so with none
+	// since the last sync there is nothing to write out or sync: a manifest
+	// write after a commit's root record costs no flush. [LAW:carrying-cost]
+	if wr.unsyncd == 0 {
+		return nil
+	}
+	if err := wr.flush(ctx, behavior); err != nil {
+		return err
+	}
+	if err := wr.journal.syncData(); err != nil {
+		return dherrors.Fatalf(behavior, "%w: error syncing journal", err)
+	}
+	wr.unsyncd = 0
+	return nil
 }
 
 func (wr *journalWriter) size() int64 {

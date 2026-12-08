@@ -175,11 +175,15 @@ func TestChunkJournalBootstrapMissingRootRecord(t *testing.T) {
 		require.NoError(t, os.Truncate(filepath.Join(dir, chunkJournalName), 0))
 		require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
 
-		// Bootstrapping must keep the manifest root, not overwrite it with 0000...
-		assert.Equal(t, root, reopen(t, dir))
+		// The root's chunk was only in the journal, so the store holds none:
+		// the open refuses rather than serve a root it cannot read, and leaves
+		// the manifest root as it was.
+		store, err := NewLocalJournalingStore(ctx, nbf, dir, NewUnlimitedMemQuotaProvider(), false, nil)
+		require.NoError(t, err)
+		_, err = store.Root(ctx)
+		assert.ErrorIs(t, err, errManifestRootNotHeld)
+		require.NoError(t, store.Close())
 		assert.Equal(t, root, manifestRoot(t, dir))
-		// The recovered root must survive a subsequent restart.
-		assert.Equal(t, root, reopen(t, dir))
 	})
 
 	t.Run("ChunkRecordsNoRootRecord", func(t *testing.T) {
