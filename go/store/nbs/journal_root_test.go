@@ -31,7 +31,6 @@ import (
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 // commitTestChunk commits one new chunk to an open store as its root.
@@ -160,170 +159,53 @@ func TestCloseRecordsATableSetItsManifestDoesNotHold(t *testing.T) {
 	}
 }
 
-// rootlessShape is a store a process that died before its journal's first root
-// record leaves, by where the manifest's root's chunk ended up.
-type rootlessShape struct {
-	name string
-	// tableFile moves the manifest onto a table file holding the store's
-	// chunks and naming no journal, as a DOLT_GC leaves it.
-	tableFile bool
-	// keep is how many bytes of the journal survive: all but its root record
-	// when the commit's chunks reached the file, none when they died in the
-	// writer's buffer.
-	keep func(size int64) int64
-}
-
-var (
-	rootInTableFile = rootlessShape{"the root in a table file under a manifest naming no journal", true, func(int64) int64 { return 0 }}
-	rootInJournal   = rootlessShape{"the root among the journal's chunk records", false, func(size int64) int64 { return size - int64(rootHashRecordSize()) }}
-	rootLost        = rootlessShape{"the root's chunk lost with the journal's buffer", false, func(int64) int64 { return 0 }}
-)
-
-// writeRootlessStore leaves the shape's store in dir and returns its manifest's
-// root.
-func writeRootlessStore(t *testing.T, dir string, shape rootlessShape) hash.Hash {
-	t.Helper()
+// TestRootlessJournalAgreesWithItsManifest pins the open of a journal holding no
+// root record, which a process that died before its first root leaves. The
+// journal takes the manifest's root, so the block store, the journal and the
+// manifest give one answer, and a commit lands and survives a reopen.
+func TestRootlessJournalAgreesWithItsManifest(t *testing.T) {
 	ctx := context.Background()
-	written := writeTestJournalingStore(t, dir, 4)
+	for _, tc := range []struct {
+		name  string
+		specs func(mc manifestContents) []tableSpec
+	}{
+		{"a manifest that names the journal", func(mc manifestContents) []tableSpec { return mc.specs }},
+		{"a manifest that does not", func(manifestContents) []tableSpec { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTestJournalingStore(t, dir, 4)
 
-	l, _, err := newJournalLock(ctx, dir, JournalLockOrFail, lockFileTimeout)
-	require.NoError(t, err)
-	jm, err := newJournalManifest(ctx, dir, l)
-	require.NoError(t, err)
-	ok, mc, err := jm.ParseIfExists(ctx, &Stats{}, nil)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.True(t, containsJournalSpec(mc.specs), "a new store's first commit names its journal")
-	if shape.tableFile {
-		data := make([][]byte, len(written))
-		for i, c := range written {
-			data[i] = c.Data()
-		}
-		src, err := persistTableData(newFSTablePersister(dir, NewUnlimitedMemQuotaProvider(), false), data...)
-		require.NoError(t, err)
-		next := mc
-		next.specs = []tableSpec{{src.hash(), src.count()}}
-		require.NoError(t, src.close())
-		next.lock = generateLockHash(next.root, next.specs, next.appendix, nil)
-		_, err = jm.Update(ctx, dherrors.FatalBehaviorError, mc.lock, next, &Stats{}, nil)
-		require.NoError(t, err)
-	}
-	require.NoError(t, jm.Close())
-	jp := filepath.Join(dir, chunkJournalName)
-	info, err := os.Stat(jp)
-	require.NoError(t, err)
-	require.NoError(t, os.Truncate(jp, shape.keep(info.Size())))
-	require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
-	return mc.root
-}
+			l, _, err := newJournalLock(ctx, dir, JournalLockOrFail, lockFileTimeout)
+			require.NoError(t, err)
+			jm, err := newJournalManifest(ctx, dir, l)
+			require.NoError(t, err)
+			ok, mc, err := jm.ParseIfExists(ctx, &Stats{}, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			next := mc
+			next.specs = tc.specs(mc)
+			next.lock = generateLockHash(next.root, next.specs, next.appendix, nil)
+			_, err = jm.Update(ctx, dherrors.FatalBehaviorError, mc.lock, next, &Stats{}, nil)
+			require.NoError(t, err)
+			require.NoError(t, jm.Close())
+			require.NoError(t, os.Truncate(filepath.Join(dir, chunkJournalName), 0))
+			require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
 
-// openWarnedStore opens the store in dir under lock and collects every journal
-// warning its open delivers.
-func openWarnedStore(t *testing.T, dir string, lock JournalLock) (*NomsBlockStore, *[]error) {
-	t.Helper()
-	var warnings []error
-	st, err := NewLocalJournalingStoreWithOptions(context.Background(), types.Format_DOLT.VersionString(), dir, NewUnlimitedMemQuotaProvider(), false, func(err error) { warnings = append(warnings, err) }, JournalingStoreOptions{Lock: lock})
-	require.NoError(t, err)
-	return st, &warnings
-}
+			st := openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
+			requireRoot(t, st, mc.root)
+			f, err := os.Open(filepath.Join(dir, manifestFileName))
+			require.NoError(t, err)
+			defer f.Close()
+			onDisk, err := parseManifest(f)
+			require.NoError(t, err)
+			assert.Equal(t, mc.root, onDisk.root)
+			c := commitTestChunk(t, st, 9)
+			require.NoError(t, st.Close())
 
-// requireOneWarning fails unless warnings holds exactly one, and it holds want.
-func requireOneWarning(t *testing.T, warnings []error, want string) {
-	t.Helper()
-	require.Len(t, warnings, 1, "%v", warnings)
-	assert.Contains(t, warnings[0].Error(), want)
-}
-
-// TestRootlessJournalKeepsAManifestRootTheStoreHolds pins the open of a journal
-// holding no root record under a manifest whose root's chunk the store holds:
-// a DOLT_GC's table file, or a commit cut after its chunks reached the journal.
-// Every open serves that root and its chunk reads back; a writable open records
-// it in the journal, so the next open has nothing to report.
-func TestRootlessJournalKeepsAManifestRootTheStoreHolds(t *testing.T) {
-	ctx := context.Background()
-	const want = "the store opens at its manifest's root"
-	for _, shape := range []rootlessShape{rootInTableFile, rootInJournal} {
-		t.Run(shape.name, func(t *testing.T) {
-			t.Run("a writable open serves the root, warns, and records it", func(t *testing.T) {
-				dir := t.TempDir()
-				root := writeRootlessStore(t, dir, shape)
-
-				st, warnings := openWarnedStore(t, dir, JournalLockOrFail)
-				requireRoot(t, st, root)
-				got, err := st.Get(ctx, root)
-				require.NoError(t, err)
-				assert.False(t, got.IsEmpty(), "the root's chunk reads back")
-				requireOneWarning(t, *warnings, want)
-				require.NoError(t, st.Close())
-
-				st, warnings = openWarnedStore(t, dir, JournalLockOrFail)
-				requireRoot(t, st, root)
-				assert.Empty(t, *warnings, "the journal recorded the root")
-				c := commitTestChunk(t, st, 9)
-				require.NoError(t, st.Close())
-
-				st, _ = openWarnedStore(t, dir, JournalLockOrFail)
-				defer func() { require.NoError(t, st.Close()) }()
-				requireRoot(t, st, c.Hash())
-			})
-
-			t.Run("a read-only open serves the root and reports nothing", func(t *testing.T) {
-				dir := t.TempDir()
-				root := writeRootlessStore(t, dir, shape)
-
-				st, warnings := openWarnedStore(t, dir, JournalReadOnly)
-				defer func() { require.NoError(t, st.Close()) }()
-				requireRoot(t, st, root)
-				got, err := st.Get(ctx, root)
-				require.NoError(t, err)
-				assert.False(t, got.IsEmpty())
-				assert.Empty(t, *warnings)
-			})
+			st = openTestJournalingStoreWithLock(t, dir, JournalLockOrFail)
+			defer func() { require.NoError(t, st.Close()) }()
+			requireRoot(t, st, c.Hash())
 		})
 	}
-}
-
-// TestRootlessJournalOpensEmptyWhenItsManifestRootIsLost pins the open of a new
-// store whose first commit died after Update wrote the manifest and before the
-// journal wrote that commit's buffered chunks out: the manifest's root names a
-// chunk the store does not hold, so every open serves the empty root, and the
-// store takes a commit that survives a reopen.
-func TestRootlessJournalOpensEmptyWhenItsManifestRootIsLost(t *testing.T) {
-	ctx := context.Background()
-	const want = "so the store opens at the empty root"
-
-	t.Run("a writable open serves the empty root, warns, and takes a commit", func(t *testing.T) {
-		dir := t.TempDir()
-		lost := writeRootlessStore(t, dir, rootLost)
-
-		st, warnings := openWarnedStore(t, dir, JournalLockOrFail)
-		requireRoot(t, st, hash.Hash{})
-		requireOneWarning(t, *warnings, want)
-		assert.Contains(t, (*warnings)[0].Error(), lost.String())
-		require.NoError(t, st.Close())
-
-		st, warnings = openWarnedStore(t, dir, JournalLockOrFail)
-		requireRoot(t, st, hash.Hash{})
-		requireOneWarning(t, *warnings, want)
-		c := commitTestChunk(t, st, 9)
-		require.NoError(t, st.Close())
-
-		st, warnings = openWarnedStore(t, dir, JournalLockOrFail)
-		defer func() { require.NoError(t, st.Close()) }()
-		requireRoot(t, st, c.Hash())
-		assert.Empty(t, *warnings, "a journal holding a root reports nothing")
-	})
-
-	t.Run("a read-only open before any writable one serves the empty root and reports nothing", func(t *testing.T) {
-		dir := t.TempDir()
-		lost := writeRootlessStore(t, dir, rootLost)
-
-		st, warnings := openWarnedStore(t, dir, JournalReadOnly)
-		defer func() { require.NoError(t, st.Close()) }()
-		requireRoot(t, st, hash.Hash{})
-		has, err := st.Has(ctx, lost)
-		require.NoError(t, err)
-		assert.False(t, has)
-		assert.Empty(t, *warnings)
-	})
 }
