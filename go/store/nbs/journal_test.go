@@ -181,7 +181,7 @@ func TestChunkJournalBootstrapMissingRootRecord(t *testing.T) {
 		store, err := NewLocalJournalingStore(ctx, nbf, dir, NewUnlimitedMemQuotaProvider(), false, nil)
 		require.NoError(t, err)
 		_, err = store.Root(ctx)
-		assert.ErrorIs(t, err, errManifestRootNotHeld)
+		assert.ErrorIs(t, err, ErrManifestRootNotHeld)
 		require.NoError(t, store.Close())
 		assert.Equal(t, root, manifestRoot(t, dir))
 	})

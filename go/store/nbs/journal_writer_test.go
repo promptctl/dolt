@@ -694,3 +694,25 @@ func TestJournalWriterCloseWithoutWritesLeavesTrailingBytes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, grown, info.Size())
 }
+
+// TestJournalWriterCloseReleasesTheFileWhenItsFlushFails pins that a writer
+// whose last flush fails still closes its journal file: the error is returned,
+// and no descriptor outlives the writer.
+func TestJournalWriterCloseReleasesTheFileWhenItsFlushFails(t *testing.T) {
+	ctx := context.Background()
+	path := newTestFilePath(t)
+	j := newTestJournalWriter(t, path)
+	for _, c := range randomCompressedChunks(1) {
+		require.NoError(t, j.writeCompressedChunk(ctx, dherrors.FatalBehaviorError, c))
+	}
+	require.NotEmpty(t, j.buf)
+	require.NoError(t, j.journal.f.Close())
+	readOnly, err := os.Open(path)
+	require.NoError(t, err)
+	j.journal.f = readOnly
+
+	require.Error(t, j.Close())
+
+	assert.Nil(t, j.journal)
+	assert.ErrorIs(t, readOnly.Close(), os.ErrClosed)
+}
