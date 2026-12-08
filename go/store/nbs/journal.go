@@ -275,6 +275,15 @@ func (j *ChunkJournal) bootstrapJournalWriter(ctx context.Context, behavior dher
 	if err != nil {
 		return err
 	} else if !ok {
+		// A read-only open cannot create the journal. Under a manifest that
+		// names it, the root may have lived only in the missing file, and the
+		// open refuses that store as a writable open's creation branch does:
+		// one check, whatever the open mode. [LAW:single-enforcer]
+		if manifested {
+			if err = j.requireManifestRootHeld(ctx, manifest); err != nil {
+				return err
+			}
+		}
 		return errors.New("missing chunk journal " + j.path)
 	}
 
@@ -334,11 +343,13 @@ var ErrManifestRootNotHeld = errors.New("the store holds no chunk for its manife
 // A manifest naming no journal keeps its root in the table files it names, or
 // in an older generation's after newgen-to-oldgen, so the root does not depend
 // on this journal. A manifest naming the journal may keep its root in the
-// journal's chunk records or in the table files it names. An empty root names
-// no chunk. It must run outside create/openProtectedJournalWriter, which hold
-// |pruneMu| that persister.Open takes again.
+// journal's chunk records or in the table files it names; a journal whose file
+// is missing, which a read-only open cannot create, has no writer and holds no
+// chunk. An empty root names no chunk. It must run outside
+// create/openProtectedJournalWriter, which hold |pruneMu| that persister.Open
+// takes again.
 func (j *ChunkJournal) requireManifestRootHeld(ctx context.Context, mc manifestContents) error {
-	if mc.root.IsEmpty() || !containsJournalSpec(mc.specs) || j.wr.hasAddr(mc.root) {
+	if mc.root.IsEmpty() || !containsJournalSpec(mc.specs) || (j.wr != nil && j.wr.hasAddr(mc.root)) {
 		return nil
 	}
 	for _, spec := range mc.specs {

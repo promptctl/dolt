@@ -347,13 +347,21 @@ func TestAManifestRootAJournalItNamesDoesNotHoldIsRefused(t *testing.T) {
 			requireRefused(t, dir, tc.lock, root)
 		})
 	}
-	t.Run("no journal file", func(t *testing.T) {
-		dir := t.TempDir()
-		written := writeTestJournalingStore(t, dir, 4)
-		require.NoError(t, os.Remove(filepath.Join(dir, chunkJournalName)))
-		require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
-		requireRefused(t, dir, JournalLockOrFail, written[len(written)-1].Hash())
-	})
+	for _, tc := range []struct {
+		name string
+		lock JournalLock
+	}{
+		{"a writable open of no journal file", JournalLockOrFail},
+		{"a read-only open of no journal file", JournalReadOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			written := writeTestJournalingStore(t, dir, 4)
+			require.NoError(t, os.Remove(filepath.Join(dir, chunkJournalName)))
+			require.NoError(t, os.Remove(filepath.Join(dir, journalIndexFileName)))
+			requireRefused(t, dir, tc.lock, written[len(written)-1].Hash())
+		})
+	}
 }
 
 // TestAJournalWithNoRootRecordServesARootItsManifestKeepsElsewhere pins the open of a
